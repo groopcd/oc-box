@@ -163,19 +163,20 @@ def session_missing(result):
         return False
 
 
+# 2.x messages that record a switch or the end of a run: nothing typed or said.
+_MARKERS = ("agent-switched", "model-switched", "location-switched", "idle")
+
+
 def written_on_host(messages, archive_id, *, native):
     """Whether a host copy holds a message that oc-box did not write.
 
     Archive message IDs carry the workspace namespace of their conversation ID.
-    An agent or model switch leaves a marker with nothing typed in it.
     """
     prefix = "msg_" + archive_id.split("_")[1] + "_"
     return any(
         not (message if native else message["info"])["id"].startswith(prefix)
         for message in messages
-        if not (
-            native and message.get("type") in ("agent-switched", "model-switched")
-        )
+        if not (native and message.get("type") in _MARKERS)
     )
 
 

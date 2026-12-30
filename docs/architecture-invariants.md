@@ -307,7 +307,7 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   records made by releases without this lookup count as records.
   A record does not permit discarding what was written on the host: archive
   message IDs carry the workspace namespace, so a copy holding any other ID
-  (switch markers aside) is kept, named and its record dropped. Every delete
+  (switch and end-of-run markers aside) is kept, named and its record dropped. Every delete
   before a re-import looks first: the direct writer in its own server, both
   command-line paths, and background sync, which leaves a kept copy to exit sync.
   Messages removed in the workspace keep their namespace and are still removed. Background sync leaves
