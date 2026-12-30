@@ -1041,7 +1041,9 @@ conversation that
 cannot be checked is left the same way: sync again, and if it keeps failing, look
 at it on the host and delete it there if you do not need it. Background sync never replaces such a
 copy; the sync at exit decides. On OpenCode 1.x, records written by earlier
-`oc-box` releases are trusted as they are.
+`oc-box` releases are trusted as they are. Also on 1.x, if the host copy could not
+be read, new messages may already have been added to it; its old title and text
+are kept.
 
 Treat generated host conversations as archive mirrors, not bidirectional working
 copies. Do not edit them or create native children while sync runs: the child

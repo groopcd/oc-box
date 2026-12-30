@@ -273,7 +273,8 @@ holds a one-use token.
   keeps it.
 - Sync never replaces a host conversation it has no verified record of when that
   one holds messages the workspace copy lacks, for example one continued on the
-  host after the record was lost. It names it, leaves it and copies the others.
+  host after the record was lost. It names it, leaves it and copies the others (on 1.x, if the host copy could not
+  be read, new messages may already have been added to it).
   Save it first with `opencode session export ID > ID.json` (1.x: `opencode
   export ID > ID.json`), delete it on the host with `opencode session delete ID`,
   then run `oc-box sync`.

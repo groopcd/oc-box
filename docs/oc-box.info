@@ -1181,7 +1181,9 @@ sync again.  A conversation that cannot be checked is left the same way:
 sync again, and if it keeps failing, look at it on the host and delete
 it there if you do not need it.  Background sync never replaces such a
 copy; the sync at exit decides.  On OpenCode 1.x, records written by
-earlier ‘oc-box’ releases are trusted as they are.
+earlier ‘oc-box’ releases are trusted as they are.  Also on 1.x, if the
+host copy could not be read, new messages may already have been added to
+it; its old title and text are kept.
 
 Treat generated host conversations as archive mirrors, not bidirectional
 working copies.  Do not edit them or create native children while sync
@@ -8933,20 +8935,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7187
 Node: Commands13364
-Node: Options302840
-Node: Lifecycle and persistence408038
-Node: Distribution images411541
-Node: Sessions and recovery417200
-Node: Devices and host permissions424837
-Node: Resource reports427194
-Node: Configuration and environment430174
-Node: Files451365
-Node: Exit status462363
-Node: Examples463771
-Node: Troubleshooting465939
-Node: Installation and manuals479441
-Node: Authors and license490232
-Node: See also490839
+Node: Options302971
+Node: Lifecycle and persistence408169
+Node: Distribution images411672
+Node: Sessions and recovery417331
+Node: Devices and host permissions424968
+Node: Resource reports427325
+Node: Configuration and environment430305
+Node: Files451496
+Node: Exit status462494
+Node: Examples463902
+Node: Troubleshooting466070
+Node: Installation and manuals479572
+Node: Authors and license490363
+Node: See also490970
 
 End Tag Table
 
