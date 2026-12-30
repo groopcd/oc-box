@@ -578,6 +578,7 @@ def sync_sessions(box, path, data, *, announce=True):
             report.omitted_interrupted_assistants = bool(counts["interrupted"])
             # A later pass of the same command that succeeded holds nothing back.
             report.kept_host_copies = report.unchecked_host_copies = ()
+            report.children_host_copies = ()
     finally:
         if report is not None:
             report.verified |= bool(counts["unchanged"] or counts["updated"])
@@ -1834,6 +1835,8 @@ def _sync_sessions(box, path, data, started, source_mode, counts, *, timings=Non
                         report.kept_host_copies += (archived["info"]["id"],)
                     elif unchecked:
                         report.unchecked_host_copies += (archived["info"]["id"],)
+                    elif getattr(exc, "history_host_children", False):
+                        report.children_host_copies += (archived["info"]["id"],)
                 if (
                     not (
                         foreign
@@ -1861,7 +1864,7 @@ def _sync_sessions(box, path, data, started, source_mode, counts, *, timings=Non
                 elif unchecked:
                     unchecked_hosts.append(archived["info"]["id"])
                 else:
-                    kept_hosts.append(ident)
+                    kept_hosts.append(archived["info"]["id"])
                 continue
             if report is not None:
                 report.phase = "verified checkpoint write"
@@ -2034,9 +2037,10 @@ def _sync_sessions(box, path, data, started, source_mode, counts, *, timings=Non
                 (
                     kept_hosts,
                     f"{len(kept_hosts)} session(s) not updated: the host archive has "
-                    "linked child sessions, and replacing it would delete them. Other "
-                    "sessions were synchronized. Remove those child sessions on the "
-                    "host, then sync again.",
+                    "linked child sessions, and replacing it would delete them "
+                    f"({', '.join(kept_hosts[:5])}). Other sessions were "
+                    "synchronized. Remove those child sessions on the host, then "
+                    "sync again.",
                 ),
                 (
                     foreign_hosts,

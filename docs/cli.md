@@ -963,8 +963,8 @@ reserved key is retained under the annotation's `sourceMetadata` field. Native
 parent links, fork state, permissions, and revert controls are not reactivated.
 Replacing an archive refuses observed native host child links, because native
 deletion would recursively remove those conversations. Only that archive is left
-as it was; the other sessions still synchronize, and the command reports how many
-were not updated. Successful V2 imports are
+as it was; the other sessions still synchronize, and the command names it, so you
+can remove those child conversations on the host and sync again. Successful V2 imports are
 re-exported to verify transcript and metadata before marking them synchronized.
 
 A host conversation that `oc-box` has no verified record of, because the record
