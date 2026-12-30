@@ -305,7 +305,8 @@ holds a one-use token.
   `purge --delete-sessions` and `--all` check each host copy first. They keep and
   name those whose last write was not verified, those written on the host and
   those with child conversations there. If one cannot be checked, purge stops
-  and the workspace is kept.
+  and the workspace is kept; on 1.x a copy the host reports as missing is left
+  and named instead.
 - Quitting OpenCode 2.x while turns, background commands or subagents (yours
   included) are running makes `oc-box` ask whether to wait (Enter) or stop (`s`).
   Closing the terminal window skips that question and the history sync, and

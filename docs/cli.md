@@ -3823,7 +3823,9 @@ identity.
 `--delete-sessions` additionally deletes the recorded host archive copies, not
 an original host conversation imported into oc-box. A copy whose last write
 `oc-box` did not verify is kept, not deleted, and so is one written on the host
-or with child conversations there. `--all` additionally deletes
+or with child conversations there. A copy sync held back because it holds messages written on the host is kept too,
+without being listed; one held back for child conversations or because it could
+not be checked is checked again. `--all` additionally deletes
 the entire project directory. Project deletion requires the original directory
 identity and matching marker; if either belongs to another workspace, `--all`
 is rejected before deleting any history or resources. Extra externally supplied
@@ -6735,7 +6737,8 @@ A host copy whose last write
 `oc-box` did not verify is kept. So is one holding messages written on the host,
 or with child conversations there; they are named. Each copy is checked just
 before it is deleted, and if one cannot be checked, purge stops there and keeps
-the workspace.
+the workspace. On OpenCode 1.x, a copy the host reports as missing is left and
+named, and purge continues.
 Example: `oc-box purge --workspace WORKSPACE_ID --delete-sessions`.
 
 ### --all
