@@ -4,6 +4,7 @@
 import argparse
 import base64
 import contextlib
+from functools import partial
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
@@ -31,6 +32,9 @@ from oc_box import (
     opencode_v2_io as bridge,
     sync_config,
 )
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tools import check_security_scan as security  # noqa: E402
 
 
 OLD = "2.3.0"
@@ -494,13 +498,17 @@ def smoke(version, parent, network, *, initial=OLD, canary=False):
                             env=env,
                             cwd=project,
                         )
-                    npm(
-                        "audit",
-                        *flags,
-                        "--omit=dev",
-                        "--audit-level=info",
-                        env=env,
-                        cwd=project,
+                    security.gate_npm_audit(
+                        partial(
+                            npm,
+                            "audit",
+                            *flags,
+                            "--omit=dev",
+                            "--audit-level=info",
+                            env=env,
+                            cwd=project,
+                        ),
+                        lockfile,
                     )
                     audited[workspace["opencode_version"]] = json.loads(
                         lockfile.read_text()

@@ -459,7 +459,9 @@ candidate before publishing — covering automated static/dependency gates
 `npm ci --ignore-scripts` + `npm audit --audit-level=moderate` for website
 builds), a focused diff review of code/workflows/permissions/secret hygiene,
 and artifact/content inspection. A failed, skipped, stale, or incomplete audit
-blocks publication.
+blocks publication. A Python or plugin SDK advisory with no fixed release can be
+[accepted for up to 14 days](docs/release-security.md#accepting-an-advisory-with-no-fix).
+Only the maintainer approves that, and the release notes must name it.
 
 A `publish=true` run may take the source, distro and CodeQL results from a run of
 the same commit made in the last six hours, so preview, fast-forward, tag and

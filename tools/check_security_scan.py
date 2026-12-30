@@ -4,10 +4,15 @@ import argparse
 from collections import Counter
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
+from http.client import HTTPException
 import json
+import operator
 from pathlib import Path
 import re
 import stat
+import subprocess
+from urllib.parse import quote
+from urllib.request import Request, urlopen
 
 
 MAX_REPORT_BYTES = 64 * 1024 * 1024
@@ -21,10 +26,14 @@ OWASP_CWES = {
 }
 PYTHON_OWASP = "A03:2025 Software Supply Chain Failures"
 # Reviewed, expiring risk acceptances. Only a caller that names a profile uses
-# one; the package release gate never does. An acceptance also stops applying once
-# the scanner lists a fixed release. Kept here rather than under docs/ so that
-# announcement-only changes do not redeploy the website.
+# one, and none applies to a row for which the scanner lists a fixed release.
+# Kept here rather than under docs/ so that announcement-only changes do not
+# redeploy the website.
 ACCEPTED_ADVISORIES = {
+    # The Python package gate, the plugin SDK audit and publication. Only the
+    # maintainer approves an entry; agents ask and never add one. See
+    # docs/release-security.md#accepting-an-advisory-with-no-fix.
+    "release": (),
     "release-artwork": (
         # Maintainer-approved 2026-12-22. The crash needs ImageMath division or
         # modulo on a crafted image. Card rendering draws new images and never
@@ -36,6 +45,41 @@ ACCEPTED_ADVISORIES = {
             "until": date(2027, 1, 15),
         },
     ),
+}
+ACCEPTANCE_DAYS = 14
+RELEASE_ACCEPTANCE_KEYS = frozenset(
+    ("ecosystem", "package", "version", "ids", "approved", "until", "reason")
+)
+NPM_REGISTRY = "https://registry.npmjs.org"
+PYPI = "https://pypi.org/pypi"
+OSV_QUERY = "https://api.osv.dev/v1/query"
+_PEP440 = re.compile(
+    r"v?(?:(?P<epoch>[0-9]+)!)?(?P<release>[0-9]+(?:\.[0-9]+)*)"
+    r"(?:[-_.]?(?P<pre>alpha|a|beta|b|preview|pre|c|rc)[-_.]?(?P<pre_number>[0-9]*))?"
+    r"(?:-(?P<bare_post>[0-9]+)|[-_.]?(?P<post>post|rev|r)[-_.]?(?P<post_number>[0-9]*))?"
+    r"(?:[-_.]?(?P<dev>dev)[-_.]?(?P<dev_number>[0-9]*))?"
+    r"(?:\+(?P<local>[a-z0-9]+(?:[-_.][a-z0-9]+)*))?",
+    re.IGNORECASE | re.ASCII,
+)
+_GHSA = r"GHSA-(?:[23456789cfghjmpqrvwx]{4}-){2}[23456789cfghjmpqrvwx]{4}"
+_SEMVER = re.compile(
+    r"([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?"
+)
+# The fields of an OSV record that are known not to bound its affected range.
+# Any other might, as GitHub's last_known_affected_version_range does.
+_OSV_RECORD_DETAILS = frozenset(
+    ("cwe_ids", "github_reviewed", "github_reviewed_at", "nvd_published_at", "severity")
+)
+_OSV_AFFECTED = frozenset(
+    ("package", "ranges", "versions", "database_specific", "ecosystem_specific")
+)
+_OSV_RANGE = frozenset(("type", "events", "repo"))
+_COMPARISONS = {
+    "<": operator.lt,
+    "<=": operator.le,
+    ">": operator.gt,
+    ">=": operator.ge,
+    "=": operator.eq,
 }
 
 
@@ -80,11 +124,8 @@ def _invalid_constant(_value):
     raise InvalidReport("Invalid JSON number.")
 
 
-def _read_report(path):
+def _parse_report(data):
     try:
-        _need(stat.S_ISREG(path.lstat().st_mode), "Expected a regular report file.")
-        with path.open("rb") as report:
-            data = report.read(MAX_REPORT_BYTES + 1)
         _need(len(data) <= MAX_REPORT_BYTES, "Report exceeds the size limit.")
         return _object(
             json.loads(
@@ -96,8 +137,18 @@ def _read_report(path):
         )
     except InvalidReport:
         raise
-    except (OSError, ValueError, RecursionError, InvalidOperation):
+    except (ValueError, RecursionError, InvalidOperation):
         raise InvalidReport("Cannot read a complete UTF-8 JSON report.") from None
+
+
+def _read_report(path):
+    try:
+        _need(stat.S_ISREG(path.lstat().st_mode), "Expected a regular report file.")
+        with path.open("rb") as report:
+            data = report.read(MAX_REPORT_BYTES + 1)
+    except OSError:
+        raise InvalidReport("Cannot read a complete UTF-8 JSON report.") from None
+    return _parse_report(data)
 
 
 def _severity(properties):
@@ -290,9 +341,74 @@ def _today():
     return datetime.now(timezone.utc).date()
 
 
+def _release_acceptances():
+    """The unexpired "release" entries; one malformed entry refuses them all."""
+    today = _today()
+    entries = ACCEPTED_ADVISORIES["release"]
+    current = []
+    malformed = "Malformed release advisory acceptance."
+    _need(isinstance(entries, tuple), malformed)
+    for entry in entries:
+        _need(
+            isinstance(entry, dict) and entry.keys() == RELEASE_ACCEPTANCE_KEYS,
+            malformed,
+        )
+        ids, reason = entry["ids"], entry["reason"]
+        approved, until = entry["approved"], entry["until"]
+        _need(
+            entry["ecosystem"] in ("python", "npm")
+            and all(
+                isinstance(entry[key], str) and re.fullmatch(r"\S+", entry[key])
+                for key in ("package", "version")
+            )
+            and isinstance(ids, (set, frozenset))
+            and bool(ids)
+            and all(
+                isinstance(item, str)
+                and re.fullmatch(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+", item)
+                for item in ids
+            )
+            and type(approved) is date
+            and type(until) is date
+            and approved <= today
+            # Both ends count, so 14 days are 13 apart.
+            and 0 <= (until - approved).days < ACCEPTANCE_DAYS
+            and isinstance(reason, str)
+            and bool(reason.strip())
+            and reason.isprintable(),
+            malformed,
+        )
+        if today <= until:
+            current.append(entry)
+    return current
+
+
+def required_advisories():
+    """What release notes must name, and the last day that answer holds."""
+    entries = _release_acceptances()
+    until = min((entry["until"] for entry in entries), default=None)
+    return {
+        "ids": sorted({i for entry in entries for i in entry["ids"]}),
+        "until": until and until.isoformat(),
+    }
+
+
+def _acceptance_lines(entry, identifier, basis):
+    lines = [
+        f"- Accepted until {entry['until']} (reviewed; {basis}): "
+        f"`{entry['package']}` {entry['version']} `{identifier}`."
+    ]
+    if "reason" in entry:
+        lines.append(f"  - Approved {entry['approved']}: {entry['reason']}")
+    return lines
+
+
 def _accepted_advisories(report, profile):
     """Rows covered by an unexpired acceptance for which no fix is listed."""
     today = _today()
+    entries = ACCEPTED_ADVISORIES[profile]
+    if profile == "release":
+        entries = [e for e in _release_acceptances() if e["ecosystem"] == "python"]
     accepted = []
     for dependency in report["dependencies"]:
         for advisory in dependency["vulns"]:
@@ -303,7 +419,7 @@ def _accepted_advisories(report, profile):
             ):
                 continue
             names = {advisory["id"], *aliases}
-            for entry in ACCEPTED_ADVISORIES[profile]:
+            for entry in entries:
                 if (
                     dependency["name"].lower() == entry["package"]
                     and dependency["version"] == entry["version"]
@@ -312,9 +428,360 @@ def _accepted_advisories(report, profile):
                     and names <= entry["ids"]
                     and today <= entry["until"]
                 ):
-                    accepted.append((entry, advisory["id"]))
+                    refusal = None
+                    if profile == "release":
+                        try:
+                            _require_no_python_fix(
+                                entry["package"], entry["version"], names
+                            )
+                        except InvalidReport as exc:
+                            refusal = str(exc)
+                    accepted.append((entry, advisory["id"], refusal))
                     break
     return accepted
+
+
+def _semver(text):
+    """A sort key in npm's order, pre-releases included."""
+    match = _SEMVER.fullmatch(text) if isinstance(text, str) else None
+    _need(match, "Unreadable npm version.")
+    core = tuple(int(part) for part in match.group(1, 2, 3))
+    if match[4] is None:
+        return (*core, 1, ())
+    parts = match[4].split(".")
+    return (
+        *core,
+        0,
+        tuple((0, int(p), "") if p.isdigit() else (1, 0, p) for p in parts),
+    )
+
+
+def _npm_range(text):
+    """One advisory range as a predicate; syntax not listed here refuses."""
+    _need(isinstance(text, str) and bool(text.strip()), "Unreadable npm range.")
+    bounds = []
+    for part in [] if text == "*" else text.split():
+        match = re.fullmatch(r"(<=|>=|<|>|=)(.+)", part)
+        _need(match, "Unreadable npm range.")
+        bounds.append((_COMPARISONS[match[1]], _semver(match[2])))
+    return lambda key: all(compare(key, bound) for compare, bound in bounds)
+
+
+def _fetch_json(url, body=None, accept="application/json"):
+    headers = {"Accept": accept}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    try:
+        request = Request(url, data=body, headers=headers)
+        with urlopen(request, timeout=30) as response:
+            data = response.read(MAX_REPORT_BYTES + 1)
+    except (OSError, ValueError, HTTPException):
+        raise InvalidReport("Cannot look up public package data.") from None
+    return _parse_report(data)
+
+
+def _pep440(text):
+    """A sort key in PyPI's version order."""
+    match = _PEP440.fullmatch(text) if isinstance(text, str) else None
+    _need(match, "Unreadable Python version.")
+    release = [int(part) for part in match["release"].split(".")]
+    while len(release) > 1 and not release[-1]:
+        release.pop()
+    post = match["bare_post"] or match["post"]
+    if match["pre"]:
+        rank = {"a": 0, "alpha": 0, "b": 1, "beta": 1}.get(match["pre"].lower(), 2)
+        pre = (1, rank, int(match["pre_number"] or 0))
+    else:
+        pre = (0,) if match["dev"] and not post else (2,)
+    local = re.split(r"[-_.]", match["local"].lower()) if match["local"] else []
+    return (
+        int(match["epoch"] or 0),
+        tuple(release),
+        pre,
+        (int(match["bare_post"] or match["post_number"] or 0),) if post else (),
+        (0, int(match["dev_number"] or 0)) if match["dev"] else (1,),
+        tuple((1, int(p), "") if p.isdigit() else (0, 0, p) for p in local),
+    )
+
+
+def _project(name):
+    return re.sub(r"[-_.]+", "-", _text(name)).lower()
+
+
+def _record_ids(record):
+    return {_text(record.get("id")), *map(_text, _array(record.get("aliases", [])))}
+
+
+def _osv_records(name):
+    """Every OSV record for a PyPI project."""
+    records, query = [], {"package": {"name": name, "ecosystem": "PyPI"}}
+    for _page in range(20):
+        answer = _fetch_json(OSV_QUERY, json.dumps(query).encode())
+        records += map(_object, _array(answer.get("vulns", [])))
+        if "next_page_token" not in answer:
+            return records
+        query["page_token"] = _text(answer["next_page_token"])
+    raise InvalidReport("OSV returned too many pages.")
+
+
+def _osv_coverage(record, name):
+    """The releases one OSV record calls affected, as a predicate; a fix refuses.
+
+    Returns None for a record that does not list the project.
+    """
+    bounded = "An OSV record may bound the affected range."
+    details = _object(record.get("database_specific", {}))
+    _need(details.keys() <= _OSV_RECORD_DETAILS, bounded)
+    covers, listed, spans = False, set(), []
+    for affected in _array(record.get("affected")):
+        specific = _object(_object(affected).get("database_specific", {}))
+        # GitHub leaves the range open and says "below X" here when it lists no
+        # patched release, on whichever package of the record.
+        _need("last_known_affected_version_range" not in specific, bounded)
+        package = _object(affected.get("package", {}))
+        if package:
+            if package.get("ecosystem") != "PyPI":
+                continue
+            if _project(package.get("name")) != name:
+                continue
+            covers = True
+        extra = _object(affected.get("ecosystem_specific", {}))
+        _need(
+            affected.keys() <= _OSV_AFFECTED
+            and specific.keys() <= {"source"}
+            and extra.keys() <= {"imports", "severity"},
+            bounded,
+        )
+        listed.update(map(_text, _array(affected.get("versions", []))))
+        for item in _array(affected.get("ranges", [])):
+            kind = _object(item).get("type")
+            _need(
+                kind in ("ECOSYSTEM", "GIT") and item.keys() <= _OSV_RANGE,
+                "Unreadable OSV range.",
+            )
+            events = []
+            for event in _array(item.get("events")):
+                _need(len(_object(event)) == 1, "Unreadable OSV range.")
+                ((edge, version),) = event.items()
+                _need(edge != "fixed", "OSV lists a fix.")
+                if kind == "GIT":
+                    _need(edge == "introduced", "Unreadable OSV range.")
+                else:
+                    _need(edge in ("introduced", "last_affected"), "Unreadable range.")
+                    first = edge == "introduced" and version == "0"
+                    events.append((() if first else _pep440(version), edge))
+            spans.append(sorted(events))
+
+    def affects(version):
+        if version in listed:
+            return True
+        key = _pep440(version)
+        for events in spans:
+            inside = False
+            for bound, edge in events:
+                if edge == "introduced" and key >= bound:
+                    inside = True
+                elif edge == "last_affected" and key > bound:
+                    inside = False
+            if inside:
+                return True
+        return False
+
+    return affects if covers else None
+
+
+def _require_no_python_fix(package, installed, identifiers):
+    """Refuse unless PyPI and OSV show no release that fixes the advisory.
+
+    pip-audit's ``fix_versions`` is not enough: merging aliases, it can keep a
+    record without them.
+    """
+    name = _project(package)
+    project = f"{PYPI}/{quote(name, safe='')}"
+    records = _osv_records(name)
+    release = _fetch_json(f"{project}/{quote(installed, safe='')}/json")
+    reported = [_object(r) for r in _array(release.get("vulnerabilities"))]
+    linked = set(identifiers)
+    groups = [_record_ids(r) for r in [*records, *reported]]
+    while more := set().union(*(g for g in groups if g & linked)) - linked:
+        linked |= more
+    _need(
+        all(r.get("fixed_in") == [] for r in reported if _record_ids(r) & linked),
+        "PyPI lists a fixed release.",
+    )
+    coverage = [_osv_coverage(r, name) for r in records if _record_ids(r) & linked]
+    coverage = [affects for affects in coverage if affects]
+    _need(
+        coverage and all(affects(installed) for affects in coverage),
+        "OSV does not list the installed release as affected.",
+    )
+    current = _pep440(installed)
+    releases = _object(_fetch_json(f"{project}/json").get("releases"))
+    _need(releases.get(installed), "PyPI does not list the installed release.")
+    for version, files in releases.items():
+        if _array(files) and not all(affects(version) for affects in coverage):
+            _need(
+                _pep440(version) < current,
+                "A newer release is outside the affected versions.",
+            )
+
+
+def npm_published(name):
+    """Every version of a package in the public npm registry."""
+    document = _fetch_json(
+        f"{NPM_REGISTRY}/{quote(name, safe='@')}",
+        accept="application/vnd.npm.install-v1+json",
+    )
+    _need(document.get("name") == name)
+    return list(_object(document.get("versions")))
+
+
+def npm_advisories(name, versions):
+    """Every advisory range touching any of these versions of a package."""
+    body = json.dumps({name: versions}).encode()
+    answer = _fetch_json(f"{NPM_REGISTRY}/-/npm/v1/security/advisories/bulk", body)
+    return _array(answer.get(name, []))
+
+
+def _installed_versions(name, finding, locked):
+    versions = set()
+    nodes = _array(finding.get("nodes"))
+    _need(nodes)
+    for location in nodes:
+        record = _object(locked.get(_text(location)))
+        _need(
+            (record.get("name") or location.rsplit("node_modules/", 1)[-1]) == name,
+            "npm audit and the lockfile disagree about a package.",
+        )
+        versions.add(_text(record.get("version")))
+    return versions
+
+
+def accepted_npm_advisories(report, locked, published, advisories):
+    """Acceptances covering every advisory of an ``npm audit --json`` report.
+
+    Raises unless each one is accepted and its package has no fixed version.
+    npm's ``fixAvailable`` is not used as evidence either way.
+    """
+    entries = [e for e in _release_acceptances() if e["ecosystem"] == "npm"]
+    found = _object(report.get("vulnerabilities"))
+    counts = _object(_object(report.get("metadata")).get("vulnerabilities"))
+    _need(
+        report.get("auditReportVersion") == 2
+        and bool(found)
+        and counts.get("total") == len(found),
+        "Unexpected npm audit report.",
+    )
+    direct, through = {}, {}
+    for name, finding in found.items():
+        _need(_object(finding).get("name") == name)
+        via = _array(finding.get("via"))
+        through[name] = {item for item in via if isinstance(item, str)}
+        _need(through[name] <= found.keys())
+        direct[name] = [_object(item) for item in via if not isinstance(item, str)]
+    # Every finding must lead to an advisory, not only to another package.
+    explained = {name for name in found if direct[name]}
+    while more := {n for n in found if through[n] & explained} - explained:
+        explained |= more
+    _need(explained == found.keys(), "npm audit omitted an advisory.")
+
+    lines = []
+    for name, items in direct.items():
+        if not items:
+            continue
+        identified = {}
+        for item in items:
+            _need(item.get("name") == name and item.get("dependency") == name)
+            url = item.get("url")
+            match = isinstance(url, str) and re.fullmatch(
+                rf"https://github\.com/advisories/({_GHSA})", url
+            )
+            _need(match, "npm advisory without a GHSA identifier.")
+            _need(
+                any(e["package"] == name and match[1] in e["ids"] for e in entries),
+                "An npm advisory is not accepted.",
+            )
+            identified.setdefault((match[1], url), []).append(item.get("range"))
+        installed = _installed_versions(name, found[name], locked)
+        releases = {version: _semver(version) for version in published(name)}
+        _need(
+            installed <= releases.keys(),
+            "An installed version is not in the npm registry.",
+        )
+        records = [_object(r) for r in advisories(name, sorted(releases))]
+        covered = set()
+        for (identifier, url), reported in identified.items():
+            listed = [
+                r.get("vulnerable_versions") for r in records if r.get("url") == url
+            ]
+            _need(listed, "The npm registry does not list an advisory.")
+            ranges = [_npm_range(text) for text in [*reported, *listed]]
+            vulnerable = {
+                version
+                for version, key in releases.items()
+                if any(within(key) for within in ranges)
+            }
+            affected = sorted(installed & vulnerable)
+            _need(affected, "npm audit and the advisory range disagree.")
+            # Newer than an affected release and outside every range is a fix,
+            # backports included; releases older than the flaw are not.
+            oldest = min(releases[version] for version in vulnerable)
+            _need(
+                all(releases[v] < oldest for v in releases.keys() - vulnerable),
+                "A fixed version is published for an npm advisory.",
+            )
+            for version in affected:
+                entry = next(
+                    (
+                        e
+                        for e in entries
+                        if e["package"] == name
+                        and e["version"] == version
+                        and identifier in e["ids"]
+                    ),
+                    None,
+                )
+                _need(entry, "An npm advisory is not accepted for this version.")
+                lines += _acceptance_lines(
+                    entry, identifier, "no fixed release published"
+                )
+            covered.update(affected)
+        _need(
+            through[name] or covered == installed,
+            "npm audit and the advisory range disagree.",
+        )
+    return lines
+
+
+def gate_npm_audit(audit, lockfile, published=npm_published, advisories=npm_advisories):
+    """Run a strict ``npm audit``; pass its findings only when all are accepted.
+
+    ``audit(*arguments, **options)`` runs it, raising CalledProcessError when
+    it fails.
+    """
+    try:
+        audit()
+        return
+    except subprocess.CalledProcessError as blocked:
+        try:
+            entries = _release_acceptances()
+            if blocked.returncode != 1 or not any(
+                e["ecosystem"] == "npm" for e in entries
+            ):
+                raise
+            try:
+                audit("--json", stdout=subprocess.PIPE)
+            except subprocess.CalledProcessError as again:
+                _need(again.returncode == 1, "npm audit did not complete.")
+                report = _parse_report(again.stdout)
+            else:
+                raise blocked
+            locked = _object(_read_report(lockfile).get("packages"))
+            lines = accepted_npm_advisories(report, locked, published, advisories)
+        except InvalidReport as refusal:
+            print(f"Plugin SDK audit blocked: {refusal}", flush=True)
+            raise blocked from None
+    print("Plugin SDK audit: every advisory is accepted.", *lines, sep="\n", flush=True)
 
 
 def _summarize_codeql(path):
@@ -395,14 +862,18 @@ def main(argv=None):
                     for package, identifier in identifiers[:50]
                 )
             if args.accept_profile:
-                for entry, identifier in _accepted_advisories(
+                for entry, identifier, refusal in _accepted_advisories(
                     report, args.accept_profile
                 ):
+                    if refusal:
+                        details.append(
+                            f"- Not accepted: `{entry['package']}` {entry['version']} "
+                            f"`{identifier}`. {refusal}"
+                        )
+                        continue
                     blockers -= 1
-                    details.append(
-                        f"- Accepted until {entry['until']} (reviewed; no fixed "
-                        f"release listed): `{entry['package']}` {entry['version']} "
-                        f"`{identifier}`."
+                    details += _acceptance_lines(
+                        entry, identifier, "no fixed release listed"
                     )
     except (InvalidReport, OSError) as exc:
         reason = (

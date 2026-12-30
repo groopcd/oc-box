@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -13,6 +14,7 @@ import textwrap
 import unittest
 import zipfile
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta, timezone
 from email.message import Message
 from pathlib import Path
 from unittest.mock import patch
@@ -1693,6 +1695,165 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
                     )
                 elif not drop_on_patch and delay_listing_until <= 5:
                     self.assertFalse(patched)
+
+    def test_publication_requires_release_notes_naming_accepted_advisories(self):
+        workflow = (APP / ".github/workflows/publish.yml").read_text()
+
+        def job(name, following):
+            return workflow.split(f"\n  {name}:\n", 1)[1].split(
+                f"\n  {following}:\n", 1
+            )[0]
+
+        candidate = job("candidate", "source")
+        github_release = job("github_release", "publish")
+        publish = job("publish", "linkedin")
+
+        # The job that can mint the PyPI token checks out and runs no repository code.
+        self.assertIn("id-token: write", publish)
+        self.assertEqual(
+            re.findall(r"uses: ([^@\s]+)@", publish),
+            ["actions/download-artifact", "pypa/gh-action-pypi-publish"],
+        )
+        self.assertNotIn("tools/", publish)
+        # Listed once, by a job that every audit waits for.
+        self.assertEqual(workflow.count("required_advisories()"), 1)
+        self.assertIn("required_advisories()", candidate)
+        self.assertIn("accepted: ${{ steps.accepted.outputs.accepted }}", candidate)
+        self.assertNotIn("id-token", candidate)
+        self.assertNotIn("contents: write", candidate)
+        for audit, following in (
+            ("source", "distros"),
+            ("sdk_audit", "build"),
+            ("build", "github_release"),
+        ):
+            self.assertIn("    needs: candidate\n", job(audit, following))
+
+        name = "name: Require the release notes to name accepted advisories"
+        steps = [
+            text.split(name, 1)[1].split("      - name:", 1)[0]
+            for text in (github_release, publish)
+        ]
+        self.assertEqual(steps[0], steps[1])
+        self.assertIn("ACCEPTED: ${{ needs.candidate.outputs.accepted }}", steps[0])
+        for text, irreversible in (
+            (github_release, "name: Attach validated assets and publish"),
+            (publish, "name: Publish with PyPI Trusted Publishing"),
+        ):
+            self.assertLess(text.index(name), text.index(irreversible))
+
+        def script(text):
+            return textwrap.dedent(
+                text.split("run: |\n", 1)[1].split("      - name:", 1)[0]
+            )
+
+        listing = script(candidate.split("id: accepted", 1)[1])
+        compare = script(steps[0])
+        shim = self.work / "notes-bin"
+        shim.mkdir()
+        (shim / "gh").write_text('#!/bin/sh\nprintf "%s" "$RELEASE_PAYLOAD"\n')
+        for python in ("python", "python3"):
+            (shim / python).write_text(f'#!/bin/sh\nexec "{sys.executable}" -B "$@"\n')
+        for path in shim.iterdir():
+            path.chmod(0o700)
+
+        def run(body, **env):
+            return subprocess.run(
+                ["bash", "-e", "-o", "pipefail", "-c", body],
+                cwd=self.work,
+                env={"PATH": f"{shim}:/usr/bin:/bin", **env},
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+
+        def listed(entries):
+            """The candidate job's output, with these synthetic release entries."""
+            tools = self.work / "tools"
+            tools.mkdir(exist_ok=True)
+            (tools / "check_security_scan.py").write_text(
+                (APP / "tools/check_security_scan.py").read_text()
+                + "\nfrom datetime import timedelta\ntoday = _today()\n"
+                f"ACCEPTED_ADVISORIES['release'] = {entries}\n"
+            )
+            output = self.work / "output"
+            output.write_text("")
+            result = run(listing, GITHUB_OUTPUT=str(output))
+            return result.returncode, output.read_text().removeprefix("accepted=")
+
+        def entry(identifier, days):
+            return (
+                "{'ecosystem': 'npm', 'package': 'synthpkg', 'version': '1.0',"
+                f" 'ids': {{'{identifier}'}}, 'approved': today,"
+                f" 'until': today + timedelta(days={days}), 'reason': 'Synthetic.'}}"
+            )
+
+        today = datetime.now(timezone.utc).date()
+        nothing = '{"ids": [], "until": null}'
+        self.assertEqual(listed("()"), (0, nothing + "\n"))
+        status, output = listed("({'reason': 'malformed'},)")
+        self.assertNotEqual(status, 0)
+        self.assertEqual(output, "")
+        status, output = listed(
+            f"({entry('CVE-2030-1000', 3)}, {entry('GHSA-2222-3333-4444', 1)})"
+        )
+        self.assertEqual(status, 0)
+        required = json.loads(output)
+        self.assertEqual(
+            required,
+            {
+                "ids": ["CVE-2030-1000", "GHSA-2222-3333-4444"],
+                "until": (today + timedelta(days=1)).isoformat(),
+            },
+        )
+
+        def accepted(**changes):
+            return json.dumps({**required, **changes})
+
+        named = "Accepted: cve-2030-1000 and [this](/GHSA-2222-3333-4444)."
+        yesterday = (today - timedelta(days=1)).isoformat()
+        cases = (
+            ("nothing-required", nothing, "Notes", True),
+            ("nothing-required-no-notes", nothing, None, True),
+            ("named", accepted(), named, True),
+            ("unnamed", accepted(), "Notes", False),
+            ("no-notes", accepted(), None, False),
+            ("one-missing", accepted(), "Accepted: CVE-2030-1000", False),
+            ("longer-id", accepted(), named.replace("1000", "10001"), False),
+            ("hidden", accepted(), f"Notes <!-- {named} -->", False),
+            ("unclosed-comment", accepted(), f"Notes <!-- {named}", False),
+            # A rerun of failed jobs keeps the list and meets a later date.
+            ("expired", accepted(until=yesterday), named, False),
+            ("no-end", accepted(until=None), named, False),
+            ("unreadable-end", accepted(until="later"), named, False),
+            ("not-computed", "", named, False),
+            ("not-an-object", "[]", named, False),
+            ("no-end-key", '{"ids": []}', named, False),
+            ("not-json", "CVE-2030-1000", named, False),
+            ("not-identifiers", accepted(ids=[".*"]), named, False),
+        )
+        tag = "v1.7.123.dev0"
+
+        def compared(value, release):
+            return run(
+                compare,
+                ACCEPTED=value,
+                RELEASE_TAG=tag,
+                RELEASE_ID="91",
+                RELEASE_PAYLOAD=json.dumps(release),
+                RUNNER_TEMP=str(self.work),
+            )
+
+        for label, value, notes, ok in cases:
+            with self.subTest(label):
+                result = compared(value, {"tag_name": tag, "body": notes})
+                self.assertEqual(result.returncode == 0, ok, result.stderr)
+        for label, release in (
+            ("other-release", {"tag_name": "v1.7.0", "body": named}),
+            ("notes-stripped", {"tag_name": tag}),
+        ):
+            with self.subTest(label):
+                self.assertNotEqual(compared(accepted(), release).returncode, 0)
 
     def test_live_tag_recheck_refuses_missing_moved_or_ambiguous_tags(self):
         workflow = (APP / ".github/workflows/publish.yml").read_text()

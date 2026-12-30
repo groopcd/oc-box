@@ -225,7 +225,9 @@ override rather than replacing that selection.
 The npm upgrade fixture audits the generated public plugin SDK dependency tree at all
 reported severities before installing the resolved tree. An advisory or
 failed audit fails the job and therefore blocks PyPI publication through the
-reusable source gate. The launcher scopes dependency overrides for affected
+reusable source gate, unless every advisory has a current
+[accepted entry and no fixed release](release-security.md#accepting-an-advisory-with-no-fix).
+The launcher scopes dependency overrides for affected
 [glob](https://github.com/advisories/GHSA-3g3m-2fjr-6pw4)
 ([additional advisory](https://github.com/advisories/GHSA-qxr8-q827-836c)),
 [minimatch](https://github.com/advisories/GHSA-g3hv-75wg-m249)

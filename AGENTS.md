@@ -59,7 +59,11 @@ Every agent working in this repository must always follow these rules:
   hygiene (no leaked secrets, tokens, private paths, raw errors, or unintended
   bundled files). A failed, skipped, stale, or incomplete audit blocks
   publication; explicit pre-authorization to publish never waives the security
-  audit.
+  audit. In the release's Python and plugin SDK audits, the only exception is an
+  advisory with an expiring entry for which the audit finds no fixed release
+  (`docs/release-security.md#accepting-an-advisory-with-no-fix`). Only the
+  maintainer approves an entry, which the code cannot check: an agent asks, and
+  never adds, extends or edits one itself, even with publishing pre-authorized.
 - **A stale skill or stale documentation blocks every release:** no stable or
   development release is published unless the `oc-box-guide` skill
   (`src/oc_box/agent_skill.md`), the project skills under `.opencode/skills/`,

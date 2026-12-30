@@ -1191,13 +1191,19 @@ class L10WorkflowAndEditorialHardeningTests(unittest.TestCase):
                 self.assertEqual(marker.exists(), not refused)
         helper = (APP / "tools/check_release_artwork.sh").read_text()
         self.assertIn("--require-hashes --only-binary=:all: --no-deps", helper)
-        callers = [
-            path.name
+        callers = {
+            path.name: profiles
             for pattern in (".github/workflows/*.yml", "tools/*.sh")
             for path in APP.glob(pattern)
-            if "--accept-profile" in path.read_text()
-        ]
-        self.assertEqual(callers, ["check_release_artwork.sh"])
+            if (profiles := re.findall(r"--accept-profile (\S+)", path.read_text()))
+        }
+        self.assertEqual(
+            callers,
+            {
+                "publish.yml": ["release"],
+                "check_release_artwork.sh": ["release-artwork"],
+            },
+        )
         self.assertLess(helper.index("grep -q ImageMath"), helper.index("-m venv"))
         audit = helper.index('audit_release_python.sh "$target" "$candidate" --gate')
         self.assertLess(audit, helper.index("from PIL import"))

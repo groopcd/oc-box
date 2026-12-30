@@ -1901,6 +1901,16 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   `success()` below one, and every dependency audit in a skippable job runs again.
   See
   [reusing validation](release-security.md#reusing-validation-when-publishing).
+- **`tools/check_security_scan.py`**: Only the maintainer approves a release
+  advisory acceptance, a rule the code cannot check. Acceptances fail closed:
+  exact match, at most 14 days counting both ends, and no fix in the public
+  records and releases; never trust `pip-audit`'s `fix_versions` alone. The
+  `candidate` job lists the required IDs once, before any audit. `publish`, which
+  holds `id-token: write`, never checks out or runs repository code: it compares
+  that list with the release notes inline and refuses a missing or expired one.
+  Keep the module stdlib-only and standalone; the artwork job extracts it on its
+  own. See
+  [accepting an advisory](release-security.md#accepting-an-advisory-with-no-fix).
 - **`tools/migrate_host_plugins.py` / `tools/host_sandbox.js`**: Opt-in
   plain-host V2 profile preparation; never edit originals or reuse container
   sandbox opt-out as host protection. Mocked runtime tests are not real sandbox

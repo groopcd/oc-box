@@ -264,8 +264,9 @@ jobs:
        (needs.publication_status.result == 'skipped' &&
         needs.candidate_resolve.outputs.route == 'preflight'))
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: 5
     outputs:
+      accepted: ${{ steps.accepted.outputs.accepted }}
       commit: ${{ needs.candidate_resolve.outputs.commit }}
       route: ${{ needs.candidate_resolve.outputs.route }}
       already_published: ${{ needs.publication_status.outputs.already_published }}
@@ -282,6 +283,20 @@ jobs:
         run: |
           [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]
           case "$ROUTE" in preflight|legacy) ;; *) exit 1 ;; esac
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      # Once, before any audit, so a run crossing midnight or a rerun of failed
+      # jobs cannot forget an entry that an audit relied on.
+      - id: accepted
+        name: List the accepted advisories
+        run: |
+          python3 - >> "$GITHUB_OUTPUT" <<'PY'
+          import json
+          from tools.check_security_scan import required_advisories
+          print("accepted=" + json.dumps(required_advisories()))
+          PY
 
   source:
     needs: candidate
@@ -380,7 +395,7 @@ jobs:
           CANDIDATE: ${{ needs.candidate.outputs.commit }}
         run: |
           bash tools/audit_release_python.sh "$RUNNER_TEMP/oc-box-build" "$CANDIDATE" --gate \
-            | tee -a "$GITHUB_STEP_SUMMARY"
+            --accept-profile release | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         if: needs.candidate.outputs.route == 'legacy' && needs.candidate.outputs.release_draft == 'true'
         with:
@@ -614,6 +629,55 @@ jobs:
             }
           ' <<< "$observed")
           test "$peeled" = "$VERIFIED_CANDIDATE"
+      - name: Require the release notes to name accepted advisories
+        env:
+          ACCEPTED: ${{ needs.candidate.outputs.accepted }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+          RELEASE_ID: ${{ needs.candidate.outputs.release_id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$RELEASE_ID" =~ ^[1-9][0-9]*$ ]]
+          gh api --hostname github.com "repos/groopcd/oc-box/releases/$RELEASE_ID" \
+            > "$RUNNER_TEMP/oc-box-release-notes.json"
+          python - <<'PY'
+          from datetime import datetime, timezone
+          import json
+          import os
+          from pathlib import Path
+          import re
+
+          # An empty list requires nothing; no value means it was never computed.
+          if not os.environ.get("ACCEPTED"):
+              raise SystemExit("The accepted advisories were not computed.")
+          accepted = json.loads(os.environ["ACCEPTED"])
+          required, until = accepted["ids"], accepted["until"]
+          assert isinstance(required, list)
+          assert all(
+              isinstance(item, str)
+              and re.fullmatch(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+", item)
+              for item in required
+          )
+          if required:
+              assert re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", until)
+              if datetime.now(timezone.utc).date().isoformat() > until:
+                  raise SystemExit("An accepted advisory expired: see release-security.md")
+          else:
+              assert until is None
+          path = Path(os.environ["RUNNER_TEMP"]) / "oc-box-release-notes.json"
+          release = json.loads(path.read_text())
+          assert release["tag_name"] == os.environ["RELEASE_TAG"]
+          # Names hidden in HTML comments do not count.
+          notes = re.sub(r"<!--.*?(?:-->|\Z)", " ", release["body"] or "", flags=re.S)
+          missing = [
+              item
+              for item in required
+              if not re.search(
+                  rf"(?<![A-Za-z0-9-]){item}(?![A-Za-z0-9-])", notes, re.I
+              )
+          ]
+          if missing:
+              raise SystemExit("The release notes must name " + ", ".join(missing))
+          PY
       - name: Attach validated assets and publish the GitHub release
         env:
           RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
@@ -855,6 +919,55 @@ jobs:
           destination.mkdir()
           for name in sorted(packages):
               shutil.copyfile(bundle / name, destination / name)
+          PY
+      - name: Require the release notes to name accepted advisories
+        env:
+          ACCEPTED: ${{ needs.candidate.outputs.accepted }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+          RELEASE_ID: ${{ needs.candidate.outputs.release_id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$RELEASE_ID" =~ ^[1-9][0-9]*$ ]]
+          gh api --hostname github.com "repos/groopcd/oc-box/releases/$RELEASE_ID" \
+            > "$RUNNER_TEMP/oc-box-release-notes.json"
+          python - <<'PY'
+          from datetime import datetime, timezone
+          import json
+          import os
+          from pathlib import Path
+          import re
+
+          # An empty list requires nothing; no value means it was never computed.
+          if not os.environ.get("ACCEPTED"):
+              raise SystemExit("The accepted advisories were not computed.")
+          accepted = json.loads(os.environ["ACCEPTED"])
+          required, until = accepted["ids"], accepted["until"]
+          assert isinstance(required, list)
+          assert all(
+              isinstance(item, str)
+              and re.fullmatch(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+", item)
+              for item in required
+          )
+          if required:
+              assert re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", until)
+              if datetime.now(timezone.utc).date().isoformat() > until:
+                  raise SystemExit("An accepted advisory expired: see release-security.md")
+          else:
+              assert until is None
+          path = Path(os.environ["RUNNER_TEMP"]) / "oc-box-release-notes.json"
+          release = json.loads(path.read_text())
+          assert release["tag_name"] == os.environ["RELEASE_TAG"]
+          # Names hidden in HTML comments do not count.
+          notes = re.sub(r"<!--.*?(?:-->|\Z)", " ", release["body"] or "", flags=re.S)
+          missing = [
+              item
+              for item in required
+              if not re.search(
+                  rf"(?<![A-Za-z0-9-]){item}(?![A-Za-z0-9-])", notes, re.I
+              )
+          ]
+          if missing:
+              raise SystemExit("The release notes must name " + ", ".join(missing))
           PY
       - name: Recheck the live public tag before uploading
         env:

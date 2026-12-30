@@ -13,7 +13,12 @@ candidate before publishing — including automated static/dependency gates
 site builds), a focused code/workflow/permission/secret-hygiene review of the
 candidate diff, and artifact/content inspection. A failed, skipped, or
 incomplete audit blocks publication; pre-authorization to publish never waives
-this audit.
+this audit. **Never add, extend or edit an advisory acceptance yourself:** only
+the maintainer approves one, so report the blocking advisory and ask, even when
+publishing is pre-authorized. The code checks the entry's form and dates (14
+days counting both ends), the exact match, public data for a fix and the IDs in
+the release notes. It cannot check who approved an entry
+(`docs/release-security.md#accepting-an-advisory-with-no-fix`).
 
 **Mandatory approval gate (unless explicitly pre-authorized):** Always ask the
 user and receive explicit approval before merging or fast-forwarding
@@ -117,7 +122,9 @@ artifacts. Read
   - **Mandatory pre-publication security audit:** Audit the exact release
     candidate before tagging or publishing — confirm CodeQL (Python, JS/TS,
     Actions) and `pip-audit --gate` pass with zero blocking findings (see
-    `docs/release-security.md`), review the diff since the last release for
+    `docs/release-security.md`; while a maintainer-approved advisory acceptance
+    is unexpired, the release notes must name its IDs), review the diff since the
+    last release for
     auth/token boundaries, least-privilege permissions, secret/log hygiene, and
     fail-closed lifecycle safety, verify `website/` builds pass
     `npm ci --ignore-scripts` and `npm audit --audit-level=moderate` when
