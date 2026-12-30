@@ -1,5 +1,6 @@
 """Multi-session discovery, archive isolation and source-deletion regressions."""
 
+import argparse
 import contextlib
 import copy
 import errno
@@ -1701,6 +1702,7 @@ class SessionSyncTests(unittest.TestCase):
         self.data["opencode_version"] = "1.19.5"
         box.atomic_json(self.path, self.data)
         copies, sources, calls, failing = {}, {}, [], {}
+        children = set()
 
         def message(number, text, session):
             return {
@@ -1733,6 +1735,10 @@ class SessionSyncTests(unittest.TestCase):
         def host_run(argv, **_kwargs):
             words = argv[argv.index("--pure") + 1 :]
             action = words[1] if words[0] == "session" else words[0]
+            if action == "db":
+                parent = words[1].split("'")[1]
+                calls.append(("db", parent))
+                return self.result([{"id": "ses_child"}] if parent in children else [])
             if action == "import":
                 incoming = box.read_json(Path(words[1]))
                 ident = incoming["info"]["id"]
@@ -1797,6 +1803,7 @@ class SessionSyncTests(unittest.TestCase):
             lose_record=lose_record,
             message=message,
             failing=failing,
+            children=children,
         )
 
     def test_v1_new_conversation_is_looked_up_once_then_imported(self):
@@ -1915,10 +1922,146 @@ class SessionSyncTests(unittest.TestCase):
         host.calls.clear()
         host.sync()
         self.assertEqual(
-            [action for action, _ in host.calls], ["export", "delete", "import"]
+            [action for action, _ in host.calls], ["export", "db", "delete", "import"]
         )
         (copied,) = host.copies.values()
         self.assertEqual([m["parts"][0]["text"] for m in copied["messages"]], ["first"])
+
+    def test_v1_replacement_never_takes_a_child_conversation_with_it(self):
+        host = self.v1_host()
+        host.workspace("ses_root", "Root", "first", "undone")
+        host.sync()
+        ((ident, _),) = host.copies.items()
+        host.children.add(ident)
+        for recorded in (True, False):
+            with self.subTest(recorded=recorded):
+                if recorded:
+                    host.workspace("ses_root", "Root", "first")
+                else:  # Without a record, nothing on the host may be missing.
+                    host.lose_record("ses_root")
+                    host.workspace("ses_root", "Root", "first", "undone", "more")
+                host.calls.clear()
+                with self.assertRaisesRegex(box.BoxError, "linked child sessions"):
+                    host.sync()
+                self.assertNotIn(("delete", ident), host.calls)
+                self.assertEqual(len(host.copies[ident]["messages"]), 2)
+
+    def purge_host(self, version):
+        """Recorded host copies of each kind, and a purge that deletes them."""
+        self.data["opencode_version"] = version
+        box.atomic_json(self.path, self.data)
+        native = version.startswith("2.")
+        names = ("clean", "written", "parent", "gone")
+        idents = {name: f"ses_abc123_{name}" for name in names}
+        typed = {"written": "msg_typed"}
+
+        def message(name):
+            ident = typed.get(name, f"msg_abc123_{name}")
+            if native:
+                return {"id": ident, "type": "user", "time": {"created": 1}}
+            return {"info": {"id": ident}, "parts": []}
+
+        def document(name):
+            value = {"info": {"id": idents[name], "title": name}}
+            value["messages"] = [message(name)]
+            if native:
+                value["info"] = self.session(idents[name])
+            else:
+                value["messages"][0]["info"]["sessionID"] = idents[name]
+            return value
+
+        copies = {idents[n]: document(n) for n in names if n != "gone"}
+        deleted, broken = [], set()
+
+        def host_run(argv, **_kwargs):
+            words = [word for word in argv if word not in ("oc", "--pure")]
+            missing = subprocess.CompletedProcess(argv, 1, "", "")
+            if words[0] == "db":
+                parent = words[1].split("'")[1]
+                return self.result([{}] if parent == idents["parent"] else [])
+            if words[:2] == ["api", "get"]:
+                ident = words[2].rsplit("/", 1)[-1]
+                if "parentID=" in ident:
+                    parent = ident.split("parentID=")[1].split("&")[0]
+                    data = [{}] if parent == idents["parent"] else []
+                    return self.result({"data": data, "cursor": {}})
+                if ident in copies:
+                    return self.result({"data": {}})
+                missing.stdout = json.dumps({"_tag": "SessionNotFoundError"})
+                return missing
+            ident = words[-1]
+            if "delete" in words:
+                self.assertIn(ident, copies, "deleted a copy that is not there")
+                deleted.append(ident)
+                return self.result(None)
+            if ident in broken:
+                missing.stderr = "private-host-failure"
+                return missing
+            if ident not in copies:
+                missing.stderr = f"Error: Session not found: {ident}"
+                return missing
+            return self.result(copies[ident])
+
+        state = box.session_state(self.path)
+        state["host_sessions"] = {f"ses_{n}": idents[n] for n in names}
+        state["synced"] = {f"ses_{n}": "0" * 64 for n in names}
+        box.atomic_json(box.session_file(self.path), state)
+
+        def purge():
+            args = argparse.Namespace(yes=True, delete_sessions=True, all=False)
+            with (
+                patch.object(box, "detect_opencode_release", return_value=version),
+                patch.object(box, "inspect_owned", return_value=None),
+                patch.object(box, "stop_container"),
+                patch.object(box, "remove_resources"),
+                patch.object(box, "host_command", lambda _data, *a: ["oc", *a]),
+                patch.object(box, "private_host_env", return_value={}),
+                patch.object(box, "run", side_effect=host_run),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()) as stderr,
+            ):
+                box.purge(self.path, self.data, args)
+            return stderr.getvalue()
+
+        return SimpleNamespace(
+            purge=purge, idents=idents, deleted=deleted, broken=broken
+        )
+
+    def test_purge_deletes_only_host_copies_that_are_its_own(self):
+        for version, export in (
+            ("2.2.6", "opencode session export"),
+            ("1.19.5", "opencode export"),
+        ):
+            with self.subTest(version=version):
+                if not self.path.exists():  # The previous purge removed it.
+                    self.path, self.data = box.create_workspace(
+                        self.project, "tumbleweed"
+                    )
+                host = self.purge_host(version)
+                shown = host.purge()
+                self.assertEqual(host.deleted, [host.idents["clean"]])
+                self.assertFalse(self.path.exists())
+                lines = shown.splitlines()
+                (written,) = [l for l in lines if host.idents["written"] in l]
+                self.assertIn("written there", written)
+                self.assertIn(f"`{export} ID`", written)
+                (parent,) = [l for l in lines if host.idents["parent"] in l]
+                self.assertIn("child conversations", parent)
+                # 2.x says for certain that a copy is gone; 1.x cannot.
+                self.assertEqual(
+                    host.idents["gone"] in shown, version.startswith("1.")
+                )
+                self.assertNotIn(host.idents["clean"], shown)
+
+    def test_purge_deletes_nothing_when_a_host_copy_cannot_be_checked(self):
+        host = self.purge_host("2.2.6")
+        host.broken.add(host.idents["written"])
+        with self.assertRaisesRegex(box.BoxError, "Nothing was deleted") as raised:
+            host.purge()
+        self.assertIn(host.idents["written"], str(raised.exception))
+        self.assertNotIn("private-", str(raised.exception))
+        self.assertEqual(host.deleted, [])
+        self.assertTrue(self.path.exists())
 
     def test_v1_stale_unrecorded_copy_is_replaced_whole(self):
         host = self.v1_host()
@@ -1929,7 +2072,7 @@ class SessionSyncTests(unittest.TestCase):
         host.calls.clear()
         host.sync()
         self.assertEqual(
-            [action for action, _ in host.calls], ["export", "delete", "import"]
+            [action for action, _ in host.calls], ["export", "db", "delete", "import"]
         )
         (copied,) = host.copies.values()
         self.assertTrue(copied["info"]["title"].endswith("] After"))

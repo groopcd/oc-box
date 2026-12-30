@@ -2,6 +2,7 @@ import argparse
 import contextlib
 import io
 import json
+import subprocess
 import os
 import shutil
 from pathlib import Path
@@ -191,10 +192,17 @@ class StaleWorkspaceTests(unittest.TestCase):
     def test_explicit_session_deletion_does_not_create_retired_history(self):
         self.args.delete_sessions = True
         before = (self.project / box.MARKER).read_bytes()
+
+        def answer(argv, **_kwargs):
+            # The copy is read, and checked for children, before it is deleted.
+            copied = {"info": {"id": self.ident}, "messages": []}
+            output = json.dumps(copied) if "export" in argv else "[]"
+            return subprocess.CompletedProcess(argv, 0, output, "")
+
         with (
             patch.object(box, "stop_container"),
             patch.object(box, "remove_resources"),
-            patch.object(box, "run") as host_cli,
+            patch.object(box, "run", side_effect=answer) as host_cli,
             patch.object(box, "retain_archive_provenance") as keep,
             contextlib.redirect_stdout(io.StringIO()),
         ):

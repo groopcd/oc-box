@@ -333,9 +333,12 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   (switch and end-of-run markers aside) is kept, named and its record dropped. Every delete
   before a re-import looks first: the direct writer in its own server, both
   command-line paths, and background sync, which leaves a kept copy to exit sync.
-  Messages removed in the workspace keep their namespace and are still removed. Background sync leaves
-  unverified copies to the exit sync, and `purge --delete-sessions` deletes only
-  verified ones.
+  Messages removed in the workspace keep their namespace and are still removed.
+  Native delete takes child conversations with it, on 1.x (found with `db`) and
+  2.x alike, so no copy with children is deleted. Purge checks every recorded
+  copy before deleting any: one written on the host or with children is kept and
+  named, and one that cannot be checked stops purge with nothing deleted. Background sync leaves
+  unverified copies to the exit sync.
   Container exports are untrusted: before any archive or host import, require
   unique message/part IDs and parts that belong to their message and session,
   and refuse a 2.x-shaped export from a 1.x workspace. A 1.x host imports

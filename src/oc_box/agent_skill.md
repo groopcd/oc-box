@@ -288,8 +288,10 @@ holds a one-use token.
   Save it first with `opencode session export ID > ID.json` (1.x: `opencode
   export ID > ID.json`), delete it on the host with `opencode session delete ID`,
   then run `oc-box sync`.
-  `purge --delete-sessions` and `--all` also keep host copies whose last write
-  they did not verify.
+  `purge --delete-sessions` and `--all` check each host copy first. They keep and
+  name those whose last write was not verified, those written on the host and
+  those with child conversations there. If one cannot be checked, nothing is
+  deleted and the workspace is kept.
 - Quitting OpenCode 2.x while turns, background commands or subagents (yours
   included) are running makes `oc-box` ask whether to wait (Enter) or stop (`s`).
   Closing the terminal window skips that question and the history sync, and
