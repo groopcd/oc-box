@@ -89,13 +89,15 @@ def tool_servers(path, *, allow=(), remove=()):
     ``path`` is the workspace registration. Only private host state is touched:
     nothing is started, and a run reads the list when it starts.
     """
-    return _private_list(path, "tool_servers", allow, remove)
+    limit = protocol.TOOL_SERVERS, "servers-limit"
+    return _private_list(path, "tool_servers", limit, allow, remove)
 
 
 def services(path, *, allow=(), remove=()):
     """The local services a run's supervisor may open, after any change. Only
     private host state is touched, as for ``tool_servers``."""
-    return _private_list(path, "services", allow, remove)
+    limit = protocol.SERVICES, "services-limit"
+    return _private_list(path, "services", limit, allow, remove)
 
 
 def required_checks(path, *, add=None, remove=None):
@@ -172,7 +174,7 @@ def lacks(workspace_id, feature, *, state_root=None):
     return view is None or feature not in view["capabilities"]
 
 
-def _private_list(path, kind, allow, remove):
+def _private_list(path, kind, limit, allow, remove):
     if __package__:
         from . import factory_orch
     else:
@@ -192,10 +194,14 @@ def _private_list(path, kind, allow, remove):
             names = set(read(directory))
             changed = (names | set(allow)) - set(remove)
             if changed != names:
+                if len(changed) > limit[0]:
+                    raise FactoryError(limit[1])
                 save(directory, changed)
             return sorted(changed)
         finally:
             os.close(directory)
+    except FactoryError:
+        raise
     except (OSError, ValueError, RecursionError):
         raise FactoryError("storage") from None
 
