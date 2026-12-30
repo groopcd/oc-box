@@ -1670,7 +1670,7 @@ class SessionSyncTests(unittest.TestCase):
                     self.assertIn(expected, named)
                     self.assertIn("'oc-box sync'", named)
                     if case == "kept":
-                        self.assertIn("'opencode session export ID'", named)
+                        self.assertIn("'opencode session export ID > ID.json'", named)
                         self.assertIn("'opencode session delete ID'", named)
                     self.assertNotIn("private-", stdout.getvalue() + stderr.getvalue())
                     self.assertNotIn("History synced.", stdout.getvalue())
@@ -1935,7 +1935,7 @@ class SessionSyncTests(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()) as stderr:
             host.sync(command_line)
         (named,) = [line for line in stderr.getvalue().splitlines() if ident in line]
-        self.assertIn("'opencode export ID'", named)
+        self.assertIn("'opencode export ID > ID.json'", named)
         self.assertNotIn("session export", stderr.getvalue())
         self.assertNotIn("private-", stderr.getvalue())
 
