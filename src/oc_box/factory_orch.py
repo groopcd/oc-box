@@ -4238,8 +4238,10 @@ class Orchestrator:
         ``run_recover`` reports ``applied`` only for this run's own head.
         """
         outcome, link = None, None
+        identity = baseline = None
         try:
             with self._host.admission(30):
+                identity, baseline = self._host.identity(), self._host.stop_baseline()
                 link, _ = self._engine(run.id, "tool")
                 outcome = factory_orch_stages.run_recover(_Stages(self, run, link))
                 if outcome.state == "applied":
@@ -4254,6 +4256,9 @@ class Orchestrator:
             if outcome is None:
                 outcome = protocol.Outcome("ready", "checkout")
                 run.details["apply"] = "The workspace was not ready; try again"
+            # The container may be another than the one the run was made in: the
+            # watcher compares with this one, or takes the next one it sees.
+            run.identity, run.stop_baseline = identity, baseline
             unfinished = outcome.reason == "checkout"
             if before == "uncertain" and unfinished:
                 run.state, run.reason, run.failed_stage = "uncertain", "uncertain", 4
