@@ -1733,20 +1733,23 @@ def run(
                 kwargs["input"] = stdin_prefix.decode("utf-8") + (existing_input or "")
             else:
                 kwargs["input"] = bytes(stdin_prefix) + (existing_input or b"")
+        # `podman exec -i` reads its stdin, so a captured call or a setup step
+        # given no input would take what the user is typing into the window.
+        if (
+            (capture or preparation is not None)
+            # A limited capture feeds its own empty input, and takes no stdin.
+            and not (capture and output_limit is not None)
+            and "input" not in kwargs
+            and "stdin" not in kwargs
+            and "exec" in command
+            and ("-i" in command or "--interactive" in command)
+        ):
+            kwargs["stdin"] = subprocess.DEVNULL
         if capture and output_limit is not None:
             result = _capture_limited(
                 invoke, command, output_limit, one_session=one_session, **kwargs
             )
         elif capture:
-            # `podman exec -i` reads its stdin, so a captured call given no
-            # input would take what the user is typing into the window.
-            if (
-                "input" not in kwargs
-                and "stdin" not in kwargs
-                and "exec" in command
-                and ("-i" in command or "--interactive" in command)
-            ):
-                kwargs["stdin"] = subprocess.DEVNULL
             # Mainline OpenCode can truncate large exports when stdout is a
             # pipe. Use regular files for captured CLI output instead.
             with (

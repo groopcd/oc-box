@@ -485,6 +485,27 @@ class CapturedExecInputTests(unittest.TestCase):
         )
         self.assertEqual(self.remaining_after(arguments), b"")
 
+    def test_a_setup_step_leaves_typed_keys_unread_even_when_it_shows_output(self):
+        arguments = ("exec", "-i", "container", "true")
+        output = box.lifecycle_output
+        for tracked, live in ((True, False), (True, True), (False, False)):
+            with (
+                self.subTest(tracked=tracked, live=live),
+                patch.object(output, "preparing_environment", return_value=tracked),
+                patch.object(output, "live_preparation_output", return_value=live),
+            ):
+                left = self.remaining_after(
+                    arguments, preparation="plugin-dependencies"
+                )
+                self.assertEqual(left, b"typed keys")
+
+    def test_a_captured_command_with_an_output_limit_still_runs(self):
+        # That path feeds an empty input of its own, so it takes no stdin here.
+        left = self.remaining_after(
+            ("exec", "-i", "container", "true"), capture=True, output_limit=1024
+        )
+        self.assertEqual(left, b"typed keys")
+
     def test_a_command_with_its_own_stdin_prefix_still_runs(self):
         command = box.ContainerCommand(
             ["podman", "exec", "-i", "container", "true"],
