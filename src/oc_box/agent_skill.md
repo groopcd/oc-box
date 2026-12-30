@@ -289,10 +289,10 @@ holds a one-use token.
 **Permissions that stop live history sync**
 
 - If `oc-box` says others can write to an OpenCode folder, live sync and recovery
-  stay off until that is fixed with the `chmod go-w` command it prints; the sync
-  when quitting still runs. A personal group
-  (Ubuntu's default) is accepted; a shared group, network accounts or an access
-  list are not.
+  stay off until that is fixed with the `chmod -R go-w` command it prints; the
+  sync when quitting still runs. A personal group
+  (Ubuntu's default) is accepted; a shared group, network accounts, an access
+  list or a network filesystem that cannot report one are not.
 
 **Timing**
 

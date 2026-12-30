@@ -13,6 +13,7 @@ import fcntl
 import functools
 import grp
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -1901,7 +1902,9 @@ def _has_access_list(target):
             follow_symlinks=isinstance(target, int),
         )
     except OSError as error:
-        return error.errno not in (errno.ENODATA, errno.EOPNOTSUPP)
+        # Only "there is none" clears it. A network filesystem that cannot
+        # answer may still grant others what its server's list says.
+        return error.errno != errno.ENODATA
     return True
 
 
@@ -1920,24 +1923,36 @@ def _writable_by_others(info, target):
     return not _group_is_own(info.st_gid) or _has_access_list(target)
 
 
+def _history_items(folder):
+    """What history sync checks in a native folder, the folder itself first."""
+    yield folder
+    with contextlib.suppress(OSError):
+        yield from folder.glob("*.db*")
+    yield folder / "blobs"
+    with contextlib.suppress(OSError):
+        yield from itertools.islice((folder / "blobs").iterdir(), MAX_BLOB_ENTRIES)
+
+
 def folders_writable_by_others():
-    """The computer's OpenCode folders whose permissions stop history sync."""
+    """The computer's OpenCode folders where permissions stop history sync."""
     found = []
     for variable, fallback in (
         ("XDG_STATE_HOME", ".local/state"),
         ("XDG_DATA_HOME", ".local/share"),
     ):
         folder = Path(os.environ.get(variable) or Path.home() / fallback) / "opencode"
-        try:
-            with _native_directory(
-                folder, time.monotonic() + 1.0, "host-service-state", owner=False
-            ) as fd:
-                if fd is not None:
-                    info = os.fstat(fd)
-                    if info.st_uid == os.getuid() and _writable_by_others(info, fd):
-                        found.append(folder)
-        except (Refusal, OSError):
-            continue
+        for item in _history_items(folder):
+            try:
+                info = item.lstat()
+            except OSError:
+                continue
+            if (
+                not stat.S_ISLNK(info.st_mode)
+                and info.st_uid == os.getuid()
+                and _writable_by_others(info, os.fspath(item))
+            ):
+                found.append(folder)
+                break
     return found
 
 

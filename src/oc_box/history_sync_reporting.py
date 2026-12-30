@@ -30,8 +30,8 @@ def _open_folder_hint():
         return ""
     names = " ".join(shlex.quote(str(folder)) for folder in folders)
     return (
-        f"Others can write to {names}, which stops live history sync and recovery. "
-        f"If that is not intended, run: chmod go-w {names}"
+        "Others can write to OpenCode's history files, which stops live history "
+        f"sync and recovery. If that is not intended, run: chmod -R go-w {names}"
     )
 
 
@@ -249,9 +249,6 @@ def _report_history_result(box, report, *, recovered, error):
         status = "History partially synced" if report.verified else "History not synced"
         detail = _HISTORY_FAILURE_DETAILS.get(reason, "verification did not finish")
         guidance = interruption
-        if {reason, source_refusal} & _FOLDER_REASONS:
-            hint = _open_folder_hint()
-            guidance += f" {hint}." if hint else ""
         quiet_refused = (
             reason == "sync-failed"
             and report.manual
@@ -391,6 +388,11 @@ def _report_history_result(box, report, *, recovered, error):
         except (OSError, ValueError):
             # A closed output stream cannot turn a verified sync into failure.
             return
+    if reason is not None and {reason, source_refusal} & _FOLDER_REASONS:
+        hint = _open_folder_hint()
+        if hint:
+            with contextlib.suppress(OSError, ValueError):
+                startup_output.line(f"oc-box: {hint}", file=sys.stderr, flush=True)
     # Deleting a host copy is no advice to give while its state is unverified.
     if report.reason not in (
         "cleanup-unverified",

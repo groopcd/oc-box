@@ -6336,8 +6336,9 @@ still runs. Write access for your own group counts only if
 that group could hold someone else, so the personal group and `002` umask that
 Ubuntu gives each user are fine. It still counts when the group has another
 member, when accounts come from a directory service such as LDAP or SSSD, or
-when the item has an access list. In that case `oc-box` names the folder and
-prints the `chmod go-w` command; it never changes permissions itself.
+when the item has an access list or is on a filesystem that cannot report one.
+In that case `oc-box` prints the `chmod -R go-w` command for the folders
+concerned; it never changes permissions itself.
 
 Mutually exclusive with `--no-live-history-sync`. Attached TUI and web clients
 reject both flags; a running owner is never live-toggled. V1 workspaces ignore

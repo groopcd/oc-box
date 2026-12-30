@@ -14,6 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from oc_box import history_reader as reader
+from oc_box import history_recovery, oc_box
 from oc_box import history_sync_reporting as reporting
 
 
@@ -180,7 +181,62 @@ class FolderPermissionTests(unittest.TestCase):
                 self.assertEqual(reader.folders_writable_by_others(), [])
             with self.group(False):
                 reporting.warn_host_service("2.6.7")
-        self.assertIn(f"chmod go-w {self.folder}", output.getvalue())
+        self.assertIn(f"chmod -R go-w {self.folder}\n", output.getvalue())
+
+    def test_a_filesystem_that_cannot_report_access_lists_is_refused(self):
+        def fail(number):
+            return patch.object(
+                reader.os, "getxattr", side_effect=OSError(number, "synthetic")
+            )
+
+        check = reader.host_service_registration_present
+        with self.group(True):
+            with fail(errno.ENODATA):
+                self.assertFalse(check(self.deadline(), root=self.folder))
+            for number in (errno.EOPNOTSUPP, errno.EACCES):
+                with fail(number), self.assertRaises(reader.Refusal):
+                    check(self.deadline(), root=self.folder)
+
+    def test_open_blobs_or_database_files_are_reported_too(self):
+        environment = {
+            "XDG_STATE_HOME": str(self.root / "absent"),
+            "XDG_DATA_HOME": str(self.root),
+        }
+        (self.folder / "blobs").mkdir()
+        items = (self.folder / "blobs", self.folder / "blobs" / ("a" * 64),
+                 self.folder / "opencode.db")
+        for item in items[1:]:
+            item.write_bytes(b"")
+        with patch.dict(os.environ, environment), self.group(False):
+            for opened in items:
+                for item in (self.folder, *items):
+                    item.chmod(0o755)
+                with self.subTest(opened=opened.name):
+                    self.assertEqual(reader.folders_writable_by_others(), [])
+                    opened.chmod(0o775)
+                    self.assertEqual(
+                        reader.folders_writable_by_others(), [self.folder]
+                    )
+
+    def test_a_refused_sync_ends_with_a_command_that_can_be_copied(self):
+        report = history_recovery.Report(manual=True)
+        report.reason = "blob-state"
+        output = io.StringIO()
+        with (
+            patch.object(
+                reader, "folders_writable_by_others", return_value=[self.folder]
+            ),
+            patch.object(reporting.lifecycle_output, "record"),
+            patch.object(reporting.lifecycle_output, "concise", return_value=True),
+            contextlib.redirect_stderr(output),
+        ):
+            reporting._report_history_result(
+                oc_box, report, recovered=False, error=None
+            )
+        hint = next(
+            line for line in output.getvalue().splitlines() if "chmod" in line
+        )
+        self.assertTrue(hint.endswith(f"chmod -R go-w {self.folder}"), hint)
 
 
 if __name__ == "__main__":

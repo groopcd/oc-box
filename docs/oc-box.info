@@ -6981,9 +6981,10 @@ you quit still runs.  Write access for your own group counts only if
 that group could hold someone else, so the personal group and ‘002’
 umask that Ubuntu gives each user are fine.  It still counts when the
 group has another member, when accounts come from a directory service
-such as LDAP or SSSD, or when the item has an access list.  In that case
-‘oc-box’ names the folder and prints the ‘chmod go-w’ command; it never
-changes permissions itself.
+such as LDAP or SSSD, or when the item has an access list or is on a
+filesystem that cannot report one.  In that case ‘oc-box’ prints the
+‘chmod -R go-w’ command for the folders concerned; it never changes
+permissions itself.
 
 Mutually exclusive with ‘--no-live-history-sync’.  Attached TUI and web
 clients reject both flags; a running owner is never live-toggled.  V1
@@ -9148,19 +9149,19 @@ Node: Synopsis930
 Node: Description7218
 Node: Commands13395
 Node: Options309367
-Node: Lifecycle and persistence418209
-Node: Distribution images421712
-Node: Sessions and recovery427371
-Node: Devices and host permissions435008
-Node: Resource reports437365
-Node: Configuration and environment440345
-Node: Files461536
-Node: Exit status472534
-Node: Examples473942
-Node: Troubleshooting476110
-Node: Installation and manuals491773
-Node: Authors and license502564
-Node: See also503171
+Node: Lifecycle and persistence418262
+Node: Distribution images421765
+Node: Sessions and recovery427424
+Node: Devices and host permissions435061
+Node: Resource reports437418
+Node: Configuration and environment440398
+Node: Files461589
+Node: Exit status472587
+Node: Examples473995
+Node: Troubleshooting476163
+Node: Installation and manuals491826
+Node: Authors and license502617
+Node: See also503224
 
 End Tag Table
 
