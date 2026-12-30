@@ -138,6 +138,8 @@ def content(run, previous, history):
         ended["acknowledged"] = run.acknowledged
     if run.restored:
         return None if previous is None else {**previous, **ended}
+    if not run.plan and run.result is None:
+        return None  # only a goal: quick starts and stops must not crowd out reports
     report = {
         "version": 1,
         "run_id": run.id,

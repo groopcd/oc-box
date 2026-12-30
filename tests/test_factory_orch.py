@@ -6090,6 +6090,14 @@ class ReportTests(StoredResultsCase):
             cli("--show", run_id)
         self.assertEqual(cli("--clear"), "Removed 0 reports.\n")
 
+    def test_a_run_that_ends_before_its_plan_leaves_no_report(self):
+        self.turn()
+        self.engines.hold.add("planner")
+        run_id = self.start()
+        self.call("orch_stop", run_id=run_id)
+        self.in_state(run_id, "stopped")
+        self.assertFalse((self.folder / "reports" / f"{run_id}.json").exists())
+
     def test_the_newest_are_kept_and_large_ones_are_cut(self):
         check = {"name": "c", "argv": ["x"], "state": "passed", "output": "\n" * 16384}
         with factory_orch_daemon.state_folder(self.registration, create=True) as fd:

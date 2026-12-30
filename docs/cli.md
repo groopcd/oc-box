@@ -3105,6 +3105,8 @@ oc-box factory reports --remove RUN_ID  # or --clear
 While they are on for a workspace, the coordinator writes one report per run in
 the private `factory/reports/` folder of the workspace's state, when a plan is
 offered, when a run becomes ready, failed or stopped, and on apply and discard.
+A run that ends before it has a plan gets no report, since it would hold little
+beyond the goal.
 A report holds the run's ID, times, base and head, models and options, goal,
 plan, check results with the last 16 KiB of each output, reviews, changed and
 flagged paths, conflicts, outcome, the confirmations given at apply, your plan
