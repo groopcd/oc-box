@@ -3,7 +3,8 @@
 A check whose program is ``oc-box-screenshot`` is run by this file, which the
 engine passes to ``python3 -I -B -c`` inside the offline agent sandbox: it
 starts headless Chromium, driven over the DevTools pipe, then the server command,
-loads the page and prints one JSON report. Stdlib only.
+loads the page and prints a line for each picture and one short JSON report.
+Stdlib only.
 
 Nothing outside the sandbox runs the workspace's browser. The engine only looks
 for its name (``installed``); whether it starts and draws text is asked in there
@@ -38,6 +39,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 
 NAME = "oc-box-screenshot"
 USAGE = (
@@ -78,8 +80,15 @@ _SIDE = range(200, 4097)
 _PIXELS = 4_194_304  # what file_preview_png accepts
 TIMEOUT, MAX_TIMEOUT = 120, 600
 SHOT_BYTES = 4 * 1024 * 1024  # of one PNG, as file_preview_png accepts it
-REPORT_LIMIT = 24 * 1024 * 1024  # the whole report
+KEPT_BYTES = 1024 * 1024  # of one as the report carries it, canonical
 _LINES, _LINE = 60, 300
+# What is parsed outside the sandbox: the report's own line, at its longest the
+# driver's lines with every character escaped. The pictures are only decoded.
+_META = 256 * 1024
+_PICTURE_LINE = (KEPT_BYTES + 2) // 3 * 4
+REPORT_LIMIT = SIZES * (_PICTURE_LINE + 1) + _META + 64 * 1024  # the whole output
+# Precedes the source of file_preview_png, which the sandbox cannot import.
+NORMALIZER = "--png"
 _MESSAGE = 16 * 1024 * 1024  # one DevTools message, a screenshot included
 _SETTLE = 0.5
 _VERSION = "oc_box_screenshot"
@@ -187,33 +196,33 @@ def find_browser(folder, sockets, search=_SEARCH):
 def read_report(output):
     """``(passed, lines, [(size, png), ...])`` from the driver's output, or None.
 
-    The output is untrusted: only the last line counts, within fixed bounds. The
-    PNG bytes still have to go through ``file_preview_png.normalize``.
+    The output is untrusted. Only a short last line is parsed as JSON; the lines
+    before it are the pictures, one each in base64, which are only decoded. They
+    still have to pass ``file_preview_png.validate_canonical``.
     """
-    lines = bytes(output).rstrip(b"\n").rsplit(b"\n", 1)
+    parts = bytes(output).rstrip(b"\n").rsplit(b"\n", SIZES + 1)
+    last = parts.pop()
+    if len(last) > _META:
+        return None
     try:
-        report = json.loads(lines[-1])
-        if set(report) != {_VERSION, "passed", "lines", "shots"}:
+        report = json.loads(last)
+        if set(report) != {_VERSION, "passed", "lines", "sizes"}:
             return None
-        passed, text, shots = report["passed"], report["lines"], report["shots"]
+        passed, text, sizes = report["passed"], report["lines"], report["sizes"]
         if (
             type(passed) is not bool
             or type(text) is not list
             or len(text) > _LINES
             or any(type(line) is not str or len(line) > _LINE for line in text)
-            or type(shots) is not list
-            or len(shots) > SIZES
+            or type(sizes) is not list
+            or len(sizes) > min(SIZES, len(parts))
         ):
             return None
         pictures = []
-        for shot in shots:
-            size, data = shot["size"], shot["png"]
-            if not _SIZE.fullmatch(size):
+        for size, data in zip(sizes, parts[len(parts) - len(sizes) :]):
+            if not _SIZE.fullmatch(size) or len(data) > _PICTURE_LINE:
                 return None
-            png = base64.b64decode(data, validate=True)
-            if len(png) > SHOT_BYTES:
-                return None
-            pictures.append((size, png))
+            pictures.append((size, base64.b64decode(data, validate=True)))
     except (ValueError, KeyError, TypeError, RecursionError, binascii.Error):
         return None
     return passed, text, pictures
@@ -240,15 +249,16 @@ class _Report:
         self.note(line)
 
     def printed(self):
-        return json.dumps(
+        report = json.dumps(
             {
                 _VERSION: 1,
                 "passed": self.passed,
                 "lines": self.lines,
-                "shots": self.shots,
+                "sizes": [size for size, _ in self.shots],
             },
             ensure_ascii=True,
         )
+        return "\n".join([*(picture for _, picture in self.shots), report])
 
 
 def _tail(stream, kept):
@@ -514,7 +524,7 @@ def _capture(browser, url, width, height, selector, report):
     if len(data) * 3 // 4 > SHOT_BYTES:
         report.note(f"The screenshot at {size} is too large to keep.")
     else:
-        report.shots.append({"size": size, "png": data})
+        report.shots.append((size, data))
 
 
 def _log_tail(path, limit=2000):
@@ -584,9 +594,29 @@ def _probe():
         shutil.rmtree(profile, ignore_errors=True)
 
 
+def _keep(report, normalizer):
+    """Make each picture as the host keeps it, from the source of
+    ``file_preview_png``. Reading what a page drew can be made to cost seconds:
+    that is spent here, in the sandbox, and only the shape is checked outside."""
+    taken, report.shots = report.shots, []
+    for size, data in taken:
+        picture = None
+        with contextlib.suppress(Exception):  # no normalizer, or not such a PNG
+            preview = types.ModuleType("file_preview_png")
+            exec(compile(normalizer, "file_preview_png.py", "exec"), preview.__dict__)
+            picture, _ = preview.normalize(base64.b64decode(data))
+        if picture is None or len(picture) > KEPT_BYTES:
+            report.note(f"The screenshot at {size} could not be kept.")
+        else:
+            report.shots.append((size, base64.b64encode(picture).decode("ascii")))
+
+
 def main(argv):
     """``--probe`` says by its status whether screenshot checks can run here;
     otherwise ``argv`` is a check's arguments, and a report is printed."""
+    normalizer = None
+    if argv[:1] == [NORMALIZER]:
+        normalizer, argv = argv[1], argv[2:]
     if argv == [PROBE]:
         return 0 if _probe() else 1
     report = _Report()
@@ -596,6 +626,7 @@ def main(argv):
         report.fail(str(problem))
     except Exception as error:  # never lose what was found
         report.fail(f"The screenshot check failed ({type(error).__name__}).")
+    _keep(report, normalizer)  # after the browser and the server have ended
     print("\n" + report.printed(), flush=True)
     return 0 if report.passed else 1
 
