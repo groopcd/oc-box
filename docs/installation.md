@@ -256,7 +256,10 @@ data. The receipt is local filesystem evidence, not a signature. A missing or
 stale receipt cannot authorize verified removal. A failed removal may restore
 the original launcher names while changing their filesystem metadata; if the
 receipt no longer verifies, reinstall with the verified installer before
-retrying. Do not edit the receipt or remove retained staging blindly.
+retrying. After `oc-box upgrade --rollback` the restored release's receipt is
+stale in the same way; run the command that rollback printed (see
+[`--rollback`](cli.md#--rollback)). Do not edit the receipt or remove retained
+staging blindly.
 
 Verified removal and automatic handoff require local Linux filesystem
 semantics, including cooperating `flock` locks on the same inodes and atomic

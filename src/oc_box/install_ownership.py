@@ -43,6 +43,13 @@ class OwnershipError(ValueError):
     """Fixed refusal; underlying paths, metadata and errors stay private."""
 
 
+class ReactivatedError(OwnershipError):
+    """The same refusal, where the active link was made again after the install.
+
+    A rollback does this. The type only lets callers explain the refusal.
+    """
+
+
 @dataclass(frozen=True)
 class InstallArtifact:
     path: Path
@@ -357,6 +364,8 @@ def inspect_active_installation(home, release):
         return _snapshot(
             layout._absolute(home), layout._absolute(release), activation=True
         )
+    except ReactivatedError:
+        raise
     except (OSError, ValueError, RuntimeError, KeyError, TypeError):
         raise OwnershipError("The active installation could not be verified.") from None
 
@@ -717,9 +726,20 @@ def _snapshot(
                     or not matches(entry[1], item.stamp)
                     or entry[2] != item.link
                 ):
-                    raise OwnershipError(
-                        "The installation no longer matches its inventory."
-                    )
+                    refusal = OwnershipError
+                    # Same folder and target, but another inode and write time.
+                    if (
+                        path == install / "current"
+                        and isinstance(entry, list)
+                        and len(entry) == 3
+                        and matches(entry[0], item.parent[:-1])
+                        and entry[2] == item.link
+                        and isinstance(entry[1], list)
+                        and len(entry[1]) == len(item.stamp)
+                        and (entry[1][1], entry[1][7]) != (item.stamp[1], item.stamp[7])
+                    ):
+                        refusal = ReactivatedError
+                    raise refusal("The installation no longer matches its inventory.")
             artifacts.append(item)
 
         path = install / "current"

@@ -194,7 +194,7 @@ class ReleasePruningTests(unittest.TestCase):
             )
             self.assertTrue(r2.is_dir())
             self.assertIn("Rolled back oc-box to 1.9.100.dev0+g1111111", out.getvalue())
-            self.assertIn("install receipt", out.getvalue())
+            self.assertIn("install record", out.getvalue())
 
             # Running rollback again from r1 toggles cleanly back to r2!
             out = io.StringIO()

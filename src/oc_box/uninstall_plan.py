@@ -16,6 +16,9 @@ else:
     import workspace_uninstall
 
 
+_UNVERIFIED = "Automatic removal could not verify the running installation."
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class UninstallSnapshot:
     request: uninstall_review.UninstallRequest
@@ -45,6 +48,24 @@ def _installation_items(installation):
             kind = "launcher"
         items.append(uninstall_review.ReviewItem(kind, str(path)))
     return items
+
+
+def _reinstall_guidance(runtime):
+    if __package__:
+        from .update_channels import REACTIVATED, reinstall_advice
+    else:
+        from update_channels import REACTIVATED, reinstall_advice
+
+    command, channel, replaced = reinstall_advice(runtime)
+    guidance = (
+        f"{REACTIVATED[0].upper()}{REACTIVATED[1:]}. "
+        f"Run '{command}', then uninstall again."
+    )
+    if replaced:
+        guidance += (
+            f" That also switches your update channel from {replaced} to {channel}."
+        )
+    return guidance
 
 
 def _workspace_items(workspace):
@@ -88,8 +109,11 @@ def prepare_review(request, runtime, *, home=None, workspace_review=None):
     package_guidance = None
     try:
         captured = install_ownership.review_installation(runtime, home=home)
+    except install_ownership.ReactivatedError:
+        blockers.append(_UNVERIFIED)
+        blockers.append(_reinstall_guidance(runtime))
     except install_ownership.OwnershipError:
-        blockers.append("Automatic removal could not verify the running installation.")
+        blockers.append(_UNVERIFIED)
     else:
         if type(captured) is install_ownership.FlatInstallPlan:
             installation = captured

@@ -442,6 +442,39 @@ def selected_channel(requested=None, *, owner="github"):
     return _validate(requested) if requested is not None else saved
 
 
+REACTIVATED = (
+    "this release was made active again after it was installed, as "
+    "'oc-box upgrade --rollback' does, so its install record is out of date"
+)
+
+
+def reinstall_advice(release):
+    """The command that restores the install record of a reactivated release.
+
+    That release runs it, so only options its updater has are offered. Naming its
+    own channel stops a saved channel that is behind it from leaving it installed,
+    and --force reinstalls it when it is already the latest. Returns the command,
+    its channel or None, and the saved channel that the command would replace.
+    """
+    release = Path(release)
+    command, channel, replaced, parameters = "oc-box upgrade", None, None, ""
+    try:
+        source = (release / "updater.py").read_text(encoding="utf-8")
+        signature = re.search(r"^def upgrade\((.*?)\):", source, re.M | re.S)
+        parameters = signature[1] if signature else ""
+        if re.search(r"\bchannel\b", parameters):
+            build = json.loads((release / "build-info.json").read_bytes())
+            channel = version_channel(build["version"])
+            command += " --" + channel
+            saved = selected_channel()
+            replaced = saved if saved != channel else None
+    except (OSError, ValueError, KeyError, TypeError, ChannelError):
+        pass
+    if re.search(r"\bforce\b", parameters):
+        command += " --force"
+    return command, channel, replaced
+
+
 def remember_channel(channel, *, owner="github"):
     _validate(channel)
 

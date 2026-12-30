@@ -20,9 +20,11 @@ if __package__:
     from .version_info import get_version_info
     from .update_channels import (
         ChannelError,
+        REACTIVATED,
         available_releases,
         mutate_settings,
         parse_version,
+        reinstall_advice,
         remember_channel,
         selected_channel,
         version_channel,
@@ -35,9 +37,11 @@ else:
     from version_info import get_version_info
     from update_channels import (
         ChannelError,
+        REACTIVATED,
         available_releases,
         mutate_settings,
         parse_version,
+        reinstall_advice,
         remember_channel,
         selected_channel,
         version_channel,
@@ -172,6 +176,27 @@ def current_install(root):
     return get_version_info(target if (target / "build-info.json").is_file() else root)
 
 
+def _print_rollback_pause(release, *, check):
+    command, channel, replaced = reinstall_advice(release)
+    if check:
+        print(
+            "A rollback pauses uninstall and automatic updates. "
+            "To restore them afterwards, run: " + command,
+            flush=True,
+        )
+    else:
+        print(
+            "Uninstall and automatic updates are paused: a rollback does not update "
+            "the restored release's install record.\n"
+            "To restore them, run: " + command,
+            flush=True,
+        )
+    effect = f"That installs the latest published {channel or 'oc-box'} release"
+    if replaced:
+        effect += f" and switches your update channel from {replaced} to {channel}"
+    print(effect + ".", flush=True)
+
+
 def rollback(root, *, check=False):
     """Switch an active GitHub installation back to its most recent retained release."""
     if __package__:
@@ -223,6 +248,7 @@ def rollback(root, *, check=False):
             "Rollback target: " + chosen_build["version"] + " (check only).",
             flush=True,
         )
+        _print_rollback_pause(_chosen, check=True)
         return None
     try:
         lock = open(target / install_ownership.UPGRADE_LOCK, "a+", opener=_lock_file)
@@ -250,11 +276,7 @@ def rollback(root, *, check=False):
         f"Rolled back oc-box to {chosen_build['version']}; workspace data is not rolled back.",
         flush=True,
     )
-    print(
-        "Note: rolled-back releases keep their original install receipt; automatic updates and "
-        "automated --uninstall pause until you run 'oc-box upgrade' or 'oc-box upgrade --force'.",
-        flush=True,
-    )
+    _print_rollback_pause(chosen, check=False)
     return chosen
 
 
@@ -1247,6 +1269,17 @@ def automatic_upgrade(root, *, launch_args=None):
             ) from None
         # No missing lock/root is created, and a busy installer is not waited on.
         return None
+    except owner.ReactivatedError:
+        command, channel, replaced = reinstall_advice(root)
+        note = (
+            f" (this also switches your update channel from {replaced} to {channel})"
+            if replaced
+            else ""
+        )
+        raise UpdateError(
+            f"Automatic updates are paused: {REACTIVATED}. "
+            f"Run '{command}' to resume them{note}."
+        ) from None
     except owner.OwnershipError:
         raise UpdateError(
             "Automatic update could not verify the active installation or handoff. "

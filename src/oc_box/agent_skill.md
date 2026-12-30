@@ -309,6 +309,11 @@ holds a one-use token.
 - `oc-box upgrade` updates only the launcher, not containers or host OpenCode.
   For a PyPI install it hands the update to the pipx, uv or virtual environment
   that owns it, and prints manual steps if it cannot verify the owner.
+- After `oc-box upgrade --rollback` (GitHub installs), automatic updates and
+  `oc-box --uninstall` stay paused until the printed command is run, usually
+  `oc-box upgrade --devel --force` or `--stable --force` to match the restored
+  release. It installs the latest release of that kind and saves that channel.
+  Plain `upgrade` or `--force` alone can leave it paused.
 
 **Files, network and secrets**
 

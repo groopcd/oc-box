@@ -5471,9 +5471,26 @@ back. Does not roll back workspace or session state. A release from before the
 wrapper recorded its Python interpreter gets its earlier wrapper back, which
 looks `python3` up on `PATH`; upgrade again, and until then keep project folders
 off `PATH`. If that release then rolls forward again, the newer one prints the
-command that replaces the wrapper. Because the retained
-release keeps its original install receipt, automatic updates and automated
-`--uninstall` pause until you run `oc-box upgrade` or `oc-box upgrade --force`.
+command that replaces the wrapper.
+
+A rollback does not update the restored release's install record, so automatic
+updates and automated `--uninstall` pause; both refuse rather than act on it.
+`--rollback` (and `--check`) prints the command that restores them, usually
+`oc-box upgrade --devel --force` for a development release and
+`oc-box upgrade --stable --force` for a stable one. It installs the latest
+published release of that kind, not necessarily the restored one, and saves that
+channel. The channel option matters when the saved channel is stable and the
+restored release is a development one: there `oc-box upgrade`, `--force` alone
+and `--devel` alone all leave it installed and still paused. `--force` is also
+needed when the restored release is already the latest, as after rolling back
+twice. A release too old to have `upgrade --force` is printed without it. A
+build installed from a checkout that is newer than every published release can
+be reported as ahead and left installed; run that checkout's `python3 install.py`
+instead. Releases that
+include this explanation also repeat the cause and command when `--uninstall`
+or an automatic update refuses; older restored releases show their own shorter
+messages.
+
 Mutually exclusive with `--force`, `--prune`, `--stable`, `--devel`, `--vault`,
 `--without-vault`, `--tui`, `--without-tui`, `--studio`, `--without-studio`, and
 `--auto-update`. Python-package installations should pin or reinstall an earlier
