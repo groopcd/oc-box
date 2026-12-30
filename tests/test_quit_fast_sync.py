@@ -3105,13 +3105,19 @@ class LiveBackgroundSyncDigestAndTouchedTests(unittest.TestCase):
 
     def test_background_sync_leaves_an_unrecorded_host_conversation_to_quit(self):
         # Nothing records it, so the direct route tries to create it and is refused.
+        self.check_a_refusal_is_left_to_quit("conflict")
+
+    def test_background_sync_leaves_a_copy_written_on_the_host_to_quit(self):
+        self.check_a_refusal_is_left_to_quit("host-content")
+
+    def check_a_refusal_is_left_to_quit(self, category):
         _insert_session(self.conn, "ses_kept", str(self.project), title="Kept")
         calls = []
 
         def refused(*_args, replace=False, **_kwargs):
             calls.append(replace)
             raise host_archive_service.DirectArchiveError(
-                "conflict", operation="write", mutated=False
+                category, operation="write", mutated=False
             )
 
         with (

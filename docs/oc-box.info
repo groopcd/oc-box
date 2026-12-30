@@ -1108,15 +1108,17 @@ record was lost or a write was cut off, is replaced only if nothing in
 it would be lost: its title starts with ‘[oc-box ’ and every message in
 it is also in the workspace copy.  Otherwise, for example when it was
 continued on the host, it is left as it is, the other sessions still
-synchronize and the command names it.  While ‘oc-box’ is recovering from
-an interruption or a disconnect, the first such copy stops that pass
-instead.  To keep its messages, first save them on the host with
-‘opencode session export ID > ID.json’ (OpenCode 1.x: ‘opencode export
-ID > ID.json’), then delete it with ‘opencode session delete ID’ and
-sync again.  A conversation that cannot be checked is left the same way:
-sync again, and if it keeps failing, look at it on the host and delete
-it there if you do not need it.  Background sync never replaces such a
-copy; the sync at exit decides.
+synchronize and the command names it.  To keep its messages, first save
+them on the host with ‘opencode session export ID > ID.json’ (OpenCode
+1.x: ‘opencode export ID > ID.json’), then delete it with ‘opencode
+session delete ID’ and sync again.  A conversation that cannot be
+checked is left the same way: sync again, and if it keeps failing, look
+at it on the host and delete it there if you do not need it.  While
+‘oc-box’ is recovering after a disconnect, a copy that cannot be checked
+stops that pass.  Background sync never replaces such a copy; the sync
+at exit decides.  On OpenCode 1.x, if the host copy could not be read,
+new messages may already have been added to it; its old title and text
+are kept.
 
 A conversation ‘oc-box’ did record is left alone too once its host copy
 holds a message written on the host, for example because you continued
@@ -7170,20 +7172,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6776
 Node: Commands12756
-Node: Options212694
-Node: Lifecycle and persistence312404
-Node: Distribution images314887
-Node: Sessions and recovery320543
-Node: Devices and host permissions327990
-Node: Resource reports330347
-Node: Configuration and environment332687
-Node: Files351794
-Node: Exit status362704
-Node: Examples364112
-Node: Troubleshooting366280
-Node: Installation and manuals379778
-Node: Authors and license390362
-Node: See also390969
+Node: Options212813
+Node: Lifecycle and persistence312523
+Node: Distribution images315006
+Node: Sessions and recovery320662
+Node: Devices and host permissions328109
+Node: Resource reports330466
+Node: Configuration and environment332806
+Node: Files351913
+Node: Exit status362823
+Node: Examples364231
+Node: Troubleshooting366399
+Node: Installation and manuals379897
+Node: Authors and license390481
+Node: See also391088
 
 End Tag Table
 
