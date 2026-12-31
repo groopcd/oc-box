@@ -2713,18 +2713,129 @@ class NamedAfterRecoveryTests(CheckoutFixture):
 class LimitTests(CheckoutFixture):
     """As many files and as much content as a result may hold."""
 
-    def test_a_result_past_the_old_limits_is_verified_and_applied(self):
-        big = os.urandom(33 * 1024 * 1024)
-        new = [("big.bin", big)]
-        new += [(f"many/{number:04d}.txt", b"x\n") for number in range(5000)]
-        entries = [(path, None, ("100644", None, data), None) for path, data in new]
+    MIB = 1024 * 1024
+
+    def test_a_result_at_the_limits_is_verified_applied_and_recovered(self):
+        half = factory_writeset.MAX_CONTENT // 2
+        files = factory_writeset.MAX_ENTRIES - 2
+        old = os.urandom(half)
+        self.write("one.bin", old)
+        self.write("two.bin", old[::-1])
+        git(self.project, "config", "core.compression", "0")
+        git(self.project, "add", "-A")
+        git(self.project, "commit", "-qm", "large")
+        self.base = git(self.project, "rev-parse", "HEAD")
+        big = os.urandom(half - 2 * files)
+        entries = self.entries(("one.bin", os.urandom(half)), ("two.bin", big))
+        for number in range(files):
+            path = f"many/{number // 200:03d}/{number:05d}"
+            entries.append((path, None, ("100644", None, b"x\n"), None))
         payload = self.exported(entries)  # all new, so Git is not asked of each
-        writeset = self.writeset(payload)
-        self.assertEqual(len(writeset.entries), 5001)
+        writeset, before = factory_writeset.read_export(io.BytesIO(payload), self.base)
+        self.assertEqual(len(writeset.entries), factory_writeset.MAX_ENTRIES)
+        written = [data for _, _, data in writeset.entries.values()]
+        self.assertEqual(sum(map(len, written)), factory_writeset.MAX_CONTENT)
+        shown = factory_writeset.describe(
+            writeset, before, reported=[], bare=set(), protect=[]
+        )
+        self.assertEqual(shown["files_total"], factory_writeset.MAX_ENTRIES)
+        self.assertEqual(shown["blocked"], [])
+
+        def stop(*args, **kwargs):
+            if len(published) == files:  # all but the last two
+                raise OSError(errno.ENOSPC, "full")
+            published.append(1)
+            return publish(*args, **kwargs)
+
+        publish, published = checkout._publish, []
         with unittest.mock.patch.object(os, "fsync"):  # not what this is about
+            with unittest.mock.patch.object(checkout, "_publish", stop):
+                with self.assertRaises(checkout.ApplyError):
+                    self.apply(payload)
+            self.assertEqual((self.project / "one.bin").read_bytes(), old)
+            self.assertFalse((self.project / "many").exists())
+            self.assert_no_leftovers()
             self.assertEqual(self.apply(payload)["state"], "applied")
-        self.assertEqual((self.project / "big.bin").read_bytes(), big)
-        self.assertEqual(len(os.listdir(self.project / "many")), 5000)
+        self.assertEqual((self.project / "two.bin").read_bytes(), big)
+        self.assertEqual(
+            sum(len(os.listdir(folder)) for folder in self.project.glob("many/*")),
+            files,
+        )
+        self.assert_no_leftovers()
+
+    def peak(self, action):
+        """The most memory ``action`` had allocated at once, in MiB."""
+        tracemalloc.start()
+        try:
+            action()
+            return tracemalloc.get_traced_memory()[1] / self.MIB
+        finally:
+            tracemalloc.stop()
+
+    def test_the_export_is_written_and_read_one_entry_at_a_time(self):
+        def changes(contents=True):
+            for number in range(16):
+                data = os.urandom(4 * self.MIB) if contents else None
+                new = ("100644", None, data)
+                yield f"new/{number}", None, new, None
+
+        with tempfile.TemporaryFile() as stream:
+            peak = self.peak(
+                lambda: stages._export(str(self.project), self.base, changes, stream)
+            )
+            self.assertLess(peak, 16)  # of 64: the entry before and this one
+            stream.seek(0)
+            peak = self.peak(lambda: factory_writeset.read_export(stream, self.base))
+            self.assertLess(peak, 64 + 8)  # the content once, and no export
+
+    def test_crlf_endings_are_compared_in_pieces(self):
+        data = b"a line of text\r\n" * (2 * self.MIB)
+        self.write("app.py", data)
+        root = os.open(self.project, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, root)
+        info = os.lstat(self.project / "app.py")
+        found = []
+        peak = self.peak(
+            lambda: found.append(
+                checkout._fingerprint(root, "app.py", info, "sha1", crlf=True)
+            )
+        )
+        plain = data.replace(b"\r\n", b"\n")
+        blob = hashlib.sha1(b"blob %d\0" % len(plain) + plain).hexdigest()
+        self.assertEqual(found, [("100644", blob)])
+        self.assertLess(peak, 8)  # of 32
+
+    def test_apply_holds_one_converted_file_at_a_time(self):
+        data = b"a line of text\n" * (4 * self.MIB // 15)
+        names = [f"win/{number}.txt" for number in range(8)]
+        for name in names:
+            self.write(name, data)
+        git(self.project, "add", "-A")
+        git(self.project, "commit", "-qm", "lines")
+        self.base = git(self.project, "rev-parse", "HEAD")
+        git(self.project, "config", "core.autocrlf", "true")
+        shutil.rmtree(self.project / "win")
+        git(self.project, "checkout", "-q", "win")
+        writeset = self.writeset(
+            self.payload(*((name, b"changed\n" + data) for name in names))
+        )
+        endings = checkout.line_endings(str(self.project), writeset)
+        self.assertEqual(endings, set(names))
+        # Reading up to a limit sets the whole limit aside, so lower those.
+        with (
+            unittest.mock.patch.multiple(
+                checkout.gitstate, _INDEX_LIMIT=self.MIB, _PACKED_LIMIT=self.MIB
+            ),
+            unittest.mock.patch.object(checkout, "_JOURNAL_LIMIT", self.MIB),
+        ):
+            peak = self.peak(
+                lambda: checkout.apply(
+                    str(self.project), writeset, journal=self.journal, crlf=endings
+                )
+            )
+        self.assertLess(peak, 16)  # of 34 MiB converted
+        expected = (b"changed\n" + data).replace(b"\n", b"\r\n")
+        self.assertEqual((self.project / names[7]).read_bytes(), expected)
         self.assert_no_leftovers()
 
 

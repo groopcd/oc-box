@@ -210,21 +210,6 @@ def write_record(stream, header, data=b""):
     stream.write(data)
 
 
-def write_export(stream, objects, entries, crlf=()):
-    """``objects`` are ``(kind, content)``, ``entries`` ``(path, mode, content)``,
-    both None for a deletion. Each is read once and written at once."""
-    write_record(stream, _EXPORT)
-    for kind, content in objects:
-        write_record(stream, ["object", kind, len(content)], content)
-    for path, mode, content in entries:
-        size = None if mode is None else len(content)
-        write_record(stream, ["entry", path, mode, size], content or b"")
-    for path in crlf:
-        write_record(stream, ["crlf", path])
-    write_record(stream, ["end"])
-    stream.flush()
-
-
 def _header(stream):
     line = stream.readline(_HEADER)
     if not line.endswith(b"\n"):

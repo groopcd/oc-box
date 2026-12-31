@@ -533,12 +533,19 @@ class _Plan:
     """What the preconditions established; nothing has been written yet."""
 
     existing: dict  # path: lstat of the file to replace
-    writes: dict  # path: exact bytes to write
+    entries: dict  # the write set's
+    converted: set  # paths whose new content is written with CRLF
     crlf: set  # paths checked out with CRLF
     groups: dict  # path: group a new file must get
     make: list
     remove: list
     folders: dict  # removed folder: [mode, group] to make it again with
+
+    def written(self, path):
+        """The exact bytes to write. A converted copy is made each time, so that
+        no two of them are held."""
+        data = self.entries[path][2]
+        return data.replace(b"\n", b"\r\n") if path in self.converted else data
 
 
 def _plan(
@@ -650,7 +657,7 @@ def _plan(
             remove.append(folder)
             folders[folder] = [stat.S_IMODE(info.st_mode), info.st_gid]
 
-    make, writes, groups = set(), {}, {}
+    make, groups = set(), {}
     for path, (old, mode, data) in sorted(entries.items()):
         if not mode:
             continue
@@ -671,9 +678,6 @@ def _plan(
             root_fd, path, data, entries, gone, forbidden
         ):
             problems.append(("symlink", path))
-        if path in converted:
-            data = data.replace(b"\n", b"\r\n")
-        writes[path] = data
         before = existing.get(path)
         if mode != "120000" and (before is None or not stat.S_ISREG(before.st_mode)):
             # A new file is prepared in the Git folder, so it would not pick up
@@ -688,7 +692,7 @@ def _plan(
                     groups[path] = os.fstat(above).st_gid
     refuse_problems()
     make = sorted(make, key=lambda p: (p.count("/"), p))
-    return _Plan(existing, writes, crlf, groups, make, remove, folders)
+    return _Plan(existing, entries, converted, crlf, groups, make, remove, folders)
 
 
 def _link_stays(root_fd, path, data, entries, gone, forbidden):
@@ -1532,7 +1536,7 @@ def _write(root_fd, git_fd, base, journal, plan, kept, note, made, moved):
                         folder,
                         name,
                         mode,
-                        plan.writes[path],
+                        plan.written(path),
                         functools.partial(note, number),
                         kept=kept.get(path),
                         group=plan.groups.get(path),
@@ -1706,7 +1710,7 @@ def _preflight(
                 "path": path,
                 "old": old and list(old),
                 "crlf": path in plan.crlf,
-                "new": [mode, hashlib.sha256(plan.writes[path]).hexdigest()]
+                "new": [mode, hashlib.sha256(plan.written(path)).hexdigest()]
                 if mode
                 else None,
             }
@@ -1820,7 +1824,7 @@ def _stage_named(root_fd, git_fd, entries, plan, ops):
                 mode = entries[path][1]
                 if not mode:
                     continue
-                data = plan.writes[path]
+                data = plan.written(path)
                 if mode == "120000":
                     os.symlink(data, str(number), dir_fd=new_fd)
                     continue

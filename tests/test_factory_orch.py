@@ -24,7 +24,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from oc_box import activity_log, factory_agent, factory_checkout, factory_cli
-from oc_box import factory_client, factory_writeset
+from oc_box import factory_client, factory_engine_stages, factory_writeset
 from oc_box import factory_orch
 from oc_box import factory_orch_daemon, factory_orch_host, factory_reports
 from oc_box import factory_terminal_orch
@@ -3798,6 +3798,23 @@ class UnrestoredTests(OrchestratorCase):
         self.until(lambda: self.view(run_id)["state"] != "applying")
         run = self.call("orch_run", run_id=run_id, writes=True)["run"]
         self.assertEqual(run["unrestored"]["paths"], ["a"])
+
+    def test_every_file_of_the_largest_result_can_be_named(self):
+        self.NAMES = [f"dir/{n:05d}.txt" for n in range(factory_writeset.MAX_ENTRIES)]
+        engine = SimpleNamespace(unrestored=self.NAMES)
+        self.engines.override["stage-recover"] = lambda link, args: {
+            "state": "incomplete",
+            "code": "incomplete",
+            "paths": self.NAMES[:20],
+            "unrestored": len(self.NAMES),
+        }
+        self.engines.override["stage-unrestored"] = lambda link, args: (
+            factory_engine_stages._unrestored(engine, args)
+        )
+        run_id = self.recovered(None)
+        self.assertEqual(self.named(run_id), self.NAMES)
+        shown = self.printed(run_id, "show")
+        self.assertEqual(shown.count("dir/"), len(self.NAMES))
 
     def test_one_that_kept_what_was_there(self):
         kept = {"state": "restored", "head": HEAD, "kept": self.NAMES, "saved": []}

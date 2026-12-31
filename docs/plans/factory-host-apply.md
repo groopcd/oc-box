@@ -74,8 +74,12 @@ record, keeping the new content.
   used only under the ID the walk proved.
 - Limits: 20,000 entries, 128 MiB new content (and apart from that of old), path
   depth and length as before. A no-change entry, duplicate path or
-  file-below-file is refused. The coordinator keeps the new content of each
-  result it can still apply in memory.
+  file-below-file is refused.
+- Memory, measured at 20,000 entries with 128 MiB on each side: the workspace's
+  engine adds up to 256 MiB (both sides of one large file) while it describes or
+  writes a result. The coordinator adds 145 MiB to read one and keeps the new
+  content of every result it can still apply, so up to 512 MiB for four
+  unfinished runs. Apply adds one converted copy of a CRLF file at a time.
 - Blocked, as before and now on the host: unsafe paths (`.git` in any spelling,
   control and format characters, `..`), submodules and `.gitmodules`, links that
   leave the tree, folders Git would read as a repository, and `.oc-box-id` at
