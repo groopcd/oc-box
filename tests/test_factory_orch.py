@@ -3757,6 +3757,22 @@ class UnrestoredTests(OrchestratorCase):
         self.assertIn(self.NAMES[-1], said)
         self.assertIn("git checkout HEAD --", said)
 
+    def test_long_names_alike_are_kept_apart_and_whole(self):
+        alike = "deep/" * 250  # longer than what other lists cut names to
+        names = [f"{alike}{number:03d}.txt" for number in range(150)]
+        run_id = self.recovered(factory_checkout.ApplyError("incomplete", names))
+        found, offset = [], 0
+        while offset is not None:
+            page = self.call(
+                "orch_run", run_id=run_id, writes=True, unrestored=offset
+            )["run"]["unrestored"]
+            self.assertEqual(page["total"], 150)
+            found, offset = found + page["paths"], page["next"]
+        self.assertEqual(found, names)
+        shown = self.printed(run_id, "show")
+        self.assertIn(names[0], shown)
+        self.assertIn(names[-1], shown)
+
     def test_one_the_workspace_ran(self):
         def page(link, args):
             after = args["offset"] + 200

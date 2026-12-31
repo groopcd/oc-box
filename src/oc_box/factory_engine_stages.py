@@ -167,7 +167,7 @@ _FOLDER_LIMIT = factory_result.FOLDER_LIMIT
 _STREAM_LIMIT = 2 * MAX_CONTENT + _DIFF_LIMIT + 64 * 1024 * 1024
 _PAGE = 64 * 1024  # characters; below the 1 MiB protocol line however escaped
 _TAIL = 64 * 1024
-_NAMES_PAGE = 500  # unrestored paths in one reply
+_NAMES_PAGE, _NAMES_BYTES = 500, 128 * 1024  # unrestored paths in one reply
 _STEP_TIMEOUT = 1800
 _WORK_TIMEOUT = 900  # each preparation or check
 _COMBINED, _SHOWN, _STATE = "combined.bundle", "combined.diff", "combined.json"
@@ -1540,18 +1540,22 @@ class _CheckoutGit:
 
 
 def _shown_paths(paths):
-    return [visible(path, raw=True)[:200] for path in paths]
+    """Each path whole, so that no two read the same."""
+    return [visible(path, raw=True) for path in paths]
 
 
 def _unrestored(engine, args):
     """A page of the paths the last recovery or its refusal named."""
     offset = args["offset"]
     paths = getattr(engine, "unrestored", [])
-    after = offset + _NAMES_PAGE
-    return {
-        "paths": paths[offset:after],
-        "next": after if after < len(paths) else None,
-    }
+    page, room = [], _NAMES_BYTES
+    for path in paths[offset : offset + _NAMES_PAGE]:
+        room -= len(path.encode())
+        if page and room < 0:
+            break
+        page.append(path)
+    after = offset + len(page)
+    return {"paths": page, "next": after if after < len(paths) else None}
 
 
 def _recover_apply(engine, args):
@@ -1566,7 +1570,7 @@ def _recover_apply(engine, args):
         return {
             "state": "incomplete",
             "code": error.code,
-            "paths": engine.unrestored[:20],
+            "paths": [path[:200] for path in engine.unrestored[:20]],
             "unrestored": len(engine.unrestored),
         }
     saved = [path for path, _ in result["saved"]]

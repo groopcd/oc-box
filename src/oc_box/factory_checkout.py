@@ -780,6 +780,33 @@ def _acquire(git_fd):
 
 
 @contextlib.contextmanager
+def _closing(descriptor):
+    try:
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+def _inside(root_fd, project, folder):
+    """``folder``, opened from the project's root through no link and onto no
+    other mount. Its links are resolved first, and one that leads out of the
+    project is refused: the workspace must not say where outside it is written."""
+    found = os.path.realpath(folder)
+    if not found.startswith(project + os.sep):
+        raise ApplyError("repository")
+    descriptor = os.dup(root_fd)
+    try:
+        for name in found[len(project) + 1 :].split(os.sep):
+            child = _child(name, descriptor)
+            os.close(descriptor)
+            descriptor = child
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+@contextlib.contextmanager
 def _locked(project, check_root=None, git=None):
     """``(root_fd, git_fd, forbidden)``, with no other apply on the checkout.
 
@@ -787,7 +814,7 @@ def _locked(project, check_root=None, git=None):
     folder must be a real folder inside it: a file or link there would let the
     workspace choose where this process writes. The workspace's own writer
     passes ``git``, which says where its Git folder is, as releases before the
-    host's writer asked.
+    host's writer asked; that folder and the common one must be in the project.
     """
     if (
         type(project) is not str
@@ -803,7 +830,7 @@ def _locked(project, check_root=None, git=None):
                 if git is None:
                     git_fd = os.open(".git", _DIR, dir_fd=root_fd)
                 else:
-                    git_fd = os.open(git.folder, _DIR)
+                    git_fd = _inside(root_fd, project, git.folder)
             except OSError:
                 raise ApplyError("repository") from None
             try:
@@ -816,7 +843,8 @@ def _locked(project, check_root=None, git=None):
                     if gitstate.exists(git_fd, "commondir"):  # a linked worktree
                         raise ApplyError("repository")
                 else:
-                    forbidden.add(_identity(os.stat(git.common)))
+                    with _closing(_inside(root_fd, project, git.common)) as common:
+                        forbidden.add(_identity(os.fstat(common)))
                 lock = _acquire(git_fd)
                 try:
                     yield root_fd, git_fd, forbidden

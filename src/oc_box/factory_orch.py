@@ -3527,12 +3527,11 @@ class Orchestrator:
                 run, extras, rounds, replies, said, messages, endings, unprotected
             )
             if writes and run.unrestored:
-                after = unrestored + protocol.FILES
-                total = len(run.unrestored)
+                paths, after = protocol.unrestored_page(run.unrestored, unrestored)
                 view["unrestored"] = {
-                    "paths": run.unrestored[unrestored:after],
-                    "total": total,
-                    "next": after if after < total else None,
+                    "paths": paths,
+                    "total": len(run.unrestored),
+                    "next": after,
                 }
             data = {
                 "workspace_id": self.workspace_id,
@@ -4815,8 +4814,10 @@ class _Stages:
 
     def _name(self, paths, *, shown=False):
         """What recovery says does not hold what it held before the apply."""
-        clip = functools.partial(protocol.clip, limit=protocol.PATH_BYTES, shown=shown)
-        names = sorted({clip(path) for path in paths})[: protocol.MAX_UNRESTORED]
+        limit = protocol.UNRESTORED_BYTES
+        clip = functools.partial(protocol.clip, limit=limit, shown=shown)
+        # Told apart by the whole name, before anything is done to it.
+        names = [clip(path) for path in sorted(set(paths))][: protocol.MAX_UNRESTORED]
         with self._orchestrator.lock:
             if not self.stale:
                 self._run.unrestored = names

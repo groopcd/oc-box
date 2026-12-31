@@ -106,6 +106,9 @@ NOTES_PER_RUN = 40
 CHANGES = 20
 FILES = 200
 MAX_UNRESTORED = 20000  # paths a recovery can name; a result has at most 5000
+# Those names are shown whole, as each may have to be restored: a path with the
+# most escapes fits, and a view holds what fits in a page.
+UNRESTORED_BYTES, UNRESTORED_PAGE_BYTES = 16 * 1024, 64 * 1024
 FLAGS = 100
 CONFLICTS = 20
 FINDINGS = 10
@@ -665,6 +668,19 @@ def page_entries(entries, offset):
 def removable(run):
     """Whether a run, as a view or row shows it, may be removed from the list."""
     return run["state"] in REMOVABLE_STATES and not run["recoverable"]
+
+
+def unrestored_page(names, offset):
+    """``(names, next)``: those from ``offset`` that go into one view, and where
+    the next page starts, or None."""
+    page, room = [], UNRESTORED_PAGE_BYTES
+    for name in names[offset : offset + FILES]:
+        room -= len(name.encode())
+        if page and room < 0:
+            break
+        page.append(name)
+    after = offset + len(page)
+    return page, after if after < len(names) else None
 
 
 def unrestored_notes(run):
@@ -1392,7 +1408,7 @@ _viewed_run = _object(
         # hold what they held before the apply.
         "unrestored": _object(
             {
-                "paths": _list(_PATH, FILES),
+                "paths": _list(_text(UNRESTORED_BYTES, empty=False), FILES),
                 "total": _int(),
                 "next": _null_or(_int(1)),
             }

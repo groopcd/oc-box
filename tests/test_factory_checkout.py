@@ -2569,6 +2569,99 @@ class AcknowledgedPathTests(CheckoutFixture):
             [{"paths": ["app.py"], "next": 1}, {"paths": ["keep.txt"], "next": None}],
         )
 
+    def written(self, folder):
+        """When anything in ``folder`` was last added, removed or renamed."""
+        return {
+            directory: os.stat(directory).st_mtime_ns
+            for directory, _, _ in os.walk(folder)
+        }
+
+    def killed_there(self, payload):
+        script = (
+            self.child(
+                "real, seen = os.link, []\n"
+                "def link(*a, **k):\n"
+                "    seen.append(1)\n"
+                "    if len(seen) == 3:\n"  # two probes, then app.py
+                "        os.kill(os.getpid(), signal.SIGKILL)\n"
+                "    return real(*a, **k)\n"
+                "os.link = link\n"
+            )
+            + f"checkout.apply_in_workspace({str(self.project)!r}, writeset)\n"
+        )
+        done = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", script],
+            input=payload.encode(),
+            capture_output=True,
+            timeout=120,
+        )
+        self.assertEqual(done.returncode, -signal.SIGKILL, done.stderr)
+
+    def test_a_git_folder_outside_the_project_is_never_written(self):
+        outside, dotgit = self.root / "outside", self.project / ".git"
+        shutil.copytree(dotgit, outside, symlinks=True)
+        dotgit.rename(self.root / "aside")
+
+        def through_a_link():
+            os.symlink(outside, self.project / ".repo")
+            dotgit.write_text(f"gitdir: {self.project}/.repo\n")
+
+        def its_common_folder():
+            (self.root / "aside").rename(dotgit)
+            (dotgit / "commondir").write_text(f"{outside}\n")
+
+        for name, arrange in (
+            ("file", lambda: dotgit.write_text(f"gitdir: {outside}\n")),
+            ("link", lambda: os.symlink(outside, dotgit)),
+            ("a link inside that leaves", through_a_link),
+            ("common folder", its_common_folder),
+        ):
+            with self.subTest(name=name):
+                arrange()
+                before = snapshot(self.project), self.written(outside)
+                reply = self.acknowledged(("app.py", b"value = 2\n"))
+                found = reply["state"], reply.get("code")
+                self.assertEqual(found, ("refused", "repository"))
+                self.assertEqual(
+                    (snapshot(self.project), self.written(outside)), before
+                )
+            if name != "common folder":
+                dotgit.unlink()
+
+    def test_nor_by_a_recovery(self):
+        self.killed_there(
+            self.payload(("app.py", b"value = 2\n"), ("keep.txt", b"new\n"))
+        )
+        outside = self.root / "outside"
+        (self.project / ".git").rename(outside)
+        (self.project / ".git").write_text(f"gitdir: {outside}\n")
+        before = snapshot(self.project), self.written(outside)
+        reply = self.recover_there()
+        self.assertEqual(
+            (reply["state"], reply.get("code")), ("incomplete", "repository")
+        )
+        self.assertEqual((snapshot(self.project), self.written(outside)), before)
+
+    def test_a_git_link_that_stays_inside_is_followed(self):
+        (self.project / ".git").rename(self.project / ".repo")
+        os.symlink(".repo", self.project / ".git")
+        reply = self.acknowledged(("app.py", b"value = 2\n"))
+        self.assertEqual(reply, {"state": "applied"})
+
+    def test_long_names_alike_are_named_whole(self):
+        alike = "deep/" * 60  # longer than what other lists cut names to
+        names = [f"{alike}{number:03d}.txt" for number in range(300)]
+        engine = SimpleNamespace(project=str(self.project))
+        refused = checkout.ApplyError("incomplete", names)
+        with unittest.mock.patch.object(stages, "recover", side_effect=refused):
+            reply = stages.HANDLERS["stage-recover"](engine, {})
+        found, offset = [], 0
+        while offset is not None:
+            args = {"offset": offset}
+            page = stages.HANDLERS["stage-unrestored"](engine, args)
+            found, offset = found + page["paths"], page["next"]
+        self.assertEqual((reply["unrestored"], found), (300, names))
+
     def test_without_hard_links_it_is_refused_as_before(self):
         """vfat: releases before the host's writer refused it too."""
         before = snapshot(self.project)

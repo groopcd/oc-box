@@ -3073,7 +3073,10 @@ checked on your computer, so compare `git diff` with it afterwards.
 That way applies wherever earlier releases could: a folder with access rules, as
 every folder has on NFSv4, can be removed, and a split index or a Git folder
 kept elsewhere in the project is read as Git reads it. A filesystem without hard
-links, such as vfat, is refused, as earlier releases refused it.
+links, such as vfat, is refused, as earlier releases refused it. A Git folder
+outside the project, or a common folder there, is never written, by apply or by
+`recover`; an apply an earlier release left unfinished in one keeps your
+originals in `oc-box-apply` inside it.
 
 The check results and reviewers' verdicts are what the workspace reports: a
 program in the workspace could forge them, so judge the diff. The workspace can
@@ -3132,7 +3135,8 @@ set aside for recovery are inside the checkout, so one is put back only while it
 still has the committed content. Where originals are missing or were altered, as
 after a power cut that struck before their content reached the disk, recovery
 stops and names every file that does not hold what it held before the apply:
-`recover` and `show` list them all, the dashboard and Studio the first 200.
+`recover` and `show` list them all, each by its whole name; the dashboard and
+Studio show a first page of them.
 Restore each with `git checkout HEAD -- FILE`, then recover again, and the
 altered copy is saved in `oc-box-saved`. Git does not bring back access rules,
 other attributes or narrower permissions. Do not delete the `oc-box-apply` files
