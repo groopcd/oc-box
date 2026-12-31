@@ -5576,6 +5576,8 @@ Mutually exclusive with `--force`, `--prune`, `--stable`, `--devel`, `--vault`,
 `--auto-update`. Python-package installations should pin or reinstall an earlier
 version through `pipx`, `uv tool`, or `pip` instead.
 Example: `oc-box upgrade --rollback --check` or `oc-box upgrade --rollback`.
+If the restored release is too old for your group-writable installation folders
+(a `002` umask), `oc-box` says so: rerun the public installer to move forward.
 
 ### --prune
 

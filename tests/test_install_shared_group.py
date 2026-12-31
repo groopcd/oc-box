@@ -18,7 +18,7 @@ from oc_box import history_reader as reader
 from oc_box import host_file_open_policy as layout
 from oc_box import install_ownership as ownership
 from oc_box import installation, oc_box, runtime_safeguard
-from oc_box import uninstall_plan, uninstall_review
+from oc_box import uninstall_plan, uninstall_review, updater
 import test_install_ownership as harness
 
 
@@ -92,6 +92,28 @@ class SharedGroupInstallTests(unittest.TestCase):
             )
             hint = ownership.shared_write_hint(self.home)
         self.assertTrue(hint.endswith("chmod go-w ~/.local/share/man"), hint)
+
+    def test_rollback_advice_names_the_installer_when_the_old_release_would_refuse(
+        self,
+    ):
+        self.older_folders()
+        release = self.home / "restored"
+        release.mkdir()
+        rules = release / "host_file_open_policy.py"
+        with patch.object(updater.Path, "home", return_value=self.home):
+            for text, refuses in (
+                ("def _trusted_dir(fd):\n", True),
+                ("def writable_by_others(info, target):\n", False),
+            ):
+                rules.write_text(text)
+                with self.subTest(text=text):
+                    self.assertIs(updater._refuses_this_installation(release), refuses)
+            rules.write_text("def _trusted_dir(fd):\n")
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                updater._print_rollback_pause(release, check=False)
+        self.assertIn("rerun the verified installer", output.getvalue())
+        self.assertNotIn("oc-box upgrade", output.getvalue())
 
     def test_uninstall_review_says_why_and_what_next(self):
         self.older_folders()

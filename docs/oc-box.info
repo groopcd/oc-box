@@ -6144,7 +6144,9 @@ Mutually exclusive with ‘--force’, ‘--prune’, ‘--stable’, ‘--devel
 ‘--without-studio’, and ‘--auto-update’.  Python-package installations
 should pin or reinstall an earlier version through ‘pipx’, ‘uv tool’, or
 ‘pip’ instead.  Example: ‘oc-box upgrade --rollback --check’ or ‘oc-box
-upgrade --rollback’.
+upgrade --rollback’.  If the restored release is too old for your
+group-writable installation folders (a ‘002’ umask), ‘oc-box’ says so:
+rerun the public installer to move forward.
 
 5.51 -prune
 ===========
@@ -9220,19 +9222,19 @@ Node: Synopsis930
 Node: Description7239
 Node: Commands13416
 Node: Options312559
-Node: Lifecycle and persistence422160
-Node: Distribution images425841
-Node: Sessions and recovery431500
-Node: Devices and host permissions439170
-Node: Resource reports441527
-Node: Configuration and environment444507
-Node: Files465698
-Node: Exit status476696
-Node: Examples478104
-Node: Troubleshooting480272
-Node: Installation and manuals495935
-Node: Authors and license506726
-Node: See also507333
+Node: Lifecycle and persistence422328
+Node: Distribution images426009
+Node: Sessions and recovery431668
+Node: Devices and host permissions439338
+Node: Resource reports441695
+Node: Configuration and environment444675
+Node: Files465866
+Node: Exit status476864
+Node: Examples478272
+Node: Troubleshooting480440
+Node: Installation and manuals496103
+Node: Authors and license506894
+Node: See also507501
 
 End Tag Table
 

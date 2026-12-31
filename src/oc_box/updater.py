@@ -176,8 +176,44 @@ def current_install(root):
     return get_version_info(target if (target / "build-info.json").is_file() else root)
 
 
+def _refuses_this_installation(release):
+    """Whether a restored release is too old to upgrade from these folders.
+
+    Releases before the personal-group rule refuse any group write, which a 002
+    umask leaves on the installation folders.
+    """
+    if __package__:
+        from . import host_file_open_policy as layout
+    else:
+        import host_file_open_policy as layout
+    try:
+        rules = (release / "host_file_open_policy.py").read_text(encoding="utf-8")
+        home = Path.home()
+        shared = any(
+            (home / folder).stat().st_mode & 0o022
+            for folder in (
+                Path(".local"),
+                Path(".local/share"),
+                layout.INSTALL_PATH,
+                layout.INSTALL_PATH / "releases",
+                layout.LAUNCHER.parent,
+            )
+        )
+    except (OSError, UnicodeError):
+        return False
+    return shared and "def writable_by_others(" not in rules
+
+
 def _print_rollback_pause(release, *, check):
     command, channel, replaced = reinstall_advice(release)
+    if _refuses_this_installation(release):
+        print(
+            "The restored release cannot upgrade or uninstall from these "
+            "group-writable installation folders. To move forward again, rerun the "
+            "verified installer.",
+            flush=True,
+        )
+        return
     if check:
         print(
             "A rollback pauses uninstall and automatic updates. "
