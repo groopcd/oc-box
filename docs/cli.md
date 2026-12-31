@@ -2244,7 +2244,13 @@ and names the remedy when:
   mounted): put it back first;
 * the container is missing and the directory now belongs to another workspace:
   it cannot be recreated;
+* history sync cannot run: the host OpenCode program is missing or of another
+  major version, the workspace's OpenCode release needs an update first, or a
+  component sync needs is missing: fix what the message names, then purge again;
 * the final sync fails.
+
+Interrupting the final sync with Ctrl-C removes nothing, also with
+`--discard-unsynced`.
 
 Only conversations that sync covers are protected this way: those of the project
 folder and, on 2.x, of its git repository. A conversation started in an
@@ -3994,6 +4000,9 @@ off `PATH`. If that release then rolls forward again, the newer one prints the
 command that replaces the wrapper. Because the retained
 release keeps its original install receipt, automatic updates and automated
 `--uninstall` pause until you run `oc-box upgrade` or `oc-box upgrade --force`.
+A release too old to accept your personal group's write access to the installed
+folders cannot upgrade itself; rollback says so, and you then run the public
+installer again ([Ubuntu](installation.md#upgrade-refused-on-ubuntu)).
 If that release refuses to upgrade, as some do on
 [Ubuntu](installation.md#upgrade-refused-on-ubuntu), run the public installer
 instead.
@@ -5178,7 +5187,8 @@ questions or bypass permissions on other commands. Example:
 
 Purge-only, without `--delete-sessions` or `--all`. Remove the workspace even
 though its conversations cannot be copied to the host first: the container or
-project directory is missing or unrecognised, or the final sync fails. A final
+project directory is missing or unrecognised, or the final sync fails or cannot
+run. A final
 sync is still attempted when one is possible. What is not already on the host is
 permanently lost; host copies and project files are kept. It does not apply to
 runtime-guarded workspaces. See [purge](#purge).

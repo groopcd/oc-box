@@ -283,11 +283,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
 ## OpenCode runtime, service, history sync, and recovery
 
 - **Group write on history storage** counts only when someone else could use it
-  (`history_reader._writable_by_others`). Accept it only for the account's own
-  primary group, with no other member or account in it, names listed by local
-  sources alone, and no access list. Anything unsure refuses; write for
-  everyone always refuses. Checks on the private runtime, system configuration
-  and purge markers stay strict.
+  (`history_reader._writable_by_others`). Accept it only on an item this user
+  owns, for the account's own primary group, with this account listed and no
+  other member or account in the group, names listed by local sources alone, and
+  no access list. Anything unsure refuses; write for everyone always refuses.
+  Checks on the private runtime and system configuration stay strict.
 
 - **`opencode_compat.py` / `opencode_v2_io.py`**: Version-specific 1.x/2.x CLI,
   native transcripts, private V2 service leases, and credential refresh.
@@ -490,6 +490,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   was given; an interrupt is never treated as a failed sync. `--delete-sessions`,
   `--all`, `--cleanup` and `--discard-guarded` are explicit deletions with their
   own confirmations.
+- **Workspace locks** are created 0600. Every opener tightens an older
+  group-writable lock that is this user's own plain file, never through a link
+  (`workspace_control.tighten_lock`).
 - **Plain purge and a missing container:** never delete a private home volume
   that `sync` could still copy. With the container gone and the directory still
   this workspace's, refuse; do not recreate the container from inside purge.
@@ -912,9 +915,12 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
 
 ## Installation, updater, packaging, and plain-host plugin tools
 
-- **Installation folders and the host OpenCode program** follow the history rule
-  for group write (`host_file_open_policy.writable_by_others`); never add a bare
-  `0o022` refusal for them. The installer masks group and other write itself.
+- **Installation folders, the host OpenCode program and files or folders a
+  user's umask creates** (configuration, project marker, backup, export and TLS
+  paths, package-manager environments) follow the history rule for group write
+  (`host_file_open_policy.writable_by_others`); never add a bare `0o022` refusal
+  for them. Files `oc-box` writes privately stay 0600. The installer masks group
+  and other write itself.
 - **`install.py` (under `src/oc_box/`)**: Copies the launcher to
   `~/.local/share/oc-box` and creates `~/.local/bin/oc-box`.
 - **`installation.py`**: Staged immutable installed copies and launcher

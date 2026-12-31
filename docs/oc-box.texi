@@ -782,8 +782,12 @@ the project directory is not there (deleted, moved or on a drive that is not mou
 @item
 the container is missing and the directory now belongs to another workspace: it cannot be recreated;
 @item
+history sync cannot run: the host OpenCode program is missing or of another major version, the workspace's OpenCode release needs an update first, or a component sync needs is missing: fix what the message names, then purge again;
+@item
 the final sync fails.
 @end itemize
+
+Interrupting the final sync with Ctrl-C removes nothing, also with @code{--discard-unsynced}.
 
 Only conversations that sync covers are protected this way: those of the project folder and, on 2.x, of its git repository. A conversation started in an unrelated folder inside the workspace is never copied to the host and is deleted with the private volume.
 
@@ -1483,7 +1487,7 @@ With @code{upgrade}, reinstall the selected published release even when already 
 
 @section --rollback
 
-With @code{upgrade} (active GitHub installations only), switch the launcher, manuals, and Bash completion back to the retained previous local release under @code{~/.local/share/oc-box/releases/} without contacting GitHub, and reconcile saved optional-feature preferences with that release. With @code{--check}, preview the rollback target without modifying the installation. Leaves the just-deactivated release intact as the new rollback target so running @code{--rollback} again toggles back. Does not roll back workspace or session state. A release from before the wrapper recorded its Python interpreter gets its earlier wrapper back, which looks @code{python3} up on @code{PATH}; upgrade again, and until then keep project folders off @code{PATH}. If that release then rolls forward again, the newer one prints the command that replaces the wrapper. Because the retained release keeps its original install receipt, automatic updates and automated @code{--uninstall} pause until you run @code{oc-box upgrade} or @code{oc-box upgrade --force}. If that release refuses to upgrade, as some do on [Ubuntu](installation.md#upgrade-refused-on-ubuntu), run the public installer instead. Mutually exclusive with @code{--force}, @code{--prune}, @code{--stable}, @code{--devel}, @code{--vault}, @code{--without-vault}, @code{--tui}, @code{--without-tui}, @code{--studio}, @code{--without-studio}, and @code{--auto-update}. Python-package installations should pin or reinstall an earlier version through @code{pipx}, @code{uv tool}, or @code{pip} instead. Example: @code{oc-box upgrade --rollback --check} or @code{oc-box upgrade --rollback}.
+With @code{upgrade} (active GitHub installations only), switch the launcher, manuals, and Bash completion back to the retained previous local release under @code{~/.local/share/oc-box/releases/} without contacting GitHub, and reconcile saved optional-feature preferences with that release. With @code{--check}, preview the rollback target without modifying the installation. Leaves the just-deactivated release intact as the new rollback target so running @code{--rollback} again toggles back. Does not roll back workspace or session state. A release from before the wrapper recorded its Python interpreter gets its earlier wrapper back, which looks @code{python3} up on @code{PATH}; upgrade again, and until then keep project folders off @code{PATH}. If that release then rolls forward again, the newer one prints the command that replaces the wrapper. Because the retained release keeps its original install receipt, automatic updates and automated @code{--uninstall} pause until you run @code{oc-box upgrade} or @code{oc-box upgrade --force}. A release too old to accept your personal group's write access to the installed folders cannot upgrade itself; rollback says so, and you then run the public installer again ([Ubuntu](installation.md#upgrade-refused-on-ubuntu)). If that release refuses to upgrade, as some do on [Ubuntu](installation.md#upgrade-refused-on-ubuntu), run the public installer instead. Mutually exclusive with @code{--force}, @code{--prune}, @code{--stable}, @code{--devel}, @code{--vault}, @code{--without-vault}, @code{--tui}, @code{--without-tui}, @code{--studio}, @code{--without-studio}, and @code{--auto-update}. Python-package installations should pin or reinstall an earlier version through @code{pipx}, @code{uv tool}, or @code{pip} instead. Example: @code{oc-box upgrade --rollback --check} or @code{oc-box upgrade --rollback}.
 
 @section --prune
 
@@ -1965,7 +1969,7 @@ Skip purge's ID-prefix confirmation. Purge-only; it does not answer OpenCode que
 
 @section --discard-unsynced
 
-Purge-only, without @code{--delete-sessions} or @code{--all}. Remove the workspace even though its conversations cannot be copied to the host first: the container or project directory is missing or unrecognised, or the final sync fails. A final sync is still attempted when one is possible. What is not already on the host is permanently lost; host copies and project files are kept. It does not apply to runtime-guarded workspaces. See [purge](#purge).
+Purge-only, without @code{--delete-sessions} or @code{--all}. Remove the workspace even though its conversations cannot be copied to the host first: the container or project directory is missing or unrecognised, or the final sync fails or cannot run. A final sync is still attempted when one is possible. What is not already on the host is permanently lost; host copies and project files are kept. It does not apply to runtime-guarded workspaces. See [purge](#purge).
 
 @section --discard-guarded
 

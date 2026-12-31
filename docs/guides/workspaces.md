@@ -79,8 +79,14 @@ threads.
 Purge asks for an ID-prefix confirmation. **`--delete-sessions` additionally
 deletes recorded host archive copies; `--all` includes that action and deletes
 the project directory.** Copies whose last write was not verified, and copies sync has held back, are
-kept. If the container is gone, plain purge refuses until `oc-box sync` has
-recreated it ([when it cannot sync](../cli.md#purge)).
+kept.
+
+If plain purge cannot copy the conversations to your computer first, because the
+container or project folder is missing or unrecognised, or the final sync fails
+or cannot run, it deletes nothing and names the remedy. `--discard-unsynced`
+removes the workspace anyway, and what is not already on your computer is lost
+([details](../cli.md#purge)). Conversations started in an unrelated folder inside
+the workspace are never copied, so plain purge deletes them.
 Shared image caches and unrelated resources remain.
 Take an [encrypted backup](backups.md) before destructive work when needed.
 
@@ -152,6 +158,9 @@ then run **plain** `oc-box purge --workspace STALE_ID`, without `--all` or
 `--delete-sessions`. It leaves the current project/marker and host histories
 intact and retains private archive provenance under the state directory's
 `retired/` folder. This is saved recovery data, not a third active workspace.
+If the stale workspace's container is gone, it cannot be recreated in a folder
+that now belongs to another workspace, so purge refuses unless you add
+`--discard-unsynced`.
 
 ## Continue an existing host session
 
