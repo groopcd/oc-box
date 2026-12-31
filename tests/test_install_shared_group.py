@@ -14,7 +14,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from oc_box import guarded_devices, host_backup_auth, session_backups, web_ssl
+from oc_box import guarded_devices, host_backup_auth, package_updates
+from oc_box import session_backups, web_ssl
 from oc_box import workspace_podman, workspace_uninstall
 from oc_box import history_reader as reader
 from oc_box import tui_backend
@@ -294,6 +295,15 @@ class SharedWriteRuleTests(unittest.TestCase):
                     check()
                 with group(False), self.assertRaises(refused):
                     check()
+
+    def test_package_manager_environments_follow_the_group_rule(self):
+        folder = self.root / "venv"
+        folder.mkdir()
+        folder.chmod(0o775)
+        with group(True):
+            self.assertTrue(package_updates._private(folder))
+        with group(False):
+            self.assertFalse(package_updates._private(folder))
 
     def test_write_for_everyone_is_refused_and_owner_only_asks_nobody(self):
         target = self.root / "item"

@@ -21,8 +21,10 @@ import tempfile
 from urllib.parse import urlsplit
 
 if __package__:
+    from . import host_file_open_policy
     from . import update_channels as channels
 else:
+    import host_file_open_policy
     import update_channels as channels
 
 PackageUpdateError = channels.ChannelError
@@ -78,7 +80,9 @@ def _refuse(reason):
 
 def _private(path):
     value = Path(path).stat()
-    return value.st_uid == os.geteuid() and not value.st_mode & 0o022
+    return value.st_uid == os.geteuid() and not (
+        host_file_open_policy.writable_by_others(value, path)
+    )
 
 
 def _read_json(path):
@@ -187,7 +191,7 @@ def _executable(name, work, env):
         if (
             not stat.S_ISREG(mode.st_mode)
             or mode.st_uid not in (0, os.geteuid())
-            or mode.st_mode & 0o022
+            or host_file_open_policy.writable_by_others(mode, path)
             or not os.access(path, os.X_OK)
         ):
             _refuse("The package-manager executable is not safely owned.")
