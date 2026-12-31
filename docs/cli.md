@@ -2572,9 +2572,10 @@ or `--stable` selection is remembered by the verified installation owner.
 GitHub installations and individual package-manager installations have separate
 preferences. A preview or failed upgrade does not save a new preference.
 
-Upgrading and uninstalling refuse when someone other than you can write to the
-installation folders; a personal group, Ubuntu's default, is fine. `oc-box` then
-prints the `chmod` command. An installation made by an older release under a
+For GitHub (curl) installations, upgrading and uninstalling refuse when someone
+other than you can write to the installation folders; a personal group, Ubuntu's
+default, is fine. `oc-box` then prints the `chmod` command. An installation made
+by an older release under a
 `002` umask may not be able to upgrade itself at all: run the public installer
 again, which also restores `--uninstall`.
 

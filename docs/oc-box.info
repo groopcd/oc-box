@@ -2847,12 +2847,12 @@ installation owner.  GitHub installations and individual package-manager
 installations have separate preferences.  A preview or failed upgrade
 does not save a new preference.
 
-Upgrading and uninstalling refuse when someone other than you can write
-to the installation folders; a personal group, Ubuntu's default, is
-fine.  ‘oc-box’ then prints the ‘chmod’ command.  An installation made
-by an older release under a ‘002’ umask may not be able to upgrade
-itself at all: run the public installer again, which also restores
-‘--uninstall’.
+For GitHub (curl) installations, upgrading and uninstalling refuse when
+someone other than you can write to the installation folders; a personal
+group, Ubuntu's default, is fine.  ‘oc-box’ then prints the ‘chmod’
+command.  An installation made by an older release under a ‘002’ umask
+may not be able to upgrade itself at all: run the public installer
+again, which also restores ‘--uninstall’.
 
      oc-box upgrade --check
      oc-box upgrade --devel --check
@@ -7212,20 +7212,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6776
 Node: Commands12756
-Node: Options214046
-Node: Lifecycle and persistence314976
-Node: Distribution images317459
-Node: Sessions and recovery323115
-Node: Devices and host permissions330743
-Node: Resource reports333100
-Node: Configuration and environment335440
-Node: Files354547
-Node: Exit status365457
-Node: Examples366865
-Node: Troubleshooting369033
-Node: Installation and manuals382531
-Node: Authors and license393115
-Node: See also393722
+Node: Options214079
+Node: Lifecycle and persistence315009
+Node: Distribution images317492
+Node: Sessions and recovery323148
+Node: Devices and host permissions330776
+Node: Resource reports333133
+Node: Configuration and environment335473
+Node: Files354580
+Node: Exit status365490
+Node: Examples366898
+Node: Troubleshooting369066
+Node: Installation and manuals382564
+Node: Authors and license393148
+Node: See also393755
 
 End Tag Table
 

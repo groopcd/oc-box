@@ -80,6 +80,19 @@ class SharedGroupInstallTests(unittest.TestCase):
             f"Note: automatic uninstall is unavailable. {hint}", output.getvalue()
         )
 
+    def test_a_linked_folder_is_not_reported_and_upgrade_ignores_the_manuals(self):
+        real = self.home / "elsewhere"
+        real.mkdir()
+        (self.home / ".local/share/man").mkdir(parents=True)
+        (self.home / ".local/share/man").chmod(0o775)
+        (self.home / ".local/bin").symlink_to(real)
+        with group(False):
+            self.assertEqual(
+                ownership.shared_write_hint(self.home, outputs=False), ""
+            )
+            hint = ownership.shared_write_hint(self.home)
+        self.assertTrue(hint.endswith("chmod go-w ~/.local/share/man"), hint)
+
     def test_uninstall_review_says_why_and_what_next(self):
         self.older_folders()
         with group(False), contextlib.redirect_stdout(io.StringIO()):
