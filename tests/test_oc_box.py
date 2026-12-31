@@ -1222,6 +1222,19 @@ class WorkspaceTests(unittest.TestCase):
         self.assertNotIn("history retained", output)
         self.assertIn("keep the backup", output)
 
+    def test_recreated_slot_workspace_with_conversations_is_not_taken_for_unused(
+        self,
+    ):
+        self.record(
+            ready=False, slot_volume="oc-box-slots-" + self.data["id"]
+        )
+        box.atomic_json(
+            box.session_file(self.path), {"sessions": ["ses_one"], "last": None}
+        )
+        with self.assertRaisesRegex(box.BoxError, "nothing was deleted"):
+            self.purge_without_container(volume=0)
+        self.remove.assert_not_called()
+
     def test_purge_of_sessions_does_not_need_the_container(self):
         self.record(ready=True)
         output = self.purge_without_container(volume=0, delete_sessions=True)

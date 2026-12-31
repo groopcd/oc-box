@@ -1495,6 +1495,8 @@ the container is missing and the directory now belongs to another workspace: it 
 the final sync fails.
 @end itemize
 
+Only conversations that sync covers are protected this way: those of the project folder and, on 2.x, of its git repository. A conversation started in an unrelated folder inside the workspace is never copied to the host and is deleted with the private volume.
+
 A workspace whose first setup never created a container holds no conversations and is removed without the option. So is an unfinished restore: it can never be started, nothing is synced from it, and the backup you restored from remains the source of its conversations.
 
 For a **standalone** workspace, conversations, configuration, and authentication live only in the container's private home volume and are not mirrored to host OpenCode: purge skips host history sync and permanently deletes that container-local state while retaining host project files (unless @code{--all} is given). Back up a standalone workspace with @code{oc-box backup} before purging it if you want to preserve its conversations, configuration, or auth.

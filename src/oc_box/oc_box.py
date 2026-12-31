@@ -8554,7 +8554,12 @@ def purge(path, data, args, *, before_effects=None):
             "--delete-sessions applies only to host-synced workspaces. "
             "Standalone conversations exist only inside the container volume and are removed with plain 'oc-box purge'."
         )
-    uninitialized_slot = bool(data.get("slot_volume")) and data.get("ready") is False
+    # Recreating a container records False again, so recorded sessions count too.
+    uninitialized_slot = (
+        bool(data.get("slot_volume"))
+        and data.get("ready") is False
+        and not session_state(path).get("sessions")
+    )
     skip_history = (
         standalone or bool(data.get("restore_incomplete")) or uninitialized_slot
     )
@@ -8683,7 +8688,7 @@ def purge(path, data, args, *, before_effects=None):
                 reason = str(exc) if isinstance(exc, BoxError) else ""
                 startup_output.line(
                     f"oc-box: The final history sync failed. {reason} "
-                    "Removing the workspace as requested."
+                    "Continuing without it, as requested."
                     if discard
                     else f"oc-box: Nothing was deleted. {discard_hint}",
                     file=sys.stderr,

@@ -4203,6 +4203,11 @@ deletes nothing and names the remedy when:
      workspace: it cannot be recreated;
    • the final sync fails.
 
+Only conversations that sync covers are protected this way: those of the
+project folder and, on 2.x, of its git repository.  A conversation
+started in an unrelated folder inside the workspace is never copied to
+the host and is deleted with the private volume.
+
 A workspace whose first setup never created a container holds no
 conversations and is removed without the option.  So is an unfinished
 restore: it can never be started, nothing is synced from it, and the
@@ -9213,20 +9218,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7239
 Node: Commands13416
-Node: Options312204
-Node: Lifecycle and persistence421805
-Node: Distribution images425486
-Node: Sessions and recovery431145
-Node: Devices and host permissions438815
-Node: Resource reports441172
-Node: Configuration and environment444152
-Node: Files465343
-Node: Exit status476341
-Node: Examples477749
-Node: Troubleshooting479917
-Node: Installation and manuals495580
-Node: Authors and license506371
-Node: See also506978
+Node: Options312465
+Node: Lifecycle and persistence422066
+Node: Distribution images425747
+Node: Sessions and recovery431406
+Node: Devices and host permissions439076
+Node: Resource reports441433
+Node: Configuration and environment444413
+Node: Files465604
+Node: Exit status476602
+Node: Examples478010
+Node: Troubleshooting480178
+Node: Installation and manuals495841
+Node: Authors and license506632
+Node: See also507239
 
 End Tag Table
 

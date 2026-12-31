@@ -3786,6 +3786,11 @@ and names the remedy when:
   it cannot be recreated;
 * the final sync fails.
 
+Only conversations that sync covers are protected this way: those of the project
+folder and, on 2.x, of its git repository. A conversation started in an
+unrelated folder inside the workspace is never copied to the host and is deleted
+with the private volume.
+
 A workspace whose first setup never created a container holds no conversations
 and is removed without the option. So is an unfinished restore: it can never be
 started, nothing is synced from it, and the backup you restored from remains the
