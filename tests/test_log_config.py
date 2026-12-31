@@ -14,6 +14,7 @@ from dataclasses import FrozenInstanceError
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from oc_box import history_reader
 from oc_box import activity_log, log_config
 from oc_box.log_config import (
     LogConfigError,
@@ -374,10 +375,12 @@ class LogConfigTests(unittest.TestCase):
         config = self.write({})
         with patch.object(log_config.os, "getuid", return_value=os.getuid() + 1):
             self.assert_invalid()
-        for mode in (0o664, 0o646):
-            with self.subTest(mode=mode):
-                config.chmod(mode)
-                self.assert_invalid()
+        # Group write counts only when the group could hold someone else.
+        with patch.object(history_reader, "_group_is_own", return_value=False):
+            for mode in (0o664, 0o646):
+                with self.subTest(mode=mode):
+                    config.chmod(mode)
+                    self.assert_invalid()
         config.chmod(0o644)
         target = self.base / "target"
         os.link(config, target)
