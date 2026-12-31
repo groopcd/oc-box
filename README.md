@@ -33,7 +33,7 @@ compositor with synthetic read-only data. [Read the TUI guide](docs/tui.md#tui-g
 
 <!-- /readme-hero -->
 
-![Live oc-box web Studio interface showing open TUI session tabs, collapsible recent history, Markdown chat with attachments, session sidebar, and live workspace resource cards with synthetic data](docs/assets/readme-web-studio.png)
+![Live oc-box web Studio interface showing open TUI session tabs, collapsible recent history, Markdown chat with attachments, session sidebar, and live workspace resource cards with synthetic data](docs/assets/web/status.png)
 
 *The live 3-pane browser Studio (`oc-box web`, included in stable `2.0` and
 development `2.1`), captured from the real interface with unmodified OpenCode
