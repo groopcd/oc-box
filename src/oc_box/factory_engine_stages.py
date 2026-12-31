@@ -109,6 +109,8 @@ REASONS = {
     "filesystem": "The affected files cannot be replaced safely on this filesystem.",
     "attributes": "Access rules or attributes of the files could not be kept.",
     "limit": "The changes are too large or too deeply nested to apply safely.",
+    "large": "A file to be changed is over 256 MiB in your checkout, too large to "
+    "compare.",
     "busy": "Another apply is running on this checkout.",
     "interrupted": "An earlier apply did not finish. Recover it first.",
     "failed": "The changes could not be written. The checkout was left as it was.",
@@ -402,24 +404,41 @@ def _fingerprint(dir_fd, name, info, algorithm=None, crlf=False):
         return None
     with os.fdopen(os.open(name, _READ, dir_fd=dir_fd), "rb") as handle:
         current = os.fstat(handle.fileno())
-        if not stat.S_ISREG(current.st_mode):
+        # Git or apply wrote what can match: at most this, with CRLF endings.
+        if not stat.S_ISREG(current.st_mode) or current.st_size > 2 * MAX_CONTENT:
             return None
         if crlf:
-            if not _hash_as_lf(handle, hasher, algorithm):
+            if not _hash_as_lf(handle, hasher, algorithm, current.st_size):
                 return None
         else:
             if algorithm:
                 hasher.update(b"blob %d\0" % current.st_size)
-            while chunk := handle.read(_CHUNK):
+            for chunk in _pieces(handle, current.st_size):
+                if chunk is None:
+                    return None
                 hasher.update(chunk)
     return "100755" if current.st_mode & 0o100 else "100644", hasher.hexdigest()
 
 
-def _without_cr(handle):
+def _pieces(handle, size):
+    """The file in pieces, ending with None if it has more than ``size`` bytes:
+    one still being written to is not read to its end."""
+    while chunk := handle.read(min(_CHUNK, size + 1)):
+        size -= len(chunk)
+        if size < 0:
+            yield None
+            return
+        yield chunk
+
+
+def _without_cr(handle, size):
     """The file's pieces with CRLF made LF, and each piece's LFs that had none."""
     carried = b""
     handle.seek(0)
-    while chunk := handle.read(_CHUNK):
+    for chunk in _pieces(handle, size):
+        if chunk is None:  # it grew, so no line count of it can be trusted
+            yield b"", 1
+            return
         chunk = carried + chunk
         carried = b"\r" if chunk.endswith(b"\r") else b""
         chunk = chunk[: len(chunk) - len(carried)]
@@ -428,17 +447,17 @@ def _without_cr(handle):
     yield carried, 0
 
 
-def _hash_as_lf(handle, hasher, algorithm):
+def _hash_as_lf(handle, hasher, algorithm, size):
     """Hash the content as with LF line endings. False unless every line ends in
     CRLF. A blob ID starts with the length, so that is counted first."""
     length = 0
-    for piece, bare in _without_cr(handle):
+    for piece, bare in _without_cr(handle, size):
         length += len(piece)
-        if bare or length > 2 * MAX_CONTENT:
+        if bare:
             return False
     if algorithm:
         hasher.update(b"blob %d\0" % length)
-    for piece, bare in _without_cr(handle):
+    for piece, bare in _without_cr(handle, size):
         length -= len(piece)
         if bare:
             return False
@@ -647,6 +666,8 @@ def _plan(project, root_fd, git_fd, forbidden, base, entries, filemode):
         with _parent(root_fd, path) as (folder, name):
             if info.st_uid != os.geteuid() or os.fstat(folder).st_dev != device:
                 problems.append(("filesystem", path))
+            elif stat.S_ISREG(info.st_mode) and info.st_size > 2 * MAX_CONTENT:
+                problems.append(("large", path))
             elif not _matches(folder, name, *old, algorithm, filemode):
                 differing.append(path)
         existing[path] = info
@@ -1245,6 +1266,11 @@ def recover(project):
 _BUNDLE_LIMIT = 256 * 1024 * 1024  # all bundles of one step together
 _REPORT_LIMIT = 64 * 1024 * 1024
 _DIFF_LIMIT = 8 * 1024 * 1024
+# What the commits read by one step may hold, refused before Git unpacks any:
+# versions the agents replaced count too. No one object may exceed MAX_CONTENT.
+_UNPACKED_LIMIT = 4 * MAX_CONTENT
+_OBJECT_LIMIT = 20 * MAX_ENTRIES
+_FOLDER_LIMIT = 5 * MAX_ENTRIES  # changed folders in one listing
 # What the derive script writes to disk: both sides, the hunks and a line each.
 _STREAM_LIMIT = 2 * MAX_CONTENT + _DIFF_LIMIT + 64 * 1024 * 1024
 _FILE_SHOWN = 1024 * 1024
@@ -1272,9 +1298,10 @@ def _settled_in(path):
 # Shared start of the scripts below, run with python3 -I. argv: clone, arguments.
 # Bundles arrive on standard input.
 _PRELUDE = r"""
-import base64, json, os, re, subprocess, sys
+import base64, json, os, re, subprocess, sys, zlib
 
 clone, args = sys.argv[1], sys.argv[2:]
+limits, spent = {}, {"unpacked": 0, "objects": 0}
 env = {
     "PATH": "/usr/bin:/bin",
     "LANG": "C.UTF-8",
@@ -1315,12 +1342,121 @@ def done(report):
     sys.exit(0)
 
 
+def over(limit):
+    done({"error": "artifact", "limit": limit})
+
+
 def frames():
-    sizes = json.loads(sys.stdin.buffer.readline())
-    return [sys.stdin.buffer.read(size) for size in sizes]
+    head = json.loads(sys.stdin.buffer.readline())
+    limits.update(head["limits"])
+    return [sys.stdin.buffer.read(size) for size in head["sizes"]]
+
+
+def allow(size):
+    # Refuse an object before any more of it is read.
+    if size > limits["content"]:
+        over("content")
+    if spent["unpacked"] + size > limits["unpacked"]:
+        over("unpacked")
+
+
+def made_by(delta):
+    # The size of the object a delta makes: its second number.
+    at = 0
+    for _ in range(2):
+        value, shift, byte = 0, 0, 128
+        while byte & 128:
+            byte = delta[at]
+            at += 1
+            value |= (byte & 127) << shift
+            shift += 7
+    return value
+
+
+def measure(data):
+    # Refuse a bundle before Git unpacks any of it, as a few kilobytes can hold
+    # gigabytes. The pack states each object's size; its data is inflated here in
+    # pieces, only to find where the next one starts.
+    start, view = data.find(b"\n\n") + 2, memoryview(data)
+    if data[start : start + 4] != b"PACK":
+        done({"error": "artifact"})
+    named = 32 if b"\n@object-format=sha256\n" in data[:start] else 20
+    count = int.from_bytes(data[start + 8 : start + 12], "big")
+    spent["objects"] += count
+    if spent["objects"] > limits["objects"]:
+        over("objects")
+    at = start + 12
+    for _ in range(count):
+        byte = data[at]
+        at += 1
+        kind, size, shift = byte >> 4 & 7, byte & 15, 4
+        while byte & 128:
+            byte = data[at]
+            at += 1
+            size |= (byte & 127) << shift
+            shift += 7
+        if kind == 7:  # a delta against a named object
+            at += named
+        elif kind == 6:  # or against one that far back
+            while data[at] & 128:
+                at += 1
+            at += 1
+        allow(size)
+        stream, inflated, first = zlib.decompressobj(), 0, b""
+        piece = view[at : at + min(size + 128, 65536)]
+        at += len(piece)
+        while not stream.eof:
+            if not len(piece):
+                done({"error": "artifact"})
+            out = stream.decompress(piece, 65536)
+            inflated += len(out)
+            if inflated > size:
+                done({"error": "artifact"})
+            if len(first) < 32:
+                first += out[:32]
+            piece = stream.unconsumed_tail
+            if not piece and not stream.eof:
+                piece = view[at : at + 65536]
+                at += len(piece)
+        at -= len(stream.unused_data)
+        if kind in (6, 7):  # what counts is the object it makes
+            size = made_by(first)
+            allow(size)
+        spent["unpacked"] += size
+
+
+def differences(old, new):
+    # The files diff-tree finds between two trees, as (fields, path), read as they
+    # come: a change too large is refused after its first entries, not listed
+    # whole. Folders are counted too, as a few shared trees can stand for millions.
+    listing = subprocess.Popen(
+        command + ["diff-tree", "-r", "-t", "-z", "--no-renames", "--no-abbrev",
+                   old, new], env=env, stdout=subprocess.PIPE)
+    found, folders, fields, rest = [], 0, None, b""
+    while chunk := listing.stdout.read(65536):
+        *tokens, rest = (rest + chunk).split(b"\0")
+        for token in tokens:
+            if fields is None:
+                fields = token.decode("ascii").lstrip(":").split()
+                continue
+            if set(fields[:2]) <= {"040000", "000000"}:
+                folders += 1
+            else:
+                found.append((fields, name(token)))
+            fields = None
+            if len(found) > limits["files"] or folders > limits["folders"]:
+                listing.kill()
+                over("files" if len(found) > limits["files"] else "folders")
+    if listing.wait():
+        done({"error": "engine"})
+    return found
 
 
 def fetch(data, ref):
+    try:
+        measure(data)
+    except (IndexError, zlib.error):
+        done({"error": "artifact"})
     path = os.path.join(clone, ".git", "factory-in.bundle")
     with open(path, "wb") as handle:
         handle.write(data)
@@ -1358,6 +1494,7 @@ for number, data in enumerate(frames()):
     head = fetch(data, "refs/factory/r%d" % number)
     if not descends(base, head):
         done({"error": "artifact"})
+    differences(tree(base), tree(head))  # bounded, before anything walks them
     heads.append(head)
 current, found, labels = tree(onto), {}, []
 for head in heads:
@@ -1421,6 +1558,7 @@ marker = fetch(marker_data, "refs/factory/marker")
 resolved = fetch(resolved_data, "refs/factory/resolved")
 if not descends(base, resolved):
     done({"error": "artifact"})
+differences(tree(base), tree(resolved))  # bounded, before read-tree walks them
 if settled_in:  # back where they belong, before anything is compared
     env["GIT_INDEX_FILE"] = os.path.join(clone, ".git", "factory-index")
     git("read-tree", resolved)
@@ -1471,6 +1609,7 @@ if tree(fixed) == tree(base):
 # A fixer adds to the work it was given; it cannot rewrite it away.
 if not descends(previous, fixed):
     done({"error": "artifact"})
+differences(tree(base), tree(fixed))  # bounded, before anything walks them
 if tree(fixed) == tree(previous):
     done({"unchanged": True})
 changed = git("diff-tree", "-r", "-z", "--no-renames", "--name-only",
@@ -1487,26 +1626,14 @@ _DERIVE_SCRIPT = (
     _PRELUDE
     + r"""
 base = args[0]
-most_entries, most_content, shown, most_diff = map(int, args[1:5])
-
-
-def over(limit):
-    done({"error": "artifact", "limit": limit})
-
-
+shown, most_diff = map(int, args[1:3])
 data, excludes = frames()
 head = fetch(data, "refs/factory/combined")
 del data
 if text("rev-list", "--parents", "-n", "1", head).split() != [head, base]:
     done({"error": "artifact"})
-tokens = git("diff-tree", "-r", "-z", "--no-renames", "--no-abbrev",
-             tree(base), tree(head)).split(b"\0")
-entries = []
-for index in range(0, len(tokens) - 1, 2):
-    fields = tokens[index].decode("ascii").lstrip(":").split()
-    entries.append([name(tokens[index + 1])] + fields[:4])
-if len(entries) > most_entries:
-    over("files")
+entries = [[path, *fields[:4]]
+           for fields, path in differences(tree(base), tree(head))]
 
 
 def blob_ids(side):
@@ -1516,7 +1643,7 @@ def blob_ids(side):
 for side in (0, 1):
     asked = "".join(oid + "\n" for oid in blob_ids(side)).encode()
     sizes = git("cat-file", "--batch-check=%(objectsize)", input=asked).split()
-    if sum(map(int, sizes)) > most_content:
+    if sum(map(int, sizes)) > limits["content"]:
         over("content")
 
 # A folder Git would treat as a repository runs the commands in its config.
@@ -1740,8 +1867,18 @@ def _copy(engine, purpose, base, also=()):
 def _scripted(engine, agent, script, args, blobs, sink=None):
     """Run one of the scripts on ``blobs``, which it empties, and return its
     report; with ``sink``, a file, the output goes there unread."""
+    head = {
+        "sizes": [len(blob) for blob in blobs],
+        "limits": {
+            "files": MAX_ENTRIES,
+            "content": MAX_CONTENT,
+            "unpacked": _UNPACKED_LIMIT,
+            "objects": _OBJECT_LIMIT,
+            "folders": _FOLDER_LIMIT,
+        },
+    }
     with tempfile.TemporaryFile(dir=engine.run_dir) as frames:
-        frames.write(json.dumps([len(blob) for blob in blobs]).encode() + b"\n")
+        frames.write(json.dumps(head).encode() + b"\n")
         for blob in blobs:
             frames.write(blob)
         blobs.clear()  # bundles can be large, and the script takes a while
@@ -1907,13 +2044,18 @@ def _state(engine):
         raise StageError("artifact") from None
 
 
-def _bundle(result):
-    """The bytes of an agent's result, still the one that was checked."""
+def _bundle(result, room=None):
+    """The bytes of an agent's result, still the one that was checked. One over
+    ``room``, by default ``_BUNDLE_LIMIT``, is not read."""
+    room = _BUNDLE_LIMIT if room is None else room
     try:
         with open(result.bundle, "rb") as handle:
-            data = handle.read(_BUNDLE_LIMIT + 1)
-        if len(data) > _BUNDLE_LIMIT:
-            raise StageError("artifact", "bundle")
+            size = os.fstat(handle.fileno()).st_size
+            if size > room:
+                raise StageError("artifact", "bundle")
+            data = handle.read(size + 1)
+        if len(data) != size:  # still being written
+            raise ValueError
         factory_result.bundle_prerequisites(data)
         header = data[: data.find(b"\n\n") + 2]
         if f"\n{result.head} HEAD\n\n".encode() not in header:
@@ -2162,12 +2304,26 @@ def _ignored_here(project, paths, excludes):
         return {path[2:] for path in found.split("\0") if path}
 
     found = ask(paths) if paths else set()
-    if found is None:  # one leads through a link or into another repository
-        found = set()
-        for path in paths:
-            answer = ask([path])
-            found |= {path} if answer is None else answer
+    if found is None:  # Git refuses a path that leads through a link
+        behind = _behind_links(project, paths)
+        rest = [path for path in paths if path not in behind]
+        found = ask(rest) if rest else set()
+        # What cannot be told is said to be ignored: the user then confirms it.
+        found = behind | (set(rest) if found is None else found)
     return found
+
+
+def _behind_links(project, paths):
+    """The paths with a symbolic link among their folders."""
+    links, behind = {}, set()
+    for path in paths:
+        for folder in _parents(path):
+            if folder not in links:
+                links[folder] = os.path.islink(os.path.join(project, folder))
+            if links[folder]:
+                behind.add(path)
+                break
+    return behind
 
 
 @contextlib.contextmanager
@@ -2177,7 +2333,6 @@ def _derive(engine, base, excludes=b""):
     state = _state(engine)
     if state["base"] != base:
         raise StageError("artifact")
-    limits = MAX_ENTRIES, MAX_CONTENT, _FILE_SHOWN, _DIFF_LIMIT
     with tempfile.TemporaryFile(dir=engine.run_dir) as stream:
         with _copy(engine, "derive", base) as agent:
             try:
@@ -2185,7 +2340,7 @@ def _derive(engine, base, excludes=b""):
                     engine,
                     agent,
                     _DERIVE_SCRIPT,
-                    [base, *map(str, limits)],
+                    [base, str(_FILE_SHOWN), str(_DIFF_LIMIT)],
                     [_load(engine, _COMBINED), excludes],
                     stream,
                 )
@@ -2213,16 +2368,14 @@ def _entry(path, old, new):
 
 # ---- the engine's handlers ---------------------------------------------------------------
 def _combine(engine, args):
-    base, blobs, total = args["base"], [], 0
+    base, blobs, room = args["base"], [], _BUNDLE_LIMIT
     for agent_id in args["agents"]:
         result = engine.result(agent_id)
         if result.base != base or result.rewritten:
             raise StageError("artifact")
         if result.commits:
-            blobs.append(_bundle(result))
-            total += len(blobs[-1])
-    if total > _BUNDLE_LIMIT:
-        raise StageError("artifact", "bundle")
+            blobs.append(_bundle(result, room))
+            room -= len(blobs[-1])
     if not blobs:
         return {"empty": True}
     with _copy(engine, "combine", base) as agent:

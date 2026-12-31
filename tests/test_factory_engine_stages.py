@@ -2,6 +2,7 @@ import base64
 import contextlib
 import fcntl
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -480,6 +481,45 @@ class ApplyTests(CheckoutFixture):
         git(self.project, "checkout", "-q", "main")
         stops("am", "-3", patch=patch)
         refused("rebase-apply")
+
+    def test_a_checkout_file_too_large_to_compare_is_refused_unread(self):
+        payload = self.payload(("app.py", b"value = 2\n"))
+        os.truncate(self.project / "app.py", 3 << 20)
+        with unittest.mock.patch.object(stages, "MAX_CONTENT", 1 << 20):
+            self.assert_refused("large", payload, ["app.py"])
+
+    def test_a_file_that_grows_while_hashed_is_not_read_to_its_end(self):
+        handle = io.BytesIO(b"x" * 100)
+        self.assertEqual(list(stages._pieces(handle, 10)), [None])
+        self.assertEqual(handle.tell(), 11)
+        handle = io.BytesIO(b"a\r\n" * 100)
+        self.assertFalse(stages._hash_as_lf(handle, hashlib.sha256(), None, 9))
+        self.assertLessEqual(handle.tell(), 10)
+
+    def test_paths_behind_a_link_do_not_cost_a_git_process_each(self):
+        os.symlink("old", self.project / "link")
+        behind = [f"link/{number}" for number in range(200)]
+        paths = [*behind, ".env", "seen.py"]
+        asked, real, broken = [], stages._git, []
+
+        def counted(project, *args, **options):
+            if "check-ignore" in args:
+                asked.append(args)
+                if broken:
+                    raise stages.ApplyError("repository")
+            return real(project, *args, **options)
+
+        def ignored():
+            asked.clear()
+            excludes = str(self.root / "none")
+            return stages._ignored_here(str(self.project), paths, excludes)
+
+        with unittest.mock.patch.object(stages, "_git", counted):
+            self.assertEqual(ignored(), {*behind, ".env"})
+            self.assertEqual(len(asked), 2)
+            broken.append(True)  # then nothing can be told, and all is flagged
+            self.assertEqual(ignored(), set(paths))
+            self.assertEqual(len(asked), 2)
 
     def test_a_second_apply_on_the_same_checkout_is_busy(self):
         payload = self.payload(("app.py", b"value = 2\n"))

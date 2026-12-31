@@ -2076,6 +2076,18 @@ class RetryTests(OrchestratorCase):
         self.resolve(run_id, 2)
         self.in_state(run_id, "ready")
 
+    def test_a_resolution_over_a_limit_is_held_with_the_limit(self):
+        over = {"error": "artifact", "limit": "files"}
+        self.engines.override["stage-resolved"] = lambda link, args: over
+        run_id = self.resolving()
+        self.resolve(run_id, 1)
+        run = self.held(run_id, "resolver")
+        failure = next(a for a in run["agents"] if a["id"] == "resolver")["failure"]
+        self.assertEqual(
+            (failure["reason"], failure["text"]),
+            ("artifact", protocol.RESULT_LIMITS["files"]),
+        )
+
     def test_a_client_and_a_coordinator_from_before_keep_todays_shape(self):
         run_id = self.failed()
         run = self.view(run_id)

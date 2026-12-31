@@ -2449,7 +2449,10 @@ class Orchestrator:
         if isinstance(error, _Cancelled):
             return False
         if isinstance(error, _Fail):
-            reason, why = error.reason, error.limit or _UNRESOLVED.get(error.reason, "")
+            reason, why = error.reason, error.limit
+            if not why and reason == "artifact":
+                why = run.limit  # the limit the resolution is over, if any
+            why = why or _UNRESOLVED.get(reason, "")
         elif isinstance(error, protocol.EngineError):
             reason, why = _reason(error), self._explain(run, error)
         else:

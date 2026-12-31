@@ -551,6 +551,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     keep the folder if that cannot be confirmed. `/proc` keeps outer process IDs
     (a new one cannot be mounted): `pgrep` lists them, while `pkill`, `psutil`
     on the launch's own processes and sometimes `ps` fail inside.
+  - Agent commits are bounded before the work: `fetch` in the stage prelude
+    measures a bundle before Git unpacks it, and `differences` bounds a tree
+    listing, folders included, before anything merges or reads it. A new step
+    that imports or walks them goes through both. A bundle is not read over
+    `_BUNDLE_LIMIT`, nor a checkout file over twice `MAX_CONTENT`.
   - A result can hold `MAX_CONTENT` of new content and as much old. The derive
     script writes it to a file entry by entry and the stages read it that way:
     nothing outside the script holds more than one entry, plus the new content

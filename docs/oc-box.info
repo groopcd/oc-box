@@ -3343,12 +3343,15 @@ large ones by size and hash.  A submodule change, an unsafe path or a
 link leaving the project fails the run.  So does a result over one of
 these limits, and the run says which:
 
-   • more than 20,000 changed files;
+   • more than 20,000 changed files, or 100,000 changed folders;
    • more than 128 MiB of content in the changed files, counted before
      the changes and apart from that after them;
    • a diff over 8 MiB. Text files up to 1 MiB are shown in full, so a
      large change of ordinary source reaches this first;
-   • builders' commits over 256 MiB as Git data.
+   • builders' commits over 256 MiB as Git data;
+   • agents' commits that hold more than 512 MiB unpacked or more than
+     400,000 Git objects, or any version of a file over 128 MiB.
+     Versions they replaced count.
 
 Reading back and applying the largest results takes a few minutes and up
 to about 650 MiB of the workspace's memory.
@@ -3370,6 +3373,7 @@ Apply refuses and leaves your files unchanged when:
    • A merge, rebase, cherry-pick or revert is in progress.
    • A file it would change has staged or unstaged edits.
    • An untracked or ignored file is in the way.
+   • A file it would change is over 256 MiB in your checkout.
    • A file cannot be replaced safely, for example because of its
      filesystem or access rules.
 
@@ -9226,20 +9230,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7218
 Node: Commands13395
-Node: Options313684
-Node: Lifecycle and persistence422913
-Node: Distribution images426594
-Node: Sessions and recovery432253
-Node: Devices and host permissions439923
-Node: Resource reports442280
-Node: Configuration and environment445260
-Node: Files466451
-Node: Exit status477449
-Node: Examples478857
-Node: Troubleshooting481025
-Node: Installation and manuals496688
-Node: Authors and license507479
-Node: See also508086
+Node: Options313949
+Node: Lifecycle and persistence423178
+Node: Distribution images426859
+Node: Sessions and recovery432518
+Node: Devices and host permissions440188
+Node: Resource reports442545
+Node: Configuration and environment445525
+Node: Files466716
+Node: Exit status477714
+Node: Examples479122
+Node: Troubleshooting481290
+Node: Installation and manuals496953
+Node: Authors and license507744
+Node: See also508351
 
 End Tag Table
 
