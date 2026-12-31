@@ -241,6 +241,20 @@ class NoteLimitTests(unittest.TestCase):
         self.assertIn("No more notes", refused(members[5]))
 
 
+class CollectRefusalTests(unittest.TestCase):
+    def test_a_limit_is_sent_apart_from_a_collection_that_just_failed(self):
+        engine = factory_engine.Engine(None)
+        sent = []
+        engine.send = sent.append
+        for limit, detail in (("content", "over-content"), (None, "bundle")):
+
+            def collect(args, limit=limit):
+                raise factory_agent.AgentError("bundle", limit=limit)
+
+            engine._run(1, collect, {})
+            self.assertEqual((sent[-1]["error"], sent[-1]["detail"]), ("artifact", detail))
+
+
 class RemovalTests(unittest.TestCase):
     def test_ending_a_run_says_whether_its_folder_is_gone(self):
         temporary = tempfile.TemporaryDirectory()

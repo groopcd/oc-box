@@ -309,6 +309,7 @@ RESULT_LIMITS = {
     "unpacked": "The agents' commits hold more than 512 MiB unpacked.",
     "objects": "The agents' commits hold more than 400,000 Git objects.",
     "folders": "The changes touch more than 100,000 folders.",
+    "history": "The agents' commit history lists more than 400,000 changes.",
 }
 REASON_TEXT = {
     "plan": "The planner did not return a usable plan.",

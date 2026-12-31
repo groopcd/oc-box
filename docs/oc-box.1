@@ -1046,7 +1046,7 @@ a diff over 8 MiB. Text files up to 1 MiB are shown in full, so a large change o
 .IP "\(bu" 2
 builders' commits over 256 MiB as Git data;
 .IP "\(bu" 2
-agents' commits that hold more than 512 MiB unpacked or more than 400,000 Git objects, or any version of a file over 128 MiB. Versions they replaced count.
+agents' commits that hold more than 512 MiB unpacked, more than 400,000 Git objects or more than 400,000 changes across their history, or any version of a file over 128 MiB. Versions they replaced count, and so do files an agent left uncommitted. A builder over a limit waits for you like any failed one.
 .PP
 Reading back and applying the largest results takes a few minutes and up to about 650 MiB of the workspace's memory.
 .PP

@@ -115,8 +115,9 @@ REASONS = {
 
 
 class AgentError(Exception):
-    def __init__(self, code, cause=None):
+    def __init__(self, code, cause=None, limit=None):
         self.code, self.cause = code, cause  # see factory_sandbox.note
+        self.limit = limit  # the ``factory_result`` limit its commits are over
         super().__init__(REASONS[code])
 
 
@@ -376,6 +377,48 @@ mkdir -p .git/info
 printf 'node_modules/\n__pycache__/\n.venv/\n' >>.git/info/exclude
 rm -rf ../setup
 """
+# Sized before Git reads any of it whole: the uncommitted files "add" would store,
+# or with a base the objects "bundle" would. Prints the first limit they are over.
+_SIZE_SCRIPT = r"""
+import json, os, stat, subprocess, sys
+
+clone, base, limits = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
+git = ["git", "--no-replace-objects", "-C", clone, "-c", "core.hooksPath=/dev/null",
+       "-c", "core.fsmonitor=false"]
+count = total = 0
+
+
+def add(size):
+    global count, total
+    count, total = count + 1, total + size
+    for name, found in (("content", size), ("unpacked", total), ("objects", count)):
+        if found > limits[name]:
+            print(name)
+            sys.exit(0)
+
+
+if base:
+    listed = subprocess.Popen(git + ["rev-list", "--objects", "--no-object-names",
+                                     base + "..HEAD"], stdout=subprocess.PIPE)
+    sized = subprocess.Popen(git + ["cat-file", "--batch-check=%(objectsize)"],
+                             stdin=listed.stdout, stdout=subprocess.PIPE)
+    for line in sized.stdout:
+        add(int(line))
+    if listed.wait() or sized.wait():
+        sys.exit(1)
+else:
+    found = subprocess.run(git + ["status", "--porcelain", "-z", "--no-renames",
+                                  "--untracked-files=all"],
+                           check=True, stdout=subprocess.PIPE).stdout
+    for entry in found.split(b"\0")[:-1]:
+        try:
+            info = os.lstat(os.path.join(os.fsencode(clone), entry[3:]))
+        except OSError:  # deleted
+            continue
+        if stat.S_ISREG(info.st_mode):
+            add(info.st_size)
+"""
+
 _STATUS_SCRIPT = r"""set -eu
 cd clone
 g() {
@@ -1802,6 +1845,8 @@ class Agent:
         base = self._original.commit
         bundle_path = os.path.join(self._results, "result.bundle")
         flag = "1" if commit_leftovers else "0"
+        if commit_leftovers:
+            self._sized("", stops)  # before "add" reads them
         status, output, cut = self._run(
             ["/bin/sh", "-c", _STATUS_SCRIPT, "sh", base, flag],
             env=_STEP_ENV,
@@ -1813,6 +1858,7 @@ class Agent:
         uncommitted = "uncommitted" in lines
         if int(lines[-1]) == 0:
             return factory_result.Result(base, base, 0, None, False, uncommitted)
+        self._sized(base, stops)  # before "bundle" reads them
         status, data, cut = self._run(
             [
                 _GIT,
@@ -1835,15 +1881,35 @@ class Agent:
             limit=_BUNDLE_LIMIT,
             stops=stops,
         )
-        if status != 0 or cut:
+        if cut:
+            raise AgentError("bundle", limit="bundle")
+        if status != 0:
             raise AgentError("bundle")
         try:
             factory_result.bundle_prerequisites(data)
             return self._review_bundle(data, bundle_path, uncommitted, stops)
+        except factory_result.Over as error:
+            raise AgentError("bundle", limit=error.limit) from None
         except (ValueError, KeyError, RecursionError, OSError):
             raise AgentError("bundle") from None
         finally:
             _remove_tree(self._review)
+
+    def _sized(self, base, stops):
+        """Refuse what is over a limit before Git reads it: the commits since
+        ``base``, or without one the uncommitted files."""
+        limits = json.dumps(factory_result.limits())
+        status, output, cut = self._run(
+            ["/usr/bin/python3", "-I", "-B", "-c", _SIZE_SCRIPT, self.clone, base]
+            + [limits],
+            env=_STEP_ENV,
+            timeout=1800,
+            stops=stops,
+        )
+        if status != 0 or cut:
+            raise AgentError("bundle")
+        if limit := output.decode("ascii", "replace").strip():
+            raise AgentError("bundle", limit=limit)
 
     def _review_bundle(self, data, bundle_path, uncommitted, stops):
         original = self._original
@@ -1865,6 +1931,7 @@ class Agent:
                     factory_result.REVIEW_SCRIPT,
                     original.commit,
                     original.object_format,
+                    json.dumps(factory_result.limits()),
                 ],
                 box=self._review,
                 env=_STEP_ENV,

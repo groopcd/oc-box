@@ -2076,6 +2076,31 @@ class RetryTests(OrchestratorCase):
         self.resolve(run_id, 2)
         self.in_state(run_id, "ready")
 
+    def over_at_collect(self, agent_id, detail):
+        def operation(link, args):
+            if args["agent"] == agent_id and args["collect"]:
+                raise factory_orch_host.EngineFailure("artifact", False, detail)
+
+        self.engines.override["finish"] = operation
+
+    def test_a_builder_over_a_limit_at_collection_is_held_with_it(self):
+        for detail, said in (
+            ("over-content", protocol.RESULT_LIMITS["content"]),
+            # A collection that just failed names no limit.
+            ("bundle", protocol.REASON_TEXT["artifact"]),
+        ):
+            with self.subTest(detail):
+                self.over_at_collect("t1", detail)
+                run_id = self.building()
+                self.engines.idle("t1", run=run_id)
+                run = self.held(run_id, "t1")
+                failure = next(a for a in run["agents"] if a["id"] == "t1")["failure"]
+                self.assertEqual(
+                    (failure["reason"], failure["text"]), ("artifact", said)
+                )
+                self.call("orch_stop", run_id=run_id)
+                self.in_state(run_id, "stopped")
+
     def test_a_resolution_over_a_limit_is_held_with_the_limit(self):
         over = {"error": "artifact", "limit": "files"}
         self.engines.override["stage-resolved"] = lambda link, args: over
@@ -5187,6 +5212,18 @@ class FixRoundCase(RoundCase):
 
 
 class FixRoundTests(FixRoundCase):
+    def test_a_fixer_over_a_limit_at_collection_ends_the_round_naming_it(self):
+        def operation(link, args):
+            if args["agent"] == "resolver" and args["collect"]:
+                detail = "over-history"
+                raise factory_orch_host.EngineFailure("artifact", False, detail)
+
+        run_id = self.done(check="failed")
+        self.engines.override["finish"] = operation
+        run = self.fixed_run(run_id)
+        self.assertEqual(run["state"], "failed")
+        self.assertIn(protocol.RESULT_LIMITS["history"], run["round"]["text"])
+
     def test_a_failing_check_becomes_appliable_after_one_fix_the_user_starts(self):
         run_id = self.done(check="failed")
         self.assertIn("fix", self.offered(run_id))

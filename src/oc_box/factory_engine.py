@@ -1918,7 +1918,8 @@ class Engine:
                 "api": "server",
                 "guard": "server",
             }.get(error.code, "artifact" if error.code == "bundle" else "engine")
-            reply = _failure(sequence, code, error.code)
+            detail = f"over-{error.limit}" if error.limit else error.code
+            reply = _failure(sequence, code, detail)
         except Exception as error:
             factory_sandbox.note("engine", factory_sandbox.cause_of(error))
             reply = _failure(sequence, "engine", uncertain=True)
