@@ -139,6 +139,7 @@ class StaleWorkspaceTests(unittest.TestCase):
                 "remove_resources",
                 side_effect=lambda data: events.append(("remove", data["id"])),
             ),
+            patch.object(box, "_uncopied_conversations", return_value=[]),
             patch.object(box, "run") as host_cli,
             contextlib.redirect_stdout(io.StringIO()),
         ):
