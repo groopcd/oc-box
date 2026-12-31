@@ -115,7 +115,7 @@ list and help is not routed through this guard.
 | Workspace backup and full/portable restore | `backups.make_backup` may stop an existing running source even for portable capture. `_restore_workspace` does not replace that source: it requires an absent/unregistered destination, creates a fresh registry ID and owned resources, and rollback targets that new transaction. Recovered registry files are evidence only. | CLI and reviewed dashboard workspace backup hold the shared gate for the exact existing source before backend work and through stop, capture, image cleanup and publication. Host-only backup and read-only archive inspection do not select a workspace. Restore remains a separate fresh-target transaction; its authorization and rollback checks are unchanged. |
 | Other writers | `repair` now passes the same selected-registration gate. Credential-policy writes can change the registration without invoking the engine. Direct dashboard/native borrower paths, session import/archive/delete and sharing/attachments have their own admissions. `--uninstall --full` still has no public executor; launcher-only removal does not remove workspace resources. | Apart from `repair`, not covered by these launcher gates. Future admission must separate read-only review from mutation and must bind to the exact original registry or native lease, not merely a matching name. |
 
-#### Recursive purge and the registry gate
+### Recursive purge and the registry gate
 
 `purge --all` still selects and deletes only one workspace, but its project
 tree can contain another registered project. The earlier parent-only gate
@@ -147,7 +147,7 @@ The guard does not freeze unrelated ordinary writers, lock HOME, or
 attest another state root, store or filesystem alias. Filesystems that
 cannot provide verifiable directory flocks refuse this admission.
 
-#### Workspace backup source custody
+### Workspace backup source custody
 
 The workspace backup gate is shared and taken before the existing nonblocking
 lifecycle lock. The ordinary CLI still does backend preflight before the owner
