@@ -972,10 +972,10 @@ class EmbeddedCodeTests(unittest.TestCase):
             lock.write_text(json.dumps({"lockfileVersion": 3, "packages": packages}))
             self.assertTrue(scope["canonical_lock"](lock, VERSION))
             for name, releases in (
-                ("glob", (("10.5.0", False), ("14.0.5", False), ("14.0.6", True))),
+                ("glob", (("10.5.0", False), ("14.0.6", False), ("15.0.20", True))),
                 (
                     "minimatch",
-                    (("11.0.1", False), ("11.0.24", False), ("11.0.25", True)),
+                    (("11.0.1", False), ("11.0.25", False), ("11.0.31", True)),
                 ),
                 (
                     "cross-spawn",
