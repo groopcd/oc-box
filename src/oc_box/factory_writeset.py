@@ -27,8 +27,8 @@ else:
 
 # Of one result. The content limit counts the changed files before the changes,
 # and apart from that after them.
-MAX_ENTRIES = 20000
-MAX_CONTENT = 128 * 1024 * 1024
+MAX_ENTRIES = factory_result.MAX_ENTRIES
+MAX_CONTENT = factory_result.MAX_CONTENT
 MODES = ("100644", "100755", "120000", "160000")
 _TREE = "40000"
 OBJECT = re.compile(r"[a-f0-9]{40}|[a-f0-9]{64}")

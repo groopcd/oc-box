@@ -1871,7 +1871,7 @@ class LimitTests(SeamFixture):
         self.assertIn(f"{factory_sandbox.MEMORY_LIMIT >> 30} GiB", texts["memory"])
         self.assertIn(f"{factory_agent._STATUS_BYTES >> 20} MiB", texts["status"])
         size = 2 * engine_stages.MAX_CONTENT >> 20
-        self.assertIn(f"{size} MiB", engine_stages.REASONS["large"])
+        self.assertIn(f"{size} MiB", factory_checkout.REASONS["large"])
         self.assertIn(f"{size} MiB", stages._REFUSALS["large"])
 
 
@@ -2012,8 +2012,8 @@ class ApplyOutcomeTests(SeamFixture):
                 about_checkout = (
                     code
                     in (
-                        "moved operation dirty untracked symlink submodule bare "
-                        "unsafe interrupted"
+                        "moved operation dirty large untracked symlink submodule "
+                        "bare unsafe interrupted"
                     ).split()
                 )
                 self.assertEqual(

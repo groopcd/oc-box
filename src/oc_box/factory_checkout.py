@@ -65,7 +65,6 @@ _JOURNAL_LIMIT = 64 * 1024 * 1024
 _PLAIN_LIMIT = 16 * 1024 * 1024  # the largest journal a release from before reads
 _DEPTHS = 64  # more than the parts of any folder above a safe path
 _CHUNK = 1 << 20
-_FILE_LIMIT = 4 * 1024 * 1024 * 1024  # larger ones are not read to compare
 # Labels and signatures the kernel makes itself: right to lose with new content.
 # Any other ``security.*`` attribute may be an access rule.
 _KERNEL_LABELS = ("security.selinux", "security.ima", "security.evm")
@@ -102,6 +101,8 @@ REASONS = {
     "filesystem": "The affected files cannot be replaced safely on this filesystem.",
     "attributes": "Access rules or attributes of the files could not be kept.",
     "limit": "The changes are too large or too deeply nested to apply safely.",
+    "large": "A file to be changed is over 256 MiB in your checkout, too large to "
+    "compare.",
     "busy": "Another apply is running on this checkout.",
     "interrupted": "An earlier apply did not finish. Recover it first.",
     "failed": "The changes could not be written. The checkout was left as it was.",
@@ -324,10 +325,11 @@ def _link_digest(target, algorithm):
 def _file_digest(handle, algorithm, crlf):
     hasher = hashlib.new(algorithm or "sha256")
     current = os.fstat(handle.fileno())
-    if not stat.S_ISREG(current.st_mode) or current.st_size > _FILE_LIMIT:
+    # Git or apply wrote what can match: at most this, with CRLF endings.
+    if not stat.S_ISREG(current.st_mode) or current.st_size > 2 * MAX_CONTENT:
         return None
     if crlf:
-        if not _hash_as_lf(handle, hasher, algorithm):
+        if not _hash_as_lf(handle, hasher, algorithm, current.st_size):
             return None
     else:
         if algorithm:
@@ -341,11 +343,25 @@ def _file_digest(handle, algorithm, crlf):
     return "100755" if current.st_mode & 0o100 else "100644", hasher.hexdigest()
 
 
-def _without_cr(handle):
+def _pieces(handle, size):
+    """The file in pieces, ending with None if it has more than ``size`` bytes:
+    one still being written to is not read to its end."""
+    while chunk := handle.read(min(_CHUNK, size + 1)):
+        size -= len(chunk)
+        if size < 0:
+            yield None
+            return
+        yield chunk
+
+
+def _without_cr(handle, size):
     """The file's pieces with CRLF made LF, and each piece's LFs that had none."""
     carried = b""
     handle.seek(0)
-    while chunk := handle.read(_CHUNK):
+    for chunk in _pieces(handle, size):
+        if chunk is None:  # it grew, so no line count of it can be trusted
+            yield b"", 1
+            return
         chunk = carried + chunk
         carried = b"\r" if chunk.endswith(b"\r") else b""
         chunk = chunk[: len(chunk) - len(carried)]
@@ -354,17 +370,17 @@ def _without_cr(handle):
     yield carried, 0
 
 
-def _hash_as_lf(handle, hasher, algorithm):
+def _hash_as_lf(handle, hasher, algorithm, size):
     """Hash the content as with LF line endings. False unless every line ends in
     CRLF. A blob ID starts with the length, so that is counted first."""
     length = 0
-    for piece, bare in _without_cr(handle):
+    for piece, bare in _without_cr(handle, size):
         length += len(piece)
-        if bare or length > 2 * MAX_CONTENT:
+        if bare:
             return False
     if algorithm:
         hasher.update(b"blob %d\0" % length)
-    for piece, bare in _without_cr(handle):
+    for piece, bare in _without_cr(handle, size):
         length -= len(piece)
         if bare:
             return False
@@ -680,6 +696,8 @@ def _plan(
         with _parent(root_fd, path) as (folder, name):
             if info.st_uid != os.geteuid() or os.fstat(folder).st_dev != device:
                 problems.append(("filesystem", path))
+            elif stat.S_ISREG(info.st_mode) and info.st_size > 2 * MAX_CONTENT:
+                problems.append(("large", path))
             elif not _matches(folder, name, *old, algorithm, filemode):
                 differing.append(path)
         existing[path] = info

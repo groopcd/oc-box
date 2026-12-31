@@ -696,15 +696,15 @@ class ApplyTests(CheckoutFixture):
     def test_a_checkout_file_too_large_to_compare_is_refused_unread(self):
         payload = self.payload(("app.py", b"value = 2\n"))
         os.truncate(self.project / "app.py", 3 << 20)
-        with unittest.mock.patch.object(stages, "MAX_CONTENT", 1 << 20):
+        with unittest.mock.patch.object(checkout, "MAX_CONTENT", 1 << 20):
             self.assert_refused("large", payload, ["app.py"])
 
     def test_a_file_that_grows_while_hashed_is_not_read_to_its_end(self):
         handle = io.BytesIO(b"x" * 100)
-        self.assertEqual(list(stages._pieces(handle, 10)), [None])
+        self.assertEqual(list(checkout._pieces(handle, 10)), [None])
         self.assertEqual(handle.tell(), 11)
         handle = io.BytesIO(b"a\r\n" * 100)
-        self.assertFalse(stages._hash_as_lf(handle, hashlib.sha256(), None, 9))
+        self.assertFalse(checkout._hash_as_lf(handle, hashlib.sha256(), None, 9))
         self.assertLessEqual(handle.tell(), 10)
 
     def test_paths_behind_a_link_do_not_cost_a_git_process_each(self):
@@ -1865,10 +1865,10 @@ class HostileWorkspaceTests(CheckoutFixture):
         self.assertEqual(raised.exception.code, "dirty")
         (self.project / "app.py").unlink()
         with (self.project / "app.py").open("wb") as handle:
-            handle.truncate(checkout._FILE_LIMIT + 1)  # sparse
+            handle.truncate(2 * checkout.MAX_CONTENT + 1)  # sparse
         with self.assertRaises(checkout.ApplyError) as raised:
             self.apply(payload)
-        self.assertEqual(raised.exception.code, "dirty")
+        self.assertEqual(raised.exception.code, "large")
 
     def test_a_reftable_checkout_is_applied_and_a_split_index_refused(self):
         payload = self.payload(("app.py", b"value = 2\n"))
