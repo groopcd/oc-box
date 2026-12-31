@@ -51,16 +51,18 @@ _EXTRA_STAMP_FILES = (
 )
 
 # Each interval starts at an affected release and ends at its fixed release.
-# Keep the existing glob floor (GHSA-3g3m-2fjr-6pw4, GHSA-qxr8-q827-836c).
+# The glob floor covers GHSA-3g3m-2fjr-6pw4, GHSA-qxr8-q827-836c,
+# GHSA-c2rc-mfgr-7g6v, GHSA-hp5p-9wvv-f553, GHSA-ph72-6qx5-m2gq and
+# GHSA-w4g8-mp59-hhc3.
 # GHSA-w3gc-668g-rf8f extends GHSA-ghv9-86vm-4v8m on both cross-spawn majors.
 # GHSA-3924-r96c-gp9w extends the earlier minimatch ranges
 # (GHSA-g3hv-75wg-m249, GHSA-cf2h-pxjq-68xw, GHSA-c859-jr93-m5j4).
 # GHSA-7c32-79xj-j3jp has no fix on tar 7.x. GHSA-2h56-6pjq-xv8m,
 # GHSA-5vw7-xqq4-x9hg, GHSA-q6pp-gp3x-fc7h and later reports need tar 8.2.3.
-# GHSA-p9q2-3w37-w9wr needs minimatch 11.0.25.
+# GHSA-p9q2-3w37-w9wr needs minimatch 11.0.25; glob 15.0.20 needs 11.0.31.
 SDK_PATCH_RANGES = (
-    ("glob", (9, 0, 0), (14, 0, 6)),
-    ("minimatch", (7, 0, 0), (11, 0, 25)),
+    ("glob", (9, 0, 0), (15, 0, 20)),
+    ("minimatch", (7, 0, 0), (11, 0, 31)),
     ("cross-spawn", (0, 0, 0), (6, 0, 8)),
     ("cross-spawn", (7, 0, 0), (7, 1, 1)),
     ("tar", (0, 0, 0), (8, 2, 3)),

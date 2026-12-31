@@ -42,9 +42,9 @@ def archive(files):
 class ConfigCacheTests(unittest.TestCase):
     def test_hidden_npm_lock_cannot_hide_a_stale_managed_package(self):
         for package, fixed, stale in (
-            ("glob", "14.0.6", "14.0.2"),
+            ("glob", "15.0.20", "14.0.6"),
             ("cross-spawn", "7.1.1", "7.1.0"),
-            ("minimatch", "11.0.25", "11.0.24"),
+            ("minimatch", "11.0.31", "11.0.25"),
             ("tar", "8.2.3", "7.5.24"),
         ):
             with self.subTest(package=package), tempfile.TemporaryDirectory() as name:
@@ -126,8 +126,8 @@ class ConfigCacheTests(unittest.TestCase):
                     sync.sdk_security_overrides(release),
                     {
                         f"@opencode/plugin@{release}": {
-                            "glob@>=9.0.0 <=14.0.6": "14.0.6",
-                            "minimatch@>=7.0.0 <=11.0.25": "11.0.25",
+                            "glob@>=9.0.0 <=15.0.20": "15.0.20",
+                            "minimatch@>=7.0.0 <=11.0.31": "11.0.31",
                             "cross-spawn@>=0.0.0 <=6.0.8": "6.0.8",
                             "cross-spawn@>=7.0.0 <=7.1.1": "7.1.1",
                             "tar@>=0.0.0 <=8.2.3": "8.2.3",
@@ -209,6 +209,10 @@ class ConfigCacheTests(unittest.TestCase):
             {old: "8.0.2", new: "8.2.3"},
             {"tar@>=0.0.0 <=8.1.6": "8.1.6"},
             {"minimatch@>=7.0.0 <=11.0.10": "11.0.10"},
+            {
+                "glob@>=9.0.0 <=14.0.6": "14.0.6",
+                "minimatch@>=7.0.0 <=11.0.25": "11.0.25",
+            },
         ):
             manifest = {"overrides": {selector: {**previous, **own}}}
             written = sync.runtime_manifest(
@@ -218,6 +222,8 @@ class ConfigCacheTests(unittest.TestCase):
                 self.assertNotIn(old, written)
                 self.assertNotIn("tar@>=0.0.0 <=8.1.6", written)
                 self.assertNotIn("minimatch@>=7.0.0 <=11.0.10", written)
+                self.assertNotIn("glob@>=9.0.0 <=14.0.6", written)
+                self.assertNotIn("minimatch@>=7.0.0 <=11.0.25", written)
                 self.assertEqual(written[new], "8.2.3")
                 self.assertEqual(written, {**written, **own})
 
@@ -228,8 +234,10 @@ class ConfigCacheTests(unittest.TestCase):
                 ("node_modules/rimraf/node_modules/glob", None, "10.5.0", False),
                 ("node_modules/glob", None, "14.0.2", False),
                 ("node_modules/glob", None, "14.0.5", False),
-                ("node_modules/glob", None, "14.0.6", True),
-                ("node_modules/glob", None, "14.1.0", True),
+                ("node_modules/glob", None, "14.0.6", False),
+                ("node_modules/glob", None, "15.0.19", False),
+                ("node_modules/glob", None, "15.0.20", True),
+                ("node_modules/glob", None, "15.1.0", True),
                 ("node_modules/renamed", "minimatch", "10.5.0", False),
                 ("node_modules/renamed", "minimatch", "11.0.1", False),
                 ("node_modules/renamed", "minimatch", "11.0.7", False),
@@ -237,7 +245,9 @@ class ConfigCacheTests(unittest.TestCase):
                 ("node_modules/renamed", "minimatch", "11.0.9", False),
                 ("node_modules/minimatch", None, "11.0.9", False),
                 ("node_modules/minimatch", None, "11.0.24", False),
-                ("node_modules/minimatch", None, "11.0.25", True),
+                ("node_modules/minimatch", None, "11.0.25", False),
+                ("node_modules/minimatch", None, "11.0.30", False),
+                ("node_modules/minimatch", None, "11.0.31", True),
                 ("node_modules/pacote/node_modules/tar", None, "7.5.24", False),
                 ("node_modules/renamed", "tar", "8.0.1", False),
                 ("node_modules/tar", None, "8.2.3-rc.1", False),

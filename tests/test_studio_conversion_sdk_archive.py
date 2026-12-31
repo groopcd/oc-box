@@ -23,8 +23,8 @@ _VERSIONS = {
     _PLUGIN: "2.4.1",
     _NESTED + "/cross-spawn": "6.0.8",
     "node_modules/cross-spawn": "7.1.1",
-    _NESTED + "/minimatch": "11.0.25",
-    _NESTED + "/glob": "14.0.6",
+    _NESTED + "/minimatch": "11.0.31",
+    _NESTED + "/glob": "15.0.20",
     _NESTED + "/tar": "8.2.3",
 }
 
@@ -86,7 +86,7 @@ class WarmSDKArchiveTests(TestCase):
             self.skipTest("root-owned synthetic archive required")
         files = _inventory()
         name = _NESTED + "/minimatch/package.json"
-        files[name] = json.dumps({"name": "minimatch", "version": "11.0.9"})
+        files[name] = json.dumps({"name": "minimatch", "version": "11.0.25"})
         data = _archive(files)
         fd = os.memfd_create(
             "test-sdk-inventory", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING
@@ -137,8 +137,8 @@ class WarmSDKArchiveTests(TestCase):
             (_PLUGIN, "2.4.3"),
             (_NESTED + "/cross-spawn", "6.0.7"),
             ("node_modules/cross-spawn", "7.1.0"),
-            (_NESTED + "/minimatch", "11.0.9"),
-            (_NESTED + "/glob", "14.0.5"),
+            (_NESTED + "/minimatch", "11.0.25"),
+            (_NESTED + "/glob", "14.0.6"),
             (_NESTED + "/tar", "8.0.1"),
         ):
             for source in (
