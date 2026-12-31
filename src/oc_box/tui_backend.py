@@ -26,6 +26,7 @@ import weakref
 
 if __package__:
     from . import (
+        host_file_open_policy,
         opencode_compat,
         runtime_safeguard,
         session_terminal,
@@ -33,6 +34,7 @@ if __package__:
         workspace_service,
     )
 else:
+    import host_file_open_policy
     import opencode_compat
     import runtime_safeguard
     import session_terminal
@@ -186,7 +188,7 @@ def _host_service_present(env):
             return True
         if hasattr(os, "getuid") and info.st_uid != os.getuid():
             return True
-        if info.st_mode & 0o022:
+        if host_file_open_policy.writable_by_others(info, fd):
             return True
         identity = (info.st_dev, info.st_ino)
         with os.scandir(fd) as entries:

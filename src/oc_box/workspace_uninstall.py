@@ -19,6 +19,11 @@ import stat
 import time
 from typing import Callable
 
+if __package__:
+    from . import host_file_open_policy
+else:
+    import host_file_open_policy
+
 
 MAX_RECORD_BYTES = 1024 * 1024
 MAX_WORKSPACES = 128
@@ -318,18 +323,18 @@ def _mount_id(fd):
     return int(ids[0])
 
 
-def _verify_owner(info, *, owned):
+def _verify_owner(info, target, *, owned):
     uid = os.geteuid()
     sticky_ancestor = not owned and info.st_uid == 0 and info.st_mode & stat.S_ISVTX
     if info.st_uid not in ((uid,) if owned else (uid, 0)) or (
-        info.st_mode & 0o022 and not sticky_ancestor
+        host_file_open_policy.writable_by_others(info, target) and not sticky_ancestor
     ):
         _fail("unsafe-registry")
 
 
 def _directory_stamp(fd, *, owned):
     info = os.fstat(fd)
-    _verify_owner(info, owned=owned)
+    _verify_owner(info, fd, owned=owned)
     return (info.st_dev, info.st_ino, _mount_id(fd), info.st_uid, info.st_mode)
 
 
@@ -417,7 +422,7 @@ def _read_record(
             )
             try:
                 before = os.fstat(pinned)
-                _verify_owner(before, owned=True)
+                _verify_owner(before, pinned, owned=True)
                 if (
                     not stat.S_ISREG(before.st_mode)
                     or before.st_nlink != 1

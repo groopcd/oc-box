@@ -53,6 +53,7 @@ if __package__:
         history_sync_engine,
         history_sync_reporting,
         host_environment,
+        host_file_open_policy,
         lifecycle_output,
         log_config,
         native_tabs,
@@ -83,6 +84,7 @@ else:
     import history_sync_engine
     import history_sync_reporting
     import host_environment
+    import host_file_open_policy
     import lifecycle_output
     import log_config
     import native_tabs
@@ -2276,13 +2278,22 @@ def create_workspace(project, distro, *, extra=None):
 
 @contextlib.contextmanager
 def workspace_lock(path):
-    with path.with_name("lock").open("a+") as stream:
+    with open(
+        path.with_name("lock"),
+        "a+",
+        opener=lambda name, flags: os.open(name, flags, 0o600),
+    ) as stream:
         try:
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise BoxError(
                 "This workspace already has an active oc-box process. Exit it before changing its environment."
             ) from exc
+        # Older releases left it group-writable under a 002 umask, which the
+        # later checks on this file refuse.
+        held = os.fstat(stream.fileno())
+        if held.st_uid == os.getuid() and held.st_mode & 0o022:
+            os.fchmod(stream.fileno(), 0o600)
         with workspace_service._hold_lifecycle_scope(path, stream):
             yield
 
@@ -4093,7 +4104,7 @@ def image_preview_cli_config():
         if directory is not None:
             try:
                 info = os.fstat(directory)
-                if info.st_uid != os.getuid() or info.st_mode & 0o022:
+                if info.st_uid != os.getuid() or host_file_open_policy.writable_by_others(info, directory):
                     raise BoxError(refusal)
                 try:
                     descriptor = os.open(
@@ -4110,7 +4121,7 @@ def image_preview_cli_config():
                             not stat.S_ISREG(info.st_mode)
                             or info.st_uid != os.getuid()
                             or info.st_nlink != 1
-                            or info.st_mode & 0o022
+                            or host_file_open_policy.writable_by_others(info, stream.fileno())
                         ):
                             raise BoxError(refusal)
                         text = stream.read()

@@ -211,8 +211,10 @@ def shared_write_hint(home=None, *, outputs=True):
     if not commands:
         return ""
     return (
+        # Not the installed program afterwards: others could have changed it.
         "Others can write to oc-box's installation folders. If that is not "
-        "intended, run: " + " && ".join(commands)
+        "intended, rerun the verified installer after running: "
+        + " && ".join(commands)
     )
 
 

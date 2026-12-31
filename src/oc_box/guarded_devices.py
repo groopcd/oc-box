@@ -8,6 +8,11 @@ import re
 import stat
 import tempfile
 
+if __package__:
+    from . import host_file_open_policy
+else:
+    import host_file_open_policy
+
 
 _PATH = re.compile(r"/dev/(?:accel/accel[0-9]{1,6}|dri/renderD[0-9]{1,6})")
 _KVM_PATH = "/dev/kvm"
@@ -181,7 +186,9 @@ def _read_bundle(path):
             directory = os.open(component, os.O_PATH | _DIR, dir_fd=directory)
             stack.callback(os.close, directory)
             info = os.fstat(directory)
-            if info.st_uid not in (0, uid) or info.st_mode & 0o022:
+            if info.st_uid not in (0, uid) or (
+                host_file_open_policy.writable_by_others(info, directory)
+            ):
                 raise ValueError
         descriptor = os.open(
             path.name, os.O_RDONLY | os.O_NONBLOCK | _FD, dir_fd=directory
@@ -192,7 +199,7 @@ def _read_bundle(path):
             not stat.S_ISREG(info.st_mode)
             or info.st_uid != uid
             or info.st_nlink != 1
-            or info.st_mode & 0o022
+            or host_file_open_policy.writable_by_others(info, file.fileno())
             or not 0 < info.st_size <= _LIMIT
         ):
             raise ValueError

@@ -14,11 +14,16 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from oc_box import guarded_devices, host_backup_auth, package_updates
+from oc_box import session_backups, web_ssl
+from oc_box import workspace_podman, workspace_uninstall
 from oc_box import history_reader as reader
+from oc_box import tui_backend
+from oc_box import host_backup_payload as payload, log_config
 from oc_box import host_file_open_policy as layout
 from oc_box import install_ownership as ownership
 from oc_box import installation, oc_box, runtime_safeguard
-from oc_box import uninstall_plan, uninstall_review
+from oc_box import uninstall_plan, uninstall_review, updater
 import test_install_ownership as harness
 
 
@@ -93,6 +98,28 @@ class SharedGroupInstallTests(unittest.TestCase):
             hint = ownership.shared_write_hint(self.home)
         self.assertTrue(hint.endswith("chmod go-w ~/.local/share/man"), hint)
 
+    def test_rollback_advice_names_the_installer_when_the_old_release_would_refuse(
+        self,
+    ):
+        self.older_folders()
+        release = self.home / "restored"
+        release.mkdir()
+        rules = release / "host_file_open_policy.py"
+        with patch.object(updater.Path, "home", return_value=self.home):
+            for text, refuses in (
+                ("def _trusted_dir(fd):\n", True),
+                ("def writable_by_others(info, target):\n", False),
+            ):
+                rules.write_text(text)
+                with self.subTest(text=text):
+                    self.assertIs(updater._refuses_this_installation(release), refuses)
+            rules.write_text("def _trusted_dir(fd):\n")
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                updater._print_rollback_pause(release)
+        self.assertIn("rerun the verified installer", output.getvalue())
+        self.assertNotIn("oc-box upgrade", output.getvalue())
+
     def test_uninstall_review_says_why_and_what_next(self):
         self.older_folders()
         with group(False), contextlib.redirect_stdout(io.StringIO()):
@@ -104,7 +131,7 @@ class SharedGroupInstallTests(unittest.TestCase):
             )
         self.assertIsNone(review.installation)
         self.assertIn("chmod go-w ~/.local", review.render())
-        self.assertIn("oc-box upgrade --force", review.render())
+        self.assertIn("rerun the verified installer", review.render())
 
 
 class SharedWriteRuleTests(unittest.TestCase):
@@ -112,6 +139,171 @@ class SharedWriteRuleTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
+
+    def settings(self):
+        """A settings folder and file as a 002 umask leaves them."""
+        config = self.root / "config"
+        folder = config / "oc-box"
+        folder.mkdir(parents=True)
+        (folder / "config.json").write_text("{}\n")
+        for path, mode in (
+            (config, 0o775),
+            (folder, 0o775),
+            (folder / "config.json", 0o664),
+        ):
+            path.chmod(mode)
+        return config
+
+    def test_settings_are_read_from_group_writable_folders_of_a_personal_group(self):
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.settings())}):
+            with group(True):
+                log_config.load_host_settings()
+            with group(False), self.assertRaises(log_config.LogConfigError):
+                log_config.load_host_settings()
+
+    def test_host_backup_folders_follow_the_group_rule(self):
+        folder = self.root / "captured"
+        folder.mkdir()
+        folder.chmod(0o775)
+        fd = os.open(folder, os.O_PATH)
+        self.addCleanup(os.close, fd)
+        with group(True):
+            payload._check_directory(os.fstat(fd), fd, leaf=True)
+        with group(False), self.assertRaises(payload.HostPayloadError):
+            payload._check_directory(os.fstat(fd), fd, leaf=True)
+        with group(True), self.assertRaises(payload.HostPayloadError):
+            payload._check_directory(os.fstat(fd), fd, leaf=True, private=True)
+
+    def test_taking_the_workspace_lock_closes_an_older_group_writable_one(self):
+        record = self.root / "record.json"
+        lock = self.root / "lock"
+        for existing in (0o664, None):
+            lock.unlink(missing_ok=True)
+            if existing is not None:
+                lock.touch()
+                lock.chmod(existing)
+            previous = os.umask(0o002)
+            try:
+                with oc_box.workspace_lock(record):
+                    self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o600)
+            finally:
+                os.umask(previous)
+
+    def test_image_preview_reads_the_cli_config_of_a_personal_group(self):
+        config = self.root / "config"
+        folder = config / "opencode"
+        folder.mkdir(parents=True)
+        (folder / "cli.json").write_text("{}\n")
+        folder.chmod(0o775)
+        (folder / "cli.json").chmod(0o664)
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config.resolve())}):
+            with group(True):
+                oc_box.image_preview_cli_config()
+            with group(False), self.assertRaises(oc_box.BoxError):
+                oc_box.image_preview_cli_config()
+
+    def test_a_group_writable_state_folder_is_not_taken_for_a_host_service(self):
+        state = self.root / "state"
+        folder = state / "opencode"
+        folder.mkdir(parents=True)
+        folder.chmod(0o775)
+        env = {"XDG_STATE_HOME": str(state.resolve())}
+        with group(True):
+            self.assertFalse(tui_backend._host_service_present(env))
+        with group(False):
+            self.assertTrue(tui_backend._host_service_present(env))
+
+    def test_storage_device_registry_and_tls_paths_follow_the_group_rule(self):
+        folder = self.root / "shared"
+        folder.mkdir()
+        bundle = folder / "config.json"
+        bundle.write_text("{}")
+        folder.chmod(0o775)
+        bundle.chmod(0o664)
+        fd = os.open(folder, os.O_PATH)
+        self.addCleanup(os.close, fd)
+        leaf = os.open(bundle, os.O_RDONLY)
+        self.addCleanup(os.close, leaf)
+        uid = os.getuid()
+
+        def pin():
+            with contextlib.ExitStack() as stack:
+                workspace_podman._pin(
+                    stack, str(folder), uid, owner=uid, directory=True
+                )
+
+        checks = (
+            ("storage", pin, workspace_podman.InventoryError),
+            ("devices", lambda: guarded_devices._read_bundle(bundle), ValueError),
+            (
+                "registry",
+                lambda: workspace_uninstall._verify_owner(
+                    os.fstat(fd), fd, owned=True
+                ),
+                workspace_uninstall.WorkspacePlanError,
+            ),
+            (
+                "studio folder",
+                lambda: web_ssl._check_dir_stat(os.fstat(fd), fd),
+                web_ssl.WebSSLError,
+            ),
+        )
+        real = layout.writable_by_others
+
+        def below_tmp(info, target):
+            # The device check allows no sticky ancestor, and the fixture has one.
+            return not info.st_mode & stat.S_ISVTX and real(info, target)
+
+        for name, check, refused in checks:
+            with (
+                self.subTest(name),
+                patch.object(layout, "writable_by_others", side_effect=below_tmp),
+            ):
+                with group(True):
+                    check()
+                with group(False), self.assertRaises(refused):
+                    check()
+        with group(True):
+            self.assertTrue(
+                web_ssl._is_owner_regular(os.fstat(leaf), leaf, strict_mode=False)
+            )
+        with group(False):
+            self.assertFalse(
+                web_ssl._is_owner_regular(os.fstat(leaf), leaf, strict_mode=False)
+            )
+
+    def test_credential_restore_and_session_export_folders_follow_the_group_rule(self):
+        folder = self.root / "data" / "opencode"
+        folder.mkdir(parents=True)
+        for path in (folder.parent, folder):
+            path.chmod(0o775)
+
+        def destination():
+            os.close(host_backup_auth._directory(folder))
+
+        def export():
+            with session_backups._parent(folder / "session.ocbox", writing=True):
+                pass
+
+        checks = (
+            ("restore", destination, host_backup_auth.NativeAuthError),
+            ("export", export, session_backups.SessionBackupError),
+        )
+        for name, check, refused in checks:
+            with self.subTest(name):
+                with group(True):
+                    check()
+                with group(False), self.assertRaises(refused):
+                    check()
+
+    def test_package_manager_environments_follow_the_group_rule(self):
+        folder = self.root / "venv"
+        folder.mkdir()
+        folder.chmod(0o775)
+        with group(True):
+            self.assertTrue(package_updates._private(folder))
+        with group(False):
+            self.assertFalse(package_updates._private(folder))
 
     def test_write_for_everyone_is_refused_and_owner_only_asks_nobody(self):
         target = self.root / "item"
@@ -125,6 +317,13 @@ class SharedWriteRuleTests(unittest.TestCase):
                         expected,
                     )
         own.assert_called_once()
+
+    def test_group_write_on_another_user_s_file_is_not_overlooked(self):
+        info = SimpleNamespace(
+            st_mode=stat.S_IFREG | 0o775, st_uid=os.getuid() + 1, st_gid=os.getgid()
+        )
+        with group(True):
+            self.assertTrue(reader._writable_by_others(info, "/nonexistent"))
 
     def test_an_access_list_is_seen_through_a_path_only_descriptor(self):
         folder = self.root / "folder"

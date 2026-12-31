@@ -20,10 +20,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 if __package__:
-    from . import history_reader, private_memory
+    from . import history_reader, host_file_open_policy, private_memory
     from .backup_crypto import BackupError
 else:
     import history_reader
+    import host_file_open_policy
     import private_memory
     from backup_crypto import BackupError
 
@@ -290,7 +291,8 @@ def _directory(path):
         for index, name in enumerate(parts, 1):
             parent = os.fstat(fd)
             if parent.st_uid not in (0, uid) or (
-                parent.st_mode & 0o022 and not parent.st_mode & stat.S_ISVTX
+                host_file_open_policy.writable_by_others(parent, fd)
+                and not parent.st_mode & stat.S_ISVTX
             ):
                 _fail("destination")
             try:
@@ -302,7 +304,7 @@ def _directory(path):
             os.close(fd)
             fd = child
         info = os.fstat(fd)
-        if info.st_uid != uid or info.st_mode & 0o022:
+        if info.st_uid != uid or host_file_open_policy.writable_by_others(info, fd):
             _fail("destination")
         result, fd = fd, None
         return result
@@ -461,7 +463,8 @@ class _Native:
             if (
                 not stat.S_ISREG(info.st_mode)
                 or info.st_uid not in (0, os.getuid())
-                or info.st_mode & (0o022 | stat.S_ISUID | stat.S_ISGID)
+                or info.st_mode & (stat.S_ISUID | stat.S_ISGID)
+                or host_file_open_policy.writable_by_others(info, self.binary)
                 or not os.access(self.binary, os.X_OK)
             ):
                 _fail("native-version")

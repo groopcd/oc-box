@@ -14,9 +14,10 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 if __package__:
-    from . import log_config, vault
+    from . import host_file_open_policy, log_config, vault
     from .backup_crypto import MAX_SMALL, BackupError
 else:
+    import host_file_open_policy
     import log_config
     import vault
     from backup_crypto import MAX_SMALL, BackupError
@@ -106,15 +107,17 @@ def mount_id(fd):
     raise HostPayloadError(_UNSAFE) from None
 
 
-def _check_directory(info, *, leaf, private=False):
+def _check_directory(info, target, *, leaf, private=False):
     uid = os.getuid()
     if not stat.S_ISDIR(info.st_mode):
         raise HostPayloadError(_UNSAFE)
     if leaf:
-        if info.st_uid != uid or info.st_mode & (0o077 if private else 0o022):
+        if info.st_uid != uid or (
+            info.st_mode & 0o077 if private else host_file_open_policy.writable_by_others(info, target)
+        ):
             raise HostPayloadError(_UNSAFE)
     elif info.st_uid not in (0, uid) or (
-        info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX
+        host_file_open_policy.writable_by_others(info, target) and not info.st_mode & stat.S_ISVTX
     ):
         raise HostPayloadError(_UNSAFE)
 
@@ -131,7 +134,7 @@ def _open_scope_directory(path, anchor, *, private):
     parts = path.parts[1:]
     fd = os.open("/", ancestor if parts else _DIR_FLAGS)
     try:
-        _check_directory(os.fstat(fd), leaf=False)
+        _check_directory(os.fstat(fd), fd, leaf=False)
         anchor_mount = mount_id(fd) if anchor == Path("/") else None
         for depth, name in enumerate(parts, 2):
             is_leaf = depth == len(path.parts)
@@ -141,7 +144,7 @@ def _open_scope_directory(path, anchor, *, private):
                 return None
             os.close(fd)
             fd = opened
-            _check_directory(os.fstat(fd), leaf=is_leaf, private=private)
+            _check_directory(os.fstat(fd), fd, leaf=is_leaf, private=private)
             if depth == len(anchor.parts):
                 anchor_mount = mount_id(fd)
             elif depth > len(anchor.parts) and mount_id(fd) != anchor_mount:
@@ -382,7 +385,8 @@ def _read_file(parent, name, fd, info, limit, *, private=False):
         not stat.S_ISREG(info.st_mode)
         or info.st_uid != os.getuid()
         or info.st_nlink != 1
-        or info.st_mode & (0o7077 if private else 0o7022)
+        or info.st_mode & (0o7077 if private else 0o7000)
+        or (not private and host_file_open_policy.writable_by_others(info, fd))
         or not 0 <= info.st_size <= limit
     ):
         raise HostPayloadError(_UNSAFE)
@@ -446,7 +450,7 @@ class _Capture:
                 with _pin(directory, name, root_mount) as fd:
                     info = os.fstat(fd)
                     if stat.S_ISDIR(info.st_mode):
-                        _check_directory(info, leaf=True)
+                        _check_directory(info, fd, leaf=True)
                         if name in _SKIP_DIRS:
                             continue
                         _relative_parts(path)

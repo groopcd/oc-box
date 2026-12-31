@@ -29,7 +29,7 @@ def _group(gid, *members):
 class PersonalGroupTests(unittest.TestCase):
     NAMES = "passwd: files systemd\ngroup: files [SUCCESS=merge] systemd\n"
 
-    def own(self, *, names=NAMES, gid=1000, members=(), others=(), sssd=False, listed=True):
+    def own(self, *, names=NAMES, gid=1000, members=(), others=(), sssd=False, listed=True, enumerated=True):
         uid = os.getuid()
         me = _account("me", uid, 1000)
         with tempfile.TemporaryDirectory() as directory:
@@ -45,7 +45,11 @@ class PersonalGroupTests(unittest.TestCase):
                 patch.object(reader, "_NSSWITCH", str(nsswitch)),
                 patch.object(reader, "_SSSD_SOCKET", str(socket)),
                 patch.object(reader.pwd, "getpwuid", return_value=me),
-                patch.object(reader.pwd, "getpwall", return_value=[me, *others]),
+                patch.object(
+                    reader.pwd,
+                    "getpwall",
+                    return_value=[*([me] if enumerated else []), *others],
+                ),
                 patch.object(
                     reader.grp,
                     "getgrall",
@@ -62,6 +66,9 @@ class PersonalGroupTests(unittest.TestCase):
         other = _account("other", os.getuid() + 1, 1000)
         self.assertFalse(self.own(members=("other",)))
         self.assertFalse(self.own(others=(other,)))
+
+    def test_an_account_list_without_this_account_is_not_trusted(self):
+        self.assertFalse(self.own(enumerated=False))
 
     def test_a_group_that_is_not_the_account_s_own_or_is_not_listed(self):
         self.assertFalse(self.own(gid=100))

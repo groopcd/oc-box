@@ -1674,7 +1674,6 @@ def install(
         )
         if not recorded and (hint := install_ownership.shared_write_hint(home)):
             print(f"Note: automatic uninstall is unavailable. {hint}")
-            print("Then install again.")
         pruned = prune_old_releases(releases, active_release=release)
         if remember_features and (
             not (with_vault and with_tui and with_studio) or features_path.exists()

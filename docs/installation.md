@@ -344,7 +344,17 @@ back; run the installer again to leave it.
 `oc-box` still refuses when someone else could write: your group has another
 member, accounts come from a directory service such as LDAP or SSSD, or a
 folder has an access list. It then prints the `chmod` command. If you do not
-intend that access, run it and upgrade again.
+intend that access, run it and then run the public installer again: others may
+have changed the installed program.
+
+#### Other commands refused on Ubuntu
+
+Earlier releases also refused Ubuntu's group write elsewhere: "Cannot read
+passphrase policy", "Host backup source is unsafe", "TLS directory has unsafe
+ownership", a refused `--image-preview` or `restore --include-opencode`,
+`reset --cpus` or `--memory` called unsupported, or a `pipx` or `uv` environment
+called shared or not privately owned. Upgrading fixes it: `oc-box upgrade` for an
+installer copy, `pipx upgrade oc-box` or `uv tool upgrade oc-box` otherwise.
 
 Old pre-channel 1.7 launchers need the channel-aware bootstrap, not unsupported
 new flags; exact v1.6.60 needs one plain upgrade first. See

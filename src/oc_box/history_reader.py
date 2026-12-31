@@ -1873,16 +1873,17 @@ def _group_is_own_at(gid, _tick):
         if gid != account.pw_gid or not _names_are_local():
             return False
         groups = [group for group in grp.getgrall() if group.gr_gid == gid]
+        accounts = pwd.getpwall()
         return (
             bool(groups)
+            # An empty or cut-off list must not look like a group of one.
+            and any(other.pw_uid == uid for other in accounts)
             and all(
                 member == account.pw_name
                 for group in groups
                 for member in group.gr_mem
             )
-            and all(
-                other.pw_uid == uid for other in pwd.getpwall() if other.pw_gid == gid
-            )
+            and all(other.pw_uid == uid for other in accounts if other.pw_gid == gid)
         )
     except (KeyError, OSError):
         return False
@@ -1922,6 +1923,9 @@ def _writable_by_others(info, target):
         return True
     if not info.st_mode & stat.S_IWGRP:
         return False
+    # Group write is overlooked only on this user's or the system's own files.
+    if info.st_uid not in (0, os.getuid()):
+        return True
     return not _group_is_own(info.st_gid) or _has_access_list(target)
 
 

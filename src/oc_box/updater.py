@@ -174,6 +174,50 @@ def current_install(root):
     return get_version_info(target if (target / "build-info.json").is_file() else root)
 
 
+def _refuses_this_installation(release):
+    """Whether a restored release is too old to upgrade from these folders.
+
+    Releases before the personal-group rule refuse any group write, which a 002
+    umask leaves on the installation folders.
+    """
+    if __package__:
+        from . import host_file_open_policy as layout
+    else:
+        import host_file_open_policy as layout
+    try:
+        rules = (release / "host_file_open_policy.py").read_text(encoding="utf-8")
+        home = Path.home()
+        shared = any(
+            (home / folder).stat().st_mode & 0o022
+            for folder in (
+                Path(".local"),
+                Path(".local/share"),
+                layout.INSTALL_PATH,
+                layout.INSTALL_PATH / "releases",
+                layout.LAUNCHER.parent,
+            )
+        )
+    except (OSError, UnicodeError):
+        return False
+    return shared and "def writable_by_others(" not in rules
+
+
+def _print_rollback_pause(release):
+    if _refuses_this_installation(release):
+        print(
+            "Note: automatic updates and automated --uninstall are paused, and the "
+            "restored release cannot upgrade from these group-writable installation "
+            "folders. To move forward again, rerun the verified installer.",
+            flush=True,
+        )
+        return
+    print(
+        "Note: rolled-back releases keep their original install receipt; automatic updates and "
+        "automated --uninstall pause until you run 'oc-box upgrade' or 'oc-box upgrade --force'.",
+        flush=True,
+    )
+
+
 def rollback(root, *, check=False):
     """Switch an active GitHub installation back to its most recent retained release."""
     if __package__:
@@ -252,11 +296,7 @@ def rollback(root, *, check=False):
         f"Rolled back oc-box to {chosen_build['version']}; workspace data is not rolled back.",
         flush=True,
     )
-    print(
-        "Note: rolled-back releases keep their original install receipt; automatic updates and "
-        "automated --uninstall pause until you run 'oc-box upgrade' or 'oc-box upgrade --force'.",
-        flush=True,
-    )
+    _print_rollback_pause(chosen)
     return chosen
 
 

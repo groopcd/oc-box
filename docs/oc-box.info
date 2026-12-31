@@ -2877,12 +2877,14 @@ does not save a new preference.
 For GitHub (curl) installations, upgrading and uninstalling refuse when
 someone other than you can write to the installation folders; a personal
 group, Ubuntu's default, is fine, by the same [rule as for
-history](#-live-history-sync).  ‘oc-box’ then prints the ‘chmod’
-command.  An installation made by an older release under a ‘002’ umask
-may not be able to upgrade itself at all: run the public installer
-again, which also restores ‘--uninstall’.  No ‘chmod’ is needed for a
-personal group.  ‘upgrade --rollback’ back to such a release brings its
-refusal back ([details](installation.md#upgrade-refused-on-ubuntu)).
+history](#-live-history-sync).  ‘oc-box’ then prints the ‘chmod’ command
+and asks you to rerun the public installer, since the installed program
+may have been changed.  An installation made by an older release under a
+‘002’ umask may not be able to upgrade itself at all: run the public
+installer again, which also restores ‘--uninstall’.  No ‘chmod’ is
+needed for a personal group.  ‘upgrade --rollback’ back to such a
+release brings its refusal back
+([details](installation.md#upgrade-refused-on-ubuntu)).
 
      oc-box upgrade --check
      oc-box upgrade --devel --check
@@ -2912,6 +2914,8 @@ editable checkout receives manual guidance rather than a guessed
 installation target.  Verified uv/pipx owners can receive additive
 package-extra requests.  Plain pip cannot prove prior requested extras,
 so ambiguous extras still refuse rather than guessing what to preserve.
+The environment must not be writable by anyone else; group write from
+your personal group, as with Ubuntu's ‘002’ umask, is fine.
 
 ‘--force’ reinstalls the selected published release even when already
 current.  It stages a new GitHub release directory, or reinstalls the
@@ -3455,7 +3459,9 @@ are not snapshotted as one transaction.  Files outside those roots,
 symlinks, special files, nested mounts, runtime state and the native
 host database are not captured.  ‘.git’, ‘.cache’ and ‘node_modules’
 directories in the profile are skipped; other unsupported entries are
-refused instead of silently omitted.  Limits are 128 files, 64
+refused instead of silently omitted.  Folders and files that someone
+other than you can write to are refused; group write from your personal
+group, as with Ubuntu's ‘002’ umask, is fine.  Limits are 128 files, 64
 directories, 800 KiB for configuration and legacy auth combined, and 2
 MiB for the encrypted vault.
 
@@ -3743,9 +3749,11 @@ secrets passwd’, and ‘oc-box backup’; it is incompatible with backup
 unless the corresponding host config key ‘vault_min_passphrase_length’
 or ‘backup_min_passphrase_length’ is set; this flag overrides that key
 without saving it.  Passwords may exceed the minimum, subject to the
-1024 UTF-8-byte limit.  Unlock/restore never enforces a new creation
-policy against an existing password.  The number is public policy, not a
-way to pass a password in argv.  For example:
+1024 UTF-8-byte limit.  These saved keys are refused when someone other
+than you can write to ‘config.json’ or its folders; your personal group,
+as with Ubuntu's ‘002’ umask, is fine.  Unlock/restore never enforces a
+new creation policy against an existing password.  The number is public
+policy, not a way to pass a password in argv.  For example:
 
      oc-box secrets init --min-passphrase-length 8
      oc-box secrets passwd --min-passphrase-length 16
@@ -4605,8 +4613,9 @@ are retained in that base snapshot.  The host file and host OpenCode
 configuration are never edited.  Malformed/non-object input or
 non-object prompt/session sections are refused, not replaced.  Symlinked
 paths, nonregular/hard-linked CLI files, foreign-owned config
-directories/files, and group/world-writable directories/files are
-refused.  Validation runs before initial workspace registration or reset
+directories/files, and directories/files that someone other than you can
+write to are refused; your personal group, as with Ubuntu's ‘002’ umask,
+is fine.  Validation runs before initial workspace registration or reset
 resource removal.  The validated CLI bytes stay in launcher memory
 through credential prompts and the owning launch/reset.  That exact
 snapshot supplies any needed first-use seed: edits to host ‘cli.json’
@@ -7260,20 +7269,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6797
 Node: Commands12777
-Node: Options215663
-Node: Lifecycle and persistence317469
-Node: Distribution images319952
-Node: Sessions and recovery325608
-Node: Devices and host permissions333236
-Node: Resource reports335593
-Node: Configuration and environment337933
-Node: Files357040
-Node: Exit status367950
-Node: Examples369358
-Node: Troubleshooting371526
-Node: Installation and manuals385024
-Node: Authors and license395608
-Node: See also396215
+Node: Options216045
+Node: Lifecycle and persistence318104
+Node: Distribution images320587
+Node: Sessions and recovery326243
+Node: Devices and host permissions333871
+Node: Resource reports336228
+Node: Configuration and environment338568
+Node: Files357675
+Node: Exit status368585
+Node: Examples369993
+Node: Troubleshooting372161
+Node: Installation and manuals385659
+Node: Authors and license396243
+Node: See also396850
 
 End Tag Table
 

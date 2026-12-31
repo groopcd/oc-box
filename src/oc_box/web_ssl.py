@@ -26,11 +26,13 @@ import tempfile
 
 if __package__:
     from . import dependencies as box_deps
+    from . import host_file_open_policy
     from . import paths as box_paths
     from . import secret_prompt
     from . import web_local_origins
 else:
     import dependencies as box_deps
+    import host_file_open_policy
     import paths as box_paths
     import secret_prompt
     import web_local_origins
@@ -392,7 +394,7 @@ def _abs_path(value):
     return path
 
 
-def _check_dir_stat(info, *, root_only=False, private=False):
+def _check_dir_stat(info, target, *, root_only=False, private=False):
     uid = os.getuid()
     mode = stat.S_IMODE(info.st_mode)
     trusted_owner = info.st_uid == 0 if root_only else info.st_uid in (0, uid)
@@ -400,7 +402,7 @@ def _check_dir_stat(info, *, root_only=False, private=False):
     if (
         not stat.S_ISDIR(info.st_mode)
         or not trusted_owner
-        or (mode & 0o022 and not sticky)
+        or (host_file_open_policy.writable_by_others(info, target) and not sticky)
         or (private and (info.st_uid != uid or mode != 0o700))
     ):
         raise WebSSLError(
@@ -421,7 +423,7 @@ def _open_dir(path, *, create=False, root_only=False, private_leaf=False):
     parts = target.parts[1:]
     current = os.open("/", ancestor if parts else _DIR_FLAGS)
     try:
-        _check_dir_stat(os.fstat(current), root_only=root_only)
+        _check_dir_stat(os.fstat(current), current, root_only=root_only)
         for idx, part in enumerate(parts, 2):
             is_leaf = idx == len(target.parts)
             flags = _DIR_FLAGS if is_leaf else ancestor
@@ -439,6 +441,7 @@ def _open_dir(path, *, create=False, root_only=False, private_leaf=False):
             current = child
             _check_dir_stat(
                 os.fstat(current),
+                current,
                 root_only=root_only,
                 private=(private_leaf and is_leaf),
             )
@@ -447,9 +450,13 @@ def _open_dir(path, *, create=False, root_only=False, private_leaf=False):
         os.close(current)
 
 
-def _is_owner_regular(info, *, limit=None, strict_mode=True):
+def _is_owner_regular(info, fd, *, limit=None, strict_mode=True):
     mode = stat.S_IMODE(info.st_mode)
-    mode_ok = (mode in (0o400, 0o600)) if strict_mode else not (mode & 0o022)
+    mode_ok = (
+        mode in (0o400, 0o600)
+        if strict_mode
+        else not host_file_open_policy.writable_by_others(info, fd)
+    )
     return (
         stat.S_ISREG(info.st_mode)
         and info.st_uid == os.getuid()
@@ -463,7 +470,7 @@ def _open_and_read_owner_file(dir_fd, name, limit, *, strict_mode=True):
     fd = os.open(name, _FILE_FLAGS, dir_fd=dir_fd)
     try:
         info = os.fstat(fd)
-        if not _is_owner_regular(info, limit=limit, strict_mode=strict_mode):
+        if not _is_owner_regular(info, fd, limit=limit, strict_mode=strict_mode):
             raise WebSSLError("Local Studio TLS file has unsafe permissions or type.")
         data = os.pread(fd, limit + 1, 0)
         after = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
@@ -1151,7 +1158,7 @@ def _sweep_stale_session_cas(leases_fd, certutil, nss_dbs):
                 name, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=leases_fd
             )
             info = os.fstat(fd)
-            if not _is_owner_regular(info, limit=256):
+            if not _is_owner_regular(info, fd, limit=256):
                 continue
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1677,7 +1684,7 @@ def _verify_sqlite_file(dir_fd, name):
     fd = os.open(name, _FILE_FLAGS, dir_fd=dir_fd)
     try:
         info = os.fstat(fd)
-        if not _is_owner_regular(info, strict_mode=False) or info.st_size < 100:
+        if not _is_owner_regular(info, fd, strict_mode=False) or info.st_size < 100:
             raise WebSSLError("Invalid browser NSS SQLite database file.")
         if os.pread(fd, 16, 0) != b"SQLite format 3\0":
             raise WebSSLError("Invalid browser NSS SQLite header.")
@@ -1730,9 +1737,11 @@ def _open_verified_nss_dbs(stack, nss_roots=None):
     for path in _candidate_nss_dirs(nss_roots=nss_roots):
         try:
             dir_fd = stack.enter_context(_open_dir(path))
-            _check_dir_stat(os.fstat(dir_fd))
+            _check_dir_stat(os.fstat(dir_fd), dir_fd)
             info = os.fstat(dir_fd)
-            if info.st_uid != os.getuid() or (stat.S_IMODE(info.st_mode) & 0o022):
+            if info.st_uid != os.getuid() or host_file_open_policy.writable_by_others(
+                info, dir_fd
+            ):
                 continue
             cursor = os.open(".", _DIR_FLAGS, dir_fd=dir_fd)
             try:
