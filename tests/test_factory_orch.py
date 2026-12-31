@@ -608,6 +608,15 @@ class SubagentRuleTests(OrchestratorCase):
         self.assertEqual(self.effect(builder, "browser"), "deny")
         self.assertEqual(self.effect(builder, "question"), "deny")
 
+    def test_no_agent_generates_images_or_classifies(self):
+        everything = [{"action": "*", "resource": "*", "effect": "allow"}]
+        for kind in ("ask", "auto", "planner", "read-only"):
+            for source in (everything, None):
+                rules = factory_orch.session_rules(kind, source)
+                for action in ("generate_image", "classify", "question"):
+                    with self.subTest(kind, source=bool(source), action=action):
+                        self.assertEqual(self.effect(rules, action), "deny")
+
     def test_only_the_planner_cannot_change_anything(self):
         planner = self.rules("ask")["planner"]
         self.assertEqual(self.effect(planner, "webfetch"), "allow")
@@ -1212,6 +1221,23 @@ class RunTests(OrchestratorCase):
                 self.failed_as(run_id),
                 ("artifact", "The changes touch more than 20,000 files."),
             )
+
+    def test_an_agent_sends_ten_notes_and_a_run_forty(self):
+        self.engines.plan = plan(tasks=6)
+        builders = [f"t{number}" for number in range(1, 7)]
+        self.engines.hold |= set(builders)
+        run_id = self.start(max_agents=4)
+        self.until(lambda: len(self.engines.called("prompt")) > 4)  # the planner's too
+        for agent in builders[:4] + builders[:1]:
+            for number in range(13):
+                text = f"{agent}-{number}"
+                self.engines.emit(
+                    "note", agent, to="coordinator", kind="finding", text=text
+                )
+        run = self.orchestrator.runs[run_id]
+        self.until(lambda: run.agent_notes >= protocol.NOTES_PER_RUN)
+        self.assertEqual(run.agent_notes, 40)
+        self.assertEqual({a.notes for a in run.agents.values() if a.notes}, {10})
 
     def test_a_spent_budget_says_whose_limit_and_which_kind(self):
         self.engines.hold.add("planner")

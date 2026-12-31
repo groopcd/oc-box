@@ -362,6 +362,7 @@ factory_terminal_orch.APPLY_PAUSE_SECONDS = settings["pause"]
 terminal_ui._FACTORY_INPUT_SECONDS = settings["input"]
 terminal_ui._FACTORY_OPEN_COOLDOWN = 0.1
 terminal_ui._FACTORY_SEQUENCE_SECONDS = 0.1
+terminal_ui._FACTORY_IDLE_SECONDS = settings.get("idle") or 600.0
 # The fake coordinator already answers: nothing is to be started.
 factory_terminal_orch.factory_orch_daemon.ensure = lambda *arguments: None
 # A coordinator that answers slowly, so that something can be typed ahead.
@@ -406,6 +407,8 @@ with FakeOrchestrator(root, WORKSPACE, "ready") as fake:
                     threading.Thread(
                         target=answer, args=(message["line"],), daemon=True
                     ).start()
+                elif "stop" in message:
+                    owner.closing = True
                 else:
                     say({"applies": [p for a, p in fake.calls if a == "orch_apply"]})
 
@@ -446,7 +449,7 @@ HEADING = b"Apply to your checkout: "
 class _Window:
     """A workspace window whose app is a stand-in, and the channel's requests."""
 
-    def __init__(self, case, *, pause=2.0, input_seconds=3.0):
+    def __init__(self, case, *, pause=2.0, input_seconds=3.0, idle=None):
         self.case = case
         temporary = tempfile.TemporaryDirectory()
         case.addCleanup(temporary.cleanup)
@@ -454,7 +457,7 @@ class _Window:
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
         commands, self.commands = os.pipe()
         self.replies, replies = os.pipe()
-        settings = {"pause": pause, "input": input_seconds, "diff": DIFF}
+        settings = {"pause": pause, "input": input_seconds, "diff": DIFF, "idle": idle}
         self.process = subprocess.Popen(
             [
                 sys.executable,
@@ -656,6 +659,33 @@ class ConfirmationTests(unittest.TestCase):
         window.leave_refused()
         self.assertEqual(window.reply(number), "declined")
         self.assertEqual(window.applies(), [])
+
+    def test_a_confirmation_left_alone_or_stopped_closes_and_applies_nothing(self):
+        for why, idle in (
+            (b"nothing was typed for", 6),
+            (b"the workspace or OpenCode is stopping", None),
+        ):
+            with self.subTest(why=why):
+                window = _Window(self, input_seconds=20.0, idle=idle)
+                window.press_a_key()
+                number = window.request()
+                code = window.to_the_code()
+                if idle is None:
+                    stop = json.dumps({"stop": True}) + "\n"
+                    os.write(window.commands, stop.encode())
+                window.expect(b"Factory closed: " + why)
+                window.pump(1.2)
+                window.type(code + b"\r")  # too late: it applies nothing
+                window.pump(1.0)
+                if idle is not None:  # the screen is held until an empty line
+                    window.type(b"hello")
+                    window.pump(1.2)
+                    window.type(b"\r")
+                    window.pump(1.7)
+                    window.type(b"\r")
+                    self.assertEqual(window.reply(number), "declined")
+                    self.assertNotIn(b"GOT:hello", bytes(window.output))
+                self.assertEqual(window.applies(), [])
 
     def test_pasted_input_applies_nothing(self):
         window = _Window(self)
