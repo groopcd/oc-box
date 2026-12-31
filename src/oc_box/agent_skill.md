@@ -49,8 +49,12 @@ reports are part of the main conversation), so **every `purge`, plain too,
 discards subagent transcripts**. On OpenCode 2.x in a git project, main
 conversations moved to other folders, such as worktrees, are copied too.
 
-`purge` cannot do the final sync once the project folder is deleted or belongs to
-another workspace; only what was already copied stays on the host.
+`purge` cannot do the final sync when the project folder is not there (deleted,
+moved, drive not mounted), or when the container is gone and the folder belongs
+to another workspace, lost its `.oc-box-id` or changed identity. It then still
+deletes, and only what was already copied stays on the host. If the folder is
+still the workspace's, have the user run `oc-box repair` and `oc-box sync` before
+purging.
 
 A **standalone** workspace (`oc-box create --standalone`) has no host copy of its
 conversations: `purge` destroys them. Back it up first. `purge` asks the user to
