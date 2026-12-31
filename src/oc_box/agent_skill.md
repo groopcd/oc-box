@@ -49,9 +49,10 @@ reports are part of the main conversation), so **every `purge`, plain too,
 discards subagent transcripts**. On OpenCode 2.x in a git project, main
 conversations moved to other folders, such as worktrees, are copied too.
 
-Conversations started in folders unrelated to the project are never copied, and
-`purge` deletes them. Otherwise plain `purge` refuses, deleting nothing, when it
-cannot copy the history first:
+Conversations started in folders unrelated to the project are never copied; plain
+`purge` lists them and deletes nothing, so have the user run `oc-box backup` or
+export what they need (`opencode session export ID > FILE` into the project).
+It likewise refuses when it cannot copy the history first:
 the container or project folder is missing, the folder is no longer recognised
 as the workspace's, or the final sync fails. Have the user follow the remedy it
 prints (usually `oc-box sync`, or `oc-box repair` and then `sync`).
