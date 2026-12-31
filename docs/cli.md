@@ -3032,7 +3032,8 @@ limits, and the run says which:
 * agents' commits that hold more than 512 MiB unpacked, more than 400,000 Git
   objects or more than 400,000 changes across their history, or any version of a
   file over 128 MiB. Versions they replaced count, and so do files an agent left
-  uncommitted. A builder over a limit waits for you like any failed one.
+  uncommitted, whose names may take 64 MiB in `git status`. A builder over a
+  limit waits for you like any failed one.
 
 Each Git and helper process that reads what agents wrote, in their sandboxes or on
 your checkout, may also use 2 GiB of memory and as long as its step allows. One

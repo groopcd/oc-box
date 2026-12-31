@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import time
+import tracemalloc
 import unittest
 import unittest.mock
 import zlib
@@ -197,6 +198,26 @@ class BoundsTests(unittest.TestCase):
         ]
         got = self.script(f"done(differences({old!r}, {new!r}))")
         self.assertEqual(got, expected)
+
+    def test_what_a_helper_complains_of_is_not_all_held(self):
+        # 64 MiB of warnings, then the reason.
+        program = (
+            "import sys\n"
+            "for _ in range(64): sys.stderr.buffer.write(b'w' * (1 << 20))\n"
+            "sys.stderr.buffer.write(b'fatal: Out of memory, malloc failed')\n"
+            "sys.exit(1)\n"
+        )
+        tracemalloc.start()
+        try:
+            with self.assertRaises(factory_sandbox.OverLimit) as raised:
+                factory_sandbox.bounded_run(
+                    [sys.executable, "-I", "-c", program], input=b"", timeout=60
+                )
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(raised.exception.limit, "memory")
+        self.assertLess(peak, 16 << 20)
 
     def test_a_helper_over_its_memory_or_time_says_which(self):
         for limit, program, timeout in (

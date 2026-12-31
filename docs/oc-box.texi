@@ -1123,7 +1123,7 @@ a diff over 8 MiB. Text files up to 1 MiB are shown in full, so a large change o
 @item
 builders' commits over 256 MiB as Git data;
 @item
-agents' commits that hold more than 512 MiB unpacked, more than 400,000 Git objects or more than 400,000 changes across their history, or any version of a file over 128 MiB. Versions they replaced count, and so do files an agent left uncommitted. A builder over a limit waits for you like any failed one.
+agents' commits that hold more than 512 MiB unpacked, more than 400,000 Git objects or more than 400,000 changes across their history, or any version of a file over 128 MiB. Versions they replaced count, and so do files an agent left uncommitted, whose names may take 64 MiB in @code{git status}. A builder over a limit waits for you like any failed one.
 @end itemize
 
 Each Git and helper process that reads what agents wrote, in their sandboxes or on your checkout, may also use 2 GiB of memory and as long as its step allows. One that needs more fails, and the run says which it was.
