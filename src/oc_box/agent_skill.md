@@ -40,13 +40,16 @@ If that says *a source checkout*, oc-box runs straight from a git checkout:
 | Exit, or `oc-box stop` | Kept; running processes end | Kept | Kept |
 | `oc-box reset` (plain: rebuilds; changing distro or devices needs `--recreate`) | **Deleted** | Kept | Kept |
 | `oc-box reset --cpus/--memory/--swap/--pids-limit` or settings only | Kept (no rebuild) | Kept | Kept |
-| `oc-box purge` | **Deleted** | **Deleted** after a final history sync; kept if that sync fails | Kept |
+| `oc-box purge` | **Deleted** | **Deleted** after a final history sync; kept if that sync fails or the container is missing (run `oc-box sync` first) | Kept |
 | `oc-box purge --delete-sessions` | **Deleted** | **Deleted**, and the verified host copies of its conversations (others are kept) | Kept |
 | `oc-box purge --all` | **Deleted** | **Deleted**, and the verified host copies of its conversations (others are kept) | **Deleted** |
 
 Host copies hold main conversations only, not the ones subagents ran (their
 reports are part of the main conversation). On OpenCode 2.x in a git project,
 main conversations moved to other folders, such as worktrees, are copied too.
+
+`purge` cannot do the final sync once the project folder is deleted or belongs to
+another workspace; only what was already copied stays on the host.
 
 A **standalone** workspace (`oc-box create --standalone`) has no host copy of its
 conversations: `purge` destroys them. Back it up first. `purge` asks the user to

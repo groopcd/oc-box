@@ -8397,6 +8397,13 @@ def resource_ids(kind, ident):
     ).stdout.split()
 
 
+def _home_volume_exists(data):
+    result = podman("volume", "exists", data["home_volume"], capture=True, check=False)
+    if result.returncode not in (0, 1):
+        raise BoxError("Cannot check the private home volume; nothing was deleted.")
+    return result.returncode == 0
+
+
 def remove_resources(data, *, keep_home=False):
     # Only resources carrying this exact workspace ownership label are eligible.
     removed_volumes = set()
@@ -8573,14 +8580,27 @@ def purge(path, data, args, *, before_effects=None):
             raise BoxError("Purge cancelled.")
     # Refusal here must not enter the ordinary stop in the finally below.
     before_effects()
-    sync_source = (
-        inspect_owned(data)
-        if not standalone
+    sync_expected = (
+        not standalone
         and not (args.delete_sessions or args.all)
         and not skip_history
-        and project.is_dir()
-        else None
     )
+    sync_source = inspect_owned(data) if sync_expected and project.is_dir() else None
+    # 'sync' recreates a missing container, so what is only in the volume can
+    # still be copied. It cannot for a directory that is no longer this
+    # workspace's, which purge still has to be able to clean up.
+    if (
+        sync_expected
+        and sync_source is None
+        and _project_marker_matches()
+        and _home_volume_exists(data)
+    ):
+        raise BoxError(
+            "The workspace's container is missing, so purge cannot copy its "
+            "conversations to the host first; nothing was deleted. Run "
+            f"'oc-box sync --workspace {data['id']}', which recreates the container, "
+            "then purge again."
+        )
     if sync_source:
         try:
             opencode_compat.require_runtime_release(
@@ -8622,9 +8642,12 @@ def purge(path, data, args, *, before_effects=None):
         + (
             " Project files retained (standalone container conversations removed)."
             if standalone and not args.all
-            else " Project files and OpenCode history retained."
-            if not args.all and not args.delete_sessions
             else ""
+            if args.all or args.delete_sessions
+            else " Project files and OpenCode history retained."
+            if not sync_expected or sync_source
+            else " Project files retained. There was no final history sync: only"
+            " conversations already on the host are kept."
         )
     )
 
