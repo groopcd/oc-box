@@ -263,6 +263,7 @@ class WorkspaceIdentityTests(unittest.TestCase):
         with (
             patch.object(identity, "snapshot", return_value=(self.after, stable())),
             patch.object(box, "inspect_owned", return_value=None),
+            patch.object(box, "_home_volume_exists", return_value=False),
             patch.object(box, "stop_container"),
             patch.object(box, "remove_resources"),
             contextlib.redirect_stdout(io.StringIO()),
