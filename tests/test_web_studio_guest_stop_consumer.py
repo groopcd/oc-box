@@ -702,7 +702,9 @@ class GuestStopConsumerTests(unittest.TestCase):
             runtime.release_key.return_value = None
             runtime.current.return_value = None
             runtime.entrypoint_migration.durable_registry.return_value = False
-            self.assertEqual(self.invoke("purge", by_id=True, flags=("--yes",)), 0)
+            # The project is gone, so nothing can be synced: it must be asked for.
+            flags = ("--yes", "--discard-unsynced")
+            self.assertEqual(self.invoke("purge", by_id=True, flags=flags), 0)
             stop.assert_called_once_with(self.data)
             remove.assert_called_once_with(self.data)
             retain.assert_called_once_with(self.path, self.data)

@@ -8186,6 +8186,36 @@ def _home_volume_exists(data):
     return result.returncode == 0
 
 
+def _may_hold_conversations(path, data):
+    # No "ready" field and nothing recorded: no container was ever created, so
+    # a failed first setup stays removable. A portable restore records False
+    # with a filled volume.
+    if "ready" not in data and not session_state(path).get("sessions"):
+        return False
+    return _home_volume_exists(data)
+
+
+def _why_sync_cannot_rebuild(data, project):
+    """What stops 'sync' from recreating a missing container, and the remedy."""
+    again = f"'oc-box sync --workspace {data['id']}'"
+    try:
+        marker = read_workspace_marker(project)
+    except BoxError:
+        marker = None
+    if marker == data["id"] and workspace_identity.same_project(data, project):
+        return f"its container is missing. Run {again}, which recreates it, then purge again"
+    if marker and marker != data["id"]:
+        return (
+            "its container is missing and the project folder now belongs to "
+            "another workspace, so it cannot be recreated"
+        )
+    return (
+        "its container is missing and the project folder's .oc-box-id or identity "
+        f"could not be verified. Run 'oc-box repair --workspace {data['id']}', then "
+        f"{again}, then purge again"
+    )
+
+
 def remove_resources(data, *, keep_home=False):
     # Only resources carrying this exact workspace ownership label are eligible.
     removed_volumes = set()
@@ -8306,16 +8336,35 @@ def purge(path, data, args, *, before_effects=None):
             "--delete-sessions applies only to host-synced workspaces. "
             "Standalone conversations exist only inside the container volume and are removed with plain 'oc-box purge'."
         )
-    uninitialized_slot = bool(data.get("slot_volume")) and data.get("ready") is False
+    # Recreating a container records False again, so recorded sessions count too.
+    uninitialized_slot = (
+        bool(data.get("slot_volume"))
+        and data.get("ready") is False
+        and not session_state(path).get("sessions")
+    )
     skip_history = (
         standalone or bool(data.get("restore_incomplete")) or uninitialized_slot
     )
+    # Plain purge never deletes what it could not copy to the host unless asked.
+    # Asked, it still copies what it can.
+    discard = bool(getattr(args, "discard_unsynced", False))
+    if discard and (args.all or args.delete_sessions):
+        raise BoxError("--discard-unsynced applies only to plain 'oc-box purge'.")
+    can_sync = True
+    discard_hint = (
+        "To remove the workspace anyway, losing whatever is not on the host: "
+        f"oc-box purge --workspace {data['id']} --discard-unsynced"
+    )
+    # Shown with every refusal of a plain purge that the option would get past.
+    hint = "" if args.all or args.delete_sessions or standalone else f" {discard_hint}"
     if not skip_history or args.all or args.delete_sessions:
         if not standalone:
             try:
                 dependencies.require("history")
             except dependencies.DependencyError as exc:
-                raise BoxError(str(exc)) from exc
+                if not discard:
+                    raise BoxError(f"{exc}{hint}") from exc
+                can_sync = False
     project = Path(data["project"])
     marker = project / MARKER
 
@@ -8339,13 +8388,21 @@ def purge(path, data, args, *, before_effects=None):
             + "' to retain project files and host history."
         )
     if not standalone and (not skip_history or args.all or args.delete_sessions):
-        release = detect_opencode_release()
-        if opencode_compat.major(release) != opencode_compat.major(
+        try:
+            release = detect_opencode_release()
+        except BoxError as exc:
+            if not discard:
+                raise BoxError(f"{exc}{hint}") from exc
+            release = None
+        if release is None or opencode_compat.major(release) != opencode_compat.major(
             data.get("opencode_version", "1.0.0")
         ):
-            raise BoxError(
-                "Host/container OpenCode major versions differ. Run a normal launch or 'oc-box sync' with the new host release before purge so history is migrated and verified; no resources were deleted."
-            )
+            if not discard:
+                raise BoxError(
+                    "Host/container OpenCode major versions differ. Run a normal launch or 'oc-box sync' with the new host release before purge so history is migrated and verified; no resources were deleted."
+                    + hint
+                )
+            can_sync = False
     if not args.yes:
         summary = "sandbox resources and oc-box metadata"
         if standalone:
@@ -8355,6 +8412,8 @@ def purge(path, data, args, *, before_effects=None):
             )
         elif args.delete_sessions or args.all:
             summary += ", associated OpenCode conversations"
+        elif discard:
+            summary += ", INCLUDING CONVERSATIONS THAT CANNOT BE COPIED TO THE HOST"
         if args.all:
             summary += f", AND ALL FILES IN {data['project']}"
         answer = input(f"Delete {summary}? Type {data['id'][:8]} to confirm: ")
@@ -8367,42 +8426,58 @@ def purge(path, data, args, *, before_effects=None):
         and not (args.delete_sessions or args.all)
         and not skip_history
     )
-    sync_source = inspect_owned(data) if sync_expected and project.is_dir() else None
-    # 'sync' recreates a missing container, so what is only in the volume can
-    # still be copied. It cannot for a directory that is no longer this
-    # workspace's, which purge still has to be able to clean up. A record with
-    # no "ready" field never had a container, so nothing ran in it, and a failed
-    # first setup must stay removable.
-    if (
-        sync_expected
-        and sync_source is None
-        and ("ready" in data or session_state(path).get("sessions"))
-        and _project_marker_matches()
-        and _home_volume_exists(data)
-    ):
+    sync_source = blocked = None
+    if sync_expected:
+        if not project.is_dir():
+            blocked = (
+                "its project folder is missing or has moved. Put the folder back "
+                "and purge again"
+            )
+        else:
+            sync_source = inspect_owned(data)
+            if sync_source is None:
+                blocked = _why_sync_cannot_rebuild(data, project)
+    if blocked and not discard and _may_hold_conversations(path, data):
         raise BoxError(
-            "The workspace's container is missing, so purge cannot copy its "
-            "conversations to the host first; nothing was deleted. Run "
-            f"'oc-box sync --workspace {data['id']}', which recreates the container, "
-            "then purge again."
+            "Purge cannot copy this workspace's conversations to the host, so "
+            f"nothing was deleted: {blocked}. {discard_hint}"
         )
+    if not can_sync:
+        sync_source = None
     if sync_source:
         try:
             opencode_compat.require_runtime_release(
                 data.get("opencode_version", "1.0.0")
             )
         except ValueError as exc:
-            raise BoxError(
-                f"{exc} Run a normal launch or 'oc-box sync' with a patched host "
-                "release before purge; no resources were deleted."
-            ) from None
+            if not discard:
+                raise BoxError(
+                    f"{exc} Run a normal launch or 'oc-box sync' with a patched host "
+                    f"release before purge; no resources were deleted.{hint}"
+                ) from None
+            sync_source = None
     # Keep default purge history-preserving even if the previous exit was
     # interrupted. A failed sync leaves the volume intact for manual recovery.
+    synced = False
     try:
         if sync_source:
-            if not sync_source["State"]["Running"]:
-                podman("start", data["container"], capture=True)
-            sync_sessions(path, data)
+            try:
+                if not sync_source["State"]["Running"]:
+                    podman("start", data["container"], capture=True)
+                sync_sessions(path, data)
+                synced = True
+            except Exception as exc:
+                reason = str(exc) if isinstance(exc, BoxError) else ""
+                startup_output.line(
+                    f"oc-box: The final history sync failed. {reason} "
+                    "Continuing without it, as requested."
+                    if discard
+                    else f"oc-box: Nothing was deleted. {discard_hint}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                if not discard:
+                    raise
     finally:
         stop_container(data)
     if not standalone:
@@ -8429,8 +8504,11 @@ def purge(path, data, args, *, before_effects=None):
             if standalone and not args.all
             else ""
             if args.all or args.delete_sessions
+            else " The restore never finished, so nothing was synced to the host;"
+            " keep the backup you restored from."
+            if data.get("restore_incomplete")
             else " Project files and OpenCode history retained."
-            if not sync_expected or sync_source
+            if synced
             else " Project files retained. There was no final history sync: only"
             " conversations already on the host are kept."
         )
@@ -8929,6 +9007,11 @@ def parser():
     )
     result.add_argument(
         "-y", "--yes", action="store_true", help="skip purge confirmation"
+    )
+    result.add_argument(
+        "--discard-unsynced",
+        action="store_true",
+        help="with plain purge, remove the workspace even if conversations cannot be copied to the host",
     )
     result.add_argument(
         "--discard-guarded",
@@ -10018,6 +10101,7 @@ def _validate_standalone_options(args):
             args.import_session,
             args.all,
             args.delete_sessions,
+            args.discard_unsynced,
             args.yes,
             args.maintenance,
             args.persisted,
@@ -10400,6 +10484,7 @@ def _main_command(args, argv):
                 args.clear_podman_args,
                 args.all,
                 args.delete_sessions,
+                args.discard_unsynced,
                 args.yes,
             )
         ):
@@ -10437,6 +10522,7 @@ def _main_command(args, argv):
                 args.clear_podman_args,
                 args.all,
                 args.delete_sessions,
+                args.discard_unsynced,
                 args.yes,
                 args.status,
                 args.json,
@@ -10564,6 +10650,7 @@ def _main_command(args, argv):
             or args.resume
             or args.all
             or args.delete_sessions
+            or args.discard_unsynced
             or args.yes
             or args.device
             or args.podman_arg
@@ -10608,6 +10695,7 @@ def _main_command(args, argv):
             or args.pids_limit is not None
             or args.all
             or args.delete_sessions
+            or args.discard_unsynced
             or args.yes
             or args.model
             or args.device
@@ -10638,7 +10726,7 @@ def _main_command(args, argv):
             f"Unsupported option for '{args.command}'; see 'oc-box {args.command} --help'."
         )
     if args.command == "terminal":
-        if args.all or args.delete_sessions or args.yes:
+        if args.all or args.delete_sessions or args.yes or args.discard_unsynced:
             raise BoxError(
                 "Purge options do not apply to terminal; see 'oc-box terminal --help'."
             )
@@ -10711,8 +10799,14 @@ def _main_command(args, argv):
                     file=sys.stderr,
                 )
         return 0
-    if args.command != "purge" and (args.all or args.delete_sessions or args.yes):
-        raise BoxError("--all, --delete-sessions, and --yes apply only to purge.")
+    if args.command != "purge" and (
+        args.all or args.delete_sessions or args.yes or args.discard_unsynced
+    ):
+        raise BoxError(
+            "--all, --delete-sessions, --discard-unsynced, and --yes apply only to purge."
+        )
+    if args.discard_unsynced and (args.all or args.delete_sessions):
+        raise BoxError("--discard-unsynced applies only to plain 'oc-box purge'.")
     with contextlib.ExitStack() as routing:
         return _workspace_command(
             args, argv, routing, owning_start_option=owning_start_option

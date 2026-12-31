@@ -485,13 +485,18 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
 
 ## Guarded lifecycle, devices, migration, and cleanup
 
+- **Plain purge never discards unsynced conversations on its own:** whenever no
+  final sync can run or it fails, keep everything unless `--discard-unsynced`
+  was given; an interrupt is never treated as a failed sync. `--delete-sessions`,
+  `--all`, `--cleanup` and `--discard-guarded` are explicit deletions with their
+  own confirmations.
 - **Plain purge and a missing container:** never delete a private home volume
   that `sync` could still copy. With the container gone and the directory still
   this workspace's, refuse; do not recreate the container from inside purge.
   Only a record with no `ready` field and no recorded conversations never had a
   container; `ready: false` includes portable restores with a filled volume.
-  Stale, taken-over and deleted projects stay purgeable, and purge must then say
-  that no final sync ran.
+  Stale, taken-over and deleted projects are removable only with
+  `--discard-unsynced` (or `--cleanup`), and purge then says no final sync ran.
 - **`entrypoint_migration.py`**: Explicitly approved one-time host replacement
   of the exact stopped legacy passive command, only during owning guarded start
   and only before runtime enrollment. Preserve canonical names, the project, the
