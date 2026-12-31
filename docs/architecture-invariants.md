@@ -1357,6 +1357,13 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
 
 ## Guarded lifecycle, devices, migration, and cleanup
 
+- **Plain purge and a missing container:** never delete a private home volume
+  that `sync` could still copy. With the container gone and the directory still
+  this workspace's, refuse; do not recreate the container from inside purge.
+  Only a record with no `ready` field and no recorded conversations never had a
+  container; `ready: false` includes portable restores with a filled volume.
+  Stale, taken-over and deleted projects stay purgeable, and purge must then say
+  that no final sync ran.
 - **`purge_projection.py` transcript entries**: Plain guarded purge authorizes
   deleting the private home, so an entry qualifies only when it is finished and
   everything it refers to is inside it. Add a kind or field only from captured
