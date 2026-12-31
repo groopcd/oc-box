@@ -1,11 +1,11 @@
 {
-  "commit": "b07225755539ebf58778595cb983e0d919d0d6ed",
+  "commit": "fe676c307ccc994f21d75e6f3278ce14ce587bd5",
   "covered": {
-    "src": "46d2da4c3fdde33b6e5a949354dc787079cbcfc7",
-    "docs": "9c7c64bbd6a47734bd3f453a532a979e564efa5a",
-    ".opencode/skills": "dd775cfc387871cb517308e07d90d684e8eddd02",
+    "src": "fb914d6b9e76defd2431626a57d38c01af5e8ccd",
+    "docs": "5f500730b89773df0aa791477f5d90775ed98e3d",
+    ".opencode/skills": "39a7c60cd0e29bcc43e5dd5f20a90d22d7824ad1",
     "README.md": "8b7fb0e13aaecd9a08402082cdd50a16c825bd1c",
-    "CONTRIBUTING.md": "b3087675fc64647e7589be3b6051820b74c7ae93",
+    "CONTRIBUTING.md": "9f96d4f8f7b811eae7c46d0e681c05ef062074a1",
     "website/src": "13443e3a47ac817d8618c356d1c4bfa11fdbab39",
     "SECURITY.md": "99f69e69e8988c755e429097c202de7d58adbd78",
     "install.py": "e9fde682e2d9d89727b20e9610c676f8be1afbcc",
