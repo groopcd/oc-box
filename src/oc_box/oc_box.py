@@ -2260,13 +2260,22 @@ def create_workspace(project, distro, *, extra=None):
 
 @contextlib.contextmanager
 def workspace_lock(path):
-    with path.with_name("lock").open("a+") as stream:
+    with open(
+        path.with_name("lock"),
+        "a+",
+        opener=lambda name, flags: os.open(name, flags, 0o600),
+    ) as stream:
         try:
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise BoxError(
                 "This workspace already has an active oc-box process. Exit it before changing its environment."
             ) from exc
+        # Older releases left it group-writable under a 002 umask, which the
+        # later checks on this file refuse.
+        held = os.fstat(stream.fileno())
+        if held.st_uid == os.getuid() and held.st_mode & 0o022:
+            os.fchmod(stream.fileno(), 0o600)
         with workspace_service._hold_lifecycle_scope(path, stream):
             yield
 
@@ -4028,6 +4037,14 @@ def rewrite_config(value, key=None):
     )
 
 
+def _writable_by_others(info, target):
+    if __package__:
+        from . import host_file_open_policy
+    else:
+        import host_file_open_policy
+    return host_file_open_policy.writable_by_others(info, target)
+
+
 def image_preview_cli_config():
     """Freeze the unchanged CLI base for seeding, never a persistent opt-in."""
     source = _config_home() / "opencode"
@@ -4047,7 +4064,7 @@ def image_preview_cli_config():
         if directory is not None:
             try:
                 info = os.fstat(directory)
-                if info.st_uid != os.getuid() or info.st_mode & 0o022:
+                if info.st_uid != os.getuid() or _writable_by_others(info, directory):
                     raise BoxError(refusal)
                 try:
                     descriptor = os.open(
@@ -4064,7 +4081,7 @@ def image_preview_cli_config():
                             not stat.S_ISREG(info.st_mode)
                             or info.st_uid != os.getuid()
                             or info.st_nlink != 1
-                            or info.st_mode & 0o022
+                            or _writable_by_others(info, stream.fileno())
                         ):
                             raise BoxError(refusal)
                         text = stream.read()

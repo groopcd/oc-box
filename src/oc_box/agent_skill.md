@@ -322,6 +322,11 @@ holds a one-use token.
 - "This is not the active launcher" or "could not verify the running
   installation" from an older release on a computer with umask `002`: the user
   reruns the public installer, which also restores `--uninstall`.
+- "Cannot read passphrase policy", "Host backup source is unsafe", a refused
+  `--image-preview`, or `reset --cpus`/`--memory` called unsupported on such a
+  computer: older releases refused Ubuntu's group write. Upgrading fixes it. If
+  it remains, someone else may really be able to write there (a shared group,
+  network accounts or an access list).
 
 **Timing**
 

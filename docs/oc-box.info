@@ -5170,7 +5170,9 @@ are not snapshotted as one transaction.  Files outside those roots,
 symlinks, special files, nested mounts, runtime state and the native
 host database are not captured.  ‘.git’, ‘.cache’ and ‘node_modules’
 directories in the profile are skipped; other unsupported entries are
-refused instead of silently omitted.  Limits are 128 files, 64
+refused instead of silently omitted.  Folders and files that someone
+other than you can write to are refused; group write from your personal
+group, as with Ubuntu's ‘002’ umask, is fine.  Limits are 128 files, 64
 directories, 800 KiB for configuration and legacy auth combined, and 2
 MiB for the encrypted vault.
 
@@ -5458,9 +5460,11 @@ secrets passwd’, and ‘oc-box backup’; it is incompatible with backup
 unless the corresponding host config key ‘vault_min_passphrase_length’
 or ‘backup_min_passphrase_length’ is set; this flag overrides that key
 without saving it.  Passwords may exceed the minimum, subject to the
-1024 UTF-8-byte limit.  Unlock/restore never enforces a new creation
-policy against an existing password.  The number is public policy, not a
-way to pass a password in argv.  For example:
+1024 UTF-8-byte limit.  These saved keys are refused when someone other
+than you can write to ‘config.json’ or its folders; your personal group,
+as with Ubuntu's ‘002’ umask, is fine.  Unlock/restore never enforces a
+new creation policy against an existing password.  The number is public
+policy, not a way to pass a password in argv.  For example:
 
      oc-box secrets init --min-passphrase-length 8
      oc-box secrets passwd --min-passphrase-length 16
@@ -6349,8 +6353,9 @@ are retained in that base snapshot.  The host file and host OpenCode
 configuration are never edited.  Malformed/non-object input or
 non-object prompt/session sections are refused, not replaced.  Symlinked
 paths, nonregular/hard-linked CLI files, foreign-owned config
-directories/files, and group/world-writable directories/files are
-refused.  Validation runs before initial workspace registration or reset
+directories/files, and directories/files that someone other than you can
+write to are refused; your personal group, as with Ubuntu's ‘002’ umask,
+is fine.  Validation runs before initial workspace registration or reset
 resource removal.  The validated CLI bytes stay in launcher memory
 through credential prompts and the owning launch/reset.  That exact
 snapshot supplies any needed first-use seed: edits to host ‘cli.json’
@@ -9221,20 +9226,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7239
 Node: Commands13416
-Node: Options312559
-Node: Lifecycle and persistence422328
-Node: Distribution images426009
-Node: Sessions and recovery431668
-Node: Devices and host permissions439338
-Node: Resource reports441695
-Node: Configuration and environment444675
-Node: Files465866
-Node: Exit status476864
-Node: Examples478272
-Node: Troubleshooting480440
-Node: Installation and manuals496103
-Node: Authors and license506894
-Node: See also507501
+Node: Options312713
+Node: Lifecycle and persistence422735
+Node: Distribution images426416
+Node: Sessions and recovery432075
+Node: Devices and host permissions439745
+Node: Resource reports442102
+Node: Configuration and environment445082
+Node: Files466273
+Node: Exit status477271
+Node: Examples478679
+Node: Troubleshooting480847
+Node: Installation and manuals496510
+Node: Authors and license507301
+Node: See also507908
 
 End Tag Table
 

@@ -15,6 +15,8 @@ import unittest
 from unittest.mock import patch
 
 from oc_box import history_reader as reader
+from oc_box import tui_backend
+from oc_box import host_backup_payload as payload, log_config
 from oc_box import host_file_open_policy as layout
 from oc_box import install_ownership as ownership
 from oc_box import installation, oc_box, runtime_safeguard
@@ -134,6 +136,79 @@ class SharedWriteRuleTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
+
+    def settings(self):
+        """A settings folder and file as a 002 umask leaves them."""
+        config = self.root / "config"
+        folder = config / "oc-box"
+        folder.mkdir(parents=True)
+        (folder / "config.json").write_text("{}\n")
+        for path, mode in (
+            (config, 0o775),
+            (folder, 0o775),
+            (folder / "config.json", 0o664),
+        ):
+            path.chmod(mode)
+        return config
+
+    def test_settings_are_read_from_group_writable_folders_of_a_personal_group(self):
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.settings())}):
+            with group(True):
+                log_config.load_host_settings()
+            with group(False), self.assertRaises(log_config.LogConfigError):
+                log_config.load_host_settings()
+
+    def test_host_backup_folders_follow_the_group_rule(self):
+        folder = self.root / "captured"
+        folder.mkdir()
+        folder.chmod(0o775)
+        fd = os.open(folder, os.O_PATH)
+        self.addCleanup(os.close, fd)
+        with group(True):
+            payload._check_directory(os.fstat(fd), fd, leaf=True)
+        with group(False), self.assertRaises(payload.HostPayloadError):
+            payload._check_directory(os.fstat(fd), fd, leaf=True)
+        with group(True), self.assertRaises(payload.HostPayloadError):
+            payload._check_directory(os.fstat(fd), fd, leaf=True, private=True)
+
+    def test_taking_the_workspace_lock_closes_an_older_group_writable_one(self):
+        record = self.root / "record.json"
+        lock = self.root / "lock"
+        for existing in (0o664, None):
+            lock.unlink(missing_ok=True)
+            if existing is not None:
+                lock.touch()
+                lock.chmod(existing)
+            previous = os.umask(0o002)
+            try:
+                with oc_box.workspace_lock(record):
+                    self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o600)
+            finally:
+                os.umask(previous)
+
+    def test_image_preview_reads_the_cli_config_of_a_personal_group(self):
+        config = self.root / "config"
+        folder = config / "opencode"
+        folder.mkdir(parents=True)
+        (folder / "cli.json").write_text("{}\n")
+        folder.chmod(0o775)
+        (folder / "cli.json").chmod(0o664)
+        with patch.object(oc_box, "_config_home", return_value=config.resolve()):
+            with group(True):
+                oc_box.image_preview_cli_config()
+            with group(False), self.assertRaises(oc_box.BoxError):
+                oc_box.image_preview_cli_config()
+
+    def test_a_group_writable_state_folder_is_not_taken_for_a_host_service(self):
+        state = self.root / "state"
+        folder = state / "opencode"
+        folder.mkdir(parents=True)
+        folder.chmod(0o775)
+        env = {"XDG_STATE_HOME": str(state.resolve())}
+        with group(True):
+            self.assertFalse(tui_backend._host_service_present(env))
+        with group(False):
+            self.assertTrue(tui_backend._host_service_present(env))
 
     def test_write_for_everyone_is_refused_and_owner_only_asks_nobody(self):
         target = self.root / "item"

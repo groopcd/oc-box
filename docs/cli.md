@@ -4690,6 +4690,8 @@ Files outside those roots, symlinks, special
 files, nested mounts, runtime state and the native host database are not
 captured. `.git`, `.cache` and `node_modules` directories in the profile are
 skipped; other unsupported entries are refused instead of silently omitted.
+Folders and files that someone other than you can write to are refused; group
+write from your personal group, as with Ubuntu's `002` umask, is fine.
 Limits are 128 files, 64 directories, 800 KiB for configuration and legacy auth
 combined, and 2 MiB for the encrypted vault.
 
@@ -4953,7 +4955,9 @@ and `oc-box backup`; it is incompatible with backup `--recipient`. N must be an
 integer from 8 to 1024. The default is 8 unless the corresponding host config
 key `vault_min_passphrase_length` or `backup_min_passphrase_length` is set; this
 flag overrides that key without saving it. Passwords may exceed the minimum,
-subject to the 1024 UTF-8-byte limit. Unlock/restore never enforces a new creation
+subject to the 1024 UTF-8-byte limit. These saved keys are refused when someone
+other than you can write to `config.json` or its folders; your personal group, as
+with Ubuntu's `002` umask, is fine. Unlock/restore never enforces a new creation
 policy against an existing password. The number is public policy, not a way to
 pass a password in argv. For example:
 
@@ -5758,7 +5762,8 @@ comments, CRLF and trailing commas are retained in that base snapshot. The host
 file and host OpenCode configuration are never edited.
 Malformed/non-object input or non-object prompt/session sections are refused,
 not replaced. Symlinked paths, nonregular/hard-linked CLI files, foreign-owned
-config directories/files, and group/world-writable directories/files are refused.
+config directories/files, and directories/files that someone other than you can
+write to are refused; your personal group, as with Ubuntu's `002` umask, is fine.
 Validation runs before initial workspace registration or reset resource removal.
 The validated CLI bytes stay in launcher memory through credential prompts and
 the owning launch/reset. That exact snapshot supplies any needed first-use seed:
