@@ -4190,7 +4190,9 @@ to a verified owning pipx, uv tool or dedicated virtual-environment manager.
 An ambiguous owner or editable checkout receives manual guidance rather than
 a guessed installation target. Verified uv/pipx owners can receive additive
 package-extra requests. Plain pip cannot prove prior requested extras, so
-ambiguous extras still refuse rather than guessing what to preserve.
+ambiguous extras still refuse rather than guessing what to preserve. The
+environment must not be writable by anyone else; group write from your personal
+group, as with Ubuntu's `002` umask, is fine.
 
 `--force` reinstalls the selected published release even when already current.
 It stages a new GitHub release directory, or reinstalls the exact PyPI version

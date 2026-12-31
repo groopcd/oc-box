@@ -1652,7 +1652,7 @@ oc-box upgrade --auto-update on
 oc-box upgrade --auto-update off
 @end example
 
-GitHub upgrades verify tag/commit identity and selected branch membership before running the staged immutable installer. Python-package upgrades delegate only to a verified owning pipx, uv tool or dedicated virtual-environment manager. An ambiguous owner or editable checkout receives manual guidance rather than a guessed installation target. Verified uv/pipx owners can receive additive package-extra requests. Plain pip cannot prove prior requested extras, so ambiguous extras still refuse rather than guessing what to preserve.
+GitHub upgrades verify tag/commit identity and selected branch membership before running the staged immutable installer. Python-package upgrades delegate only to a verified owning pipx, uv tool or dedicated virtual-environment manager. An ambiguous owner or editable checkout receives manual guidance rather than a guessed installation target. Verified uv/pipx owners can receive additive package-extra requests. Plain pip cannot prove prior requested extras, so ambiguous extras still refuse rather than guessing what to preserve. The environment must not be writable by anyone else; group write from your personal group, as with Ubuntu's @code{002} umask, is fine.
 
 @code{--force} reinstalls the selected published release even when already current. It stages a new GitHub release directory, or reinstalls the exact PyPI version through the verified owning package manager. It does not change installation method, permit an implicit downgrade, or bypass ownership verification. It cannot be combined with @code{--check}, @code{--rollback}, @code{--prune}, or @code{--auto-update}.
 

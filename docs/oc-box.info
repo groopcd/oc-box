@@ -4627,6 +4627,8 @@ editable checkout receives manual guidance rather than a guessed
 installation target.  Verified uv/pipx owners can receive additive
 package-extra requests.  Plain pip cannot prove prior requested extras,
 so ambiguous extras still refuse rather than guessing what to preserve.
+The environment must not be writable by anyone else; group write from
+your personal group, as with Ubuntu's ‘002’ umask, is fine.
 
 ‘--force’ reinstalls the selected published release even when already
 current.  It stages a new GitHub release directory, or reinstalls the
@@ -9226,20 +9228,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7239
 Node: Commands13416
-Node: Options312713
-Node: Lifecycle and persistence422735
-Node: Distribution images426416
-Node: Sessions and recovery432075
-Node: Devices and host permissions439745
-Node: Resource reports442102
-Node: Configuration and environment445082
-Node: Files466273
-Node: Exit status477271
-Node: Examples478679
-Node: Troubleshooting480847
-Node: Installation and manuals496510
-Node: Authors and license507301
-Node: See also507908
+Node: Options312847
+Node: Lifecycle and persistence422869
+Node: Distribution images426550
+Node: Sessions and recovery432209
+Node: Devices and host permissions439879
+Node: Resource reports442236
+Node: Configuration and environment445216
+Node: Files466407
+Node: Exit status477405
+Node: Examples478813
+Node: Troubleshooting480981
+Node: Installation and manuals496644
+Node: Authors and license507435
+Node: See also508042
 
 End Tag Table
 
