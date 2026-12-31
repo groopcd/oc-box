@@ -950,14 +950,16 @@ forked ones. Conversations that subagents ran are not copied: what a subagent
 reported back is part of the main conversation. When the project folder is a git
 repository, a main conversation is copied from any folder of that repository, so
 one that moved to a subfolder or a worktree stays covered, even after the
-worktree is removed. Otherwise only conversations in the project folder itself
-are found. If OpenCode's project list cannot be read, sync stops with an error
-rather than leave moved conversations out. Separate conversations are never merged. Automatic resume still
-selects a top-level conversation in the project folder. A successful complete
+worktree is removed. Some OpenCode releases need the repository to have a commit
+for this. Otherwise only conversations in the project folder itself are found.
+If OpenCode's project list cannot be read, sync stops with an error rather than
+leave moved conversations out. Separate conversations are never merged.
+Automatic resume still selects a top-level conversation in the project folder. A successful complete
 inventory removes missing/deleted or moved-away sources from active export
 tracking while retaining their last private and host archives. An unavailable or
 invalid inventory is an error, never evidence of deletion. Subagent copies made
-by earlier versions stay on the host and are no longer updated. Guarded
+by earlier versions stay on the host and are no longer updated;
+`purge --delete-sessions` and `--all` still delete them. Guarded
 `purge --discard-guarded` still copies every conversation, subagents included,
 and refuses while one is outside the project folder.
 

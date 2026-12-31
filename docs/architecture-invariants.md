@@ -13,6 +13,8 @@ Module names below refer to `src/oc_box/` unless a path prefix is given.
   scoped to applicable options. Preserve dedicated command help, implicit
   `start`, and legacy selector-first parsing. Help must not resolve workspaces,
   acquire locks, consult the vault, call Podman, or touch launcher state.
+  Give captured and preparation `podman exec -i` calls no stdin unless they
+  supply input: they would take what the user types into the window.
 - **`bootstrap.py`**: Baseline tools installed inside the container.
 - **`sync_config.py`**: Container-only config refresh with dependency-cache
   reuse.

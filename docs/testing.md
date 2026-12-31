@@ -2451,8 +2451,9 @@ volume path and image staging path. If a config path is reported it must match
 exactly, even on those versions. This schema check is not host acceptance; an
 unknown omission still refuses with `store-info-shape`.
 
-Required history cases cover actual paginated root/child/grandchild/fork/archived
-discovery and directory scope, independent archive provenance, parent-only
+Required history cases cover actual paginated discovery of main, forked,
+archived and worktree-moved conversations, subagent conversations that are listed
+but not copied, directory scope, independent archive provenance, parent-only
 replacement, missing-source retention and genuine refusal of untracked native
 host children. A held direct user shell must demonstrate native filtered export,
 checked-export refusal, pending/nonzero owner exit with normal stopped cleanup,
@@ -2920,7 +2921,7 @@ a CLI abort-before-deletion test protect different boundaries.
 | `test_process_io` | Keep large regular-file capture and cwd/PWD coherence; private capture/redaction has separate credential contracts. |
 | `test_secret_prompt` | Keep editor/paste/byte-limit and real TTY/echo/cancellation/resize regressions, not just masked rendering. |
 | `test_session_import` | Keep exact transcript/ID, namespace/origin, duplicate/no-overwrite, known normalization and failed-import recovery regressions. |
-| `test_session_sync` | V2 paginated root/child discovery, missing-source reconciliation, independent relationship provenance, export completeness and verified host archive replacement. |
+| `test_session_sync` | V2 paginated discovery, main-conversation coverage, missing-source reconciliation, independent relationship provenance, export completeness and verified host archive replacement. |
 | `test_session_terminal`, `test_terminal`, `test_workspace_service` | Keep persistent versus maintenance-shell authority, frame validation, client leases, auth/env isolation and lifecycle locks; consolidate API response outcomes. |
 | `test_stale_workspaces` | Keep nondestructive purge/provenance and abort-on-failed-sync/copy recovery boundaries. |
 | `test_startup` | Keep warm cache adoption, SDK/lock/config safety and TUI relay; consolidate cache invalidation causes with fresh fixtures per row. |

@@ -192,8 +192,9 @@ host commands; oc-box never changes host policy automatically.
 ## Understand V2 conversation archives
 
 History synchronization copies the project's main conversations, including forked
-and archived ones, but not the conversations subagents ran. In a git project it
-also finds those moved to other folders of the repository, such as worktrees.
+and archived ones, but not the conversations subagents ran, so plain `purge`
+discards those transcripts. In a git project it also finds main conversations
+moved to other folders of the repository, such as worktrees.
 Each remains a separate host archive; fork provenance is informational metadata,
 not restored permissions or native parent links. Missing sources retain their
 last archives without blocking later conversations. Automatic resume stays with

@@ -35,7 +35,7 @@ a promise that mounted data cannot be lost.
 | Writable project mount | Source, Git history, hidden files and unfinished edits at the same absolute path |
 | Private named home volume | Live OpenCode history, session IDs, home-installed tools and caches; not the host home |
 | Container OS layer | System packages and files outside the project/home, retained until reset/removal |
-| Host history archives | Verified conversation exports, separate from the live private database |
+| Host history archives | Verified exports of main conversations, separate from the live private database |
 
 Stopping keeps files but not running processes. Reset rebuilds the OS while
 retaining project and private home; purge has different deletion semantics.

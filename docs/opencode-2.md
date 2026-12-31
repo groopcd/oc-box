@@ -343,7 +343,7 @@ interactive TUI permission-prompt/reload pass has been accepted. See the publish
 | MCP | Native tools | Native V2 MCP and default Code Mode preserved |
 | Formatter | Native | Native |
 | LSP | Native language servers | Upstream 2.2.6 does not run LSP/diagnostics; use lint/typecheck/compiler tools |
-| History | V1 export/import, part verification | Paginated root/child discovery, checked native exports, verified independent host archives and relationship provenance, distinct namespace |
+| History | V1 export/import, part verification | Paginated discovery, checked native exports of main conversations, verified independent host archives and relationship provenance, distinct namespace |
 | Model/new/resume | V1 CLI flags | Session create/switch-model API and launch-local TUI config |
 | Backup/reset/restore | Complete private home | Both databases and major selection preserved, internal paths retained |
 | Status/doctor/completion | Available | Available without starting OpenCode |
@@ -417,12 +417,13 @@ migration status before using history. Original V1 bytes remain intact.
 V2 archives use a distinct namespace so the same source ID cannot replace a V1
 archive. Host imports never overwrite original host conversations.
 
-V2 synchronization discovers all pages of conversations at the exact workspace
-directory, including archived and nested child sessions; forks are separate root
-conversations. Other locations are excluded and automatic resume remains
-root-only. Missing/deleted sources stop blocking later exports, while their last
-private and host archives are retained. Failed or incomplete inventories never
-authorize retiring source IDs.
+V2 synchronization reads all pages of conversations and copies the main ones,
+including archived and forked ones, but not those subagents ran. In a git project
+it also copies main conversations that moved to other folders of the repository;
+the [sync reference](cli.md#sync) has the exact rule. Automatic resume remains
+root-only and in the project folder. Missing/deleted sources stop blocking later
+exports, while their last private and host archives are retained. Failed or
+incomplete inventories never authorize retiring source IDs.
 
 Host archive copies remain independent roots so replacing one cannot recursively
 delete the other generated archives. Versioned `metadata["oc-box.archive"]`
@@ -534,9 +535,9 @@ services. It checks tools/formatting, MCP Code Mode execution, env substitution,
 Build/Plan behavior, large native history transfer, duplicate protection, host
 sync, credential rotation, and real upstream V1-to-V2 snapshot migration with
 unchanged V1 source bytes. It does not test real provider inference or Podman.
-Its provider-free multi-session fixture also exercises actual child/fork archive
-round-trips, parent-only replacement, missing-source recovery and export-completeness
-checks against separate synthetic databases. These checks are not a new live
+Its provider-free multi-session fixture also exercises actual fork and worktree
+archive round-trips, subagent exclusion, parent-only replacement, missing-source
+recovery and export-completeness checks against separate synthetic databases. These checks are not a new live
 Podman lifecycle acceptance.
 It also checks a live foreground owner, same-user client leases, actual session
 shell detach/replay/retained environment while a browser relay is open, one-use
