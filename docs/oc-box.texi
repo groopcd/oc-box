@@ -2318,7 +2318,7 @@ Disable host file opening for this native @code{start} or @code{reset} TUI clien
 
 @section --startup-logo ascii|graphics
 
-For @code{preferences} only. Save the inline badge for launcher progress and status lines in future native @code{start} and @code{reset} clients of a registered workspace. @code{ascii} uses @code{[/]}; @code{graphics} (the default) requests a one-cell PNG in direct Kitty or Konsole 22.04+ (including Yakuake using that Konsole part). Unsupported or ambiguous terminals, SSH and multiplexers use ASCII; pipes and @code{TERM=dumb} receive neither badge nor padding. Detection uses compatibility hints, not proof of the emulator. Completed launcher lines keep their badge; temporary progress clears at handoff. Badges are not added to native OpenCode's UI or output, passthrough subprocess output, masked input prompts, or raw relay teardown diagnostics. This is native-launch presentation only: help, preferences, status and other informational commands, web, the manager, and terminal shell clients are not decorated. From a source checkout, @code{python3 tools/demo_startup_logo.py ascii} and @code{python3 tools/demo_startup_logo.py graphics} preview the badge with synthetic output, without launching a workspace or saving preferences.
+For @code{preferences} only. Save the inline badge for launcher progress and status lines in future native @code{start} and @code{reset} clients of a registered workspace. @code{ascii} uses @code{[/]}; @code{graphics} (the default) requests a one-cell PNG in direct Kitty or Konsole 22.04+ (including Yakuake using that Konsole part). Unsupported or ambiguous terminals, SSH and multiplexers use ASCII; pipes and @code{TERM=dumb} receive neither badge nor padding. Detection uses compatibility hints, not proof of the emulator. Completed launcher lines keep their badge; temporary progress clears at handoff. Badges are not added to native OpenCode's UI or output, passthrough subprocess output, masked input prompts, or raw relay teardown diagnostics. This is native-launch presentation only: help, preferences, status and other informational commands, web, the manager, and terminal shell clients are not decorated.
 
 @section --host-file-open-podman-args
 
@@ -3213,8 +3213,6 @@ Use @code{oc-box logs --tail -f} in a second terminal to watch preparation tasks
 oc-box start --project ~/devel/demo --capture-preparation
 oc-box logs --tail --details -f --project ~/devel/demo
 @end example
-
-From a source checkout, run @code{python3 tools/demo_preparation_logs.py} to see both modes with synthetic subprocesses and a disposable private journal, with no Podman, real workspaces or OpenCode sessions involved.
 
 Scripts that consume older verbose lifecycle messages should continue using @code{--lifecycle-diagnostics} for routine start/done lines in a pipe. Neither flag enables native debug logging, adds raw child output to the journal or changes lifecycle behavior. Native output and interactive prompts remain separate.
 

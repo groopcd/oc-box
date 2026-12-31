@@ -245,141 +245,15 @@ the encrypted manifest and every component's ciphertext hash/size, but does not
 prove each component's complete age authentication. Do not infer corruption, an
 image-metadata incompatibility, or an external-data leak from that trace alone.
 
-### File-only diagnostic of the retained backup
+### File-only diagnosis of the retained backup
 
-`tools/diagnose_sharing_backup.py` is a separate **host-only diagnostic**, not a
-retry or acceptance runner. Use a reviewed, pinned diagnostic checkout, the
-original unchanged source checkout, and the original failed fixture. From the
-diagnostic repository root on the external host:
-
-For the retained `e0b10f9`/`8ac6829` evidence described here, keep using the frozen
-**`11fa34cfe9adb27513c171569361305c11f3523f` diagnostic checkout**. The final-source
-harness has newer history/donor helpers; their bytes deliberately cannot replace
-the original recorded helper hashes. A provenance refusal is not permission to
-change the old report, its hashes or the retained source. This historical probe
-is independent of the fresh final-candidate host run.
-
-```bash
-uv run --isolated --no-project --python /usr/bin/python3 --with cryptography \
-  python -I -B tools/diagnose_sharing_backup.py \
-  --source /path/to/clean/candidate \
-  --expect-commit 8ac68294d1d607ca9ff57fc5e15d16292ff957c6 \
-  --fixture /var/tmp/oc-box-gv-host-sharing-EXAMPLE \
-  --recorded-harness-commit e0b10f9c2bb83a10faa46a8d926a001ae6f176ee \
-  --temp-dir /var/tmp
-```
-
-The diagnostic:
-
-- Refuses root/containers before source or fixture access. Requires original
-  failed-backup scope, private owned files, matching full source identity, original
-  harness Git hashes, and the **unchanged original scanner and history helper**.
-- Checks the retained boot marker using files only. Stale, absent or invalid
-  markers refuse without running the engine, rewriting markers or moving stores.
-- Runs **zero Podman or OpenCode commands**. It never starts/unlocks a workspace,
-  refreshes credentials, restores, cleans up, retries the host scenario, or writes
-  into the retained fixture or either checkout. Ordinary file reads can update
-  access times; byte/content preservation is not an atime-preservation claim.
-- Uses private temporary storage outside all fixtures/checkouts for **encrypted
-  components only**. Keys, decrypted manifests, plaintext streams and child output
-  stay in anonymous memory/pipes. No plaintext tar/image extraction occurs.
-- Authenticates each component independently through age and a discard-to-EOF
-  sink **before** streaming a second decryption into the original scanner.
-  It reports measured ciphertext hash/size, authentication result, separate child
-  exits, timeout, and an exact allowlisted scanner category—not member names,
-  xattrs, payloads, native errors, identities or environment values. Each component
-  has a one-hour total processing bound, plus bounded owned-child cleanup. Child
-  output captures have kernel-enforced size limits; `capture-overflow` is a fixed
-  incomplete diagnostic, never a scanner success or an authentication claim.
-- Rechecks original archive/key/purpose/report hashes and source/tool identities
-  even after inspection errors. Later preservation failures stay separate from
-  the primary failure. No original report or encrypted evidence is overwritten.
-
-Return only the printed JSON. `diagnostic-only` means the inspection completed,
-**not** that all scans passed; inspect each component's fields. An authenticated
-component with a scanner refusal has not established exclusion. A nonzero age
-exit is not automatically proof of corruption, especially after a scanner pipe
-closes. `unknown`, timeout, and `diagnostic-refused` remain inconclusive.
-Every output has `engine_commands: 0` and `acceptance: false`. Even four successful
-component scans cannot retroactively turn the original failed run into PASS or
-complete backup/restore/SELinux acceptance. Keep all three failed attempts intact.
-Leave the source, diagnostic checkout and retained evidence idle while it runs.
-The before/after hashes detect persistent changes, not malicious same-user
-substitution followed by restoration; this is not a hostile-host attestation.
-
-### Image PAX refusal: first diagnostic result and narrow observation
-
-The reviewed file-only host diagnostic against the original `e0b10f9` evidence
-and clean candidate `8ac6829` authenticated all four components completely.
-Project, home and registry scans returned `ok`; the image scanner returned
-`malformed-pax` with producer exit 0, scanner exit 1, no timeout, no secondary
-failure and unchanged original evidence. This identifies the component and parser
-category, **not** image exclusion, the precise PAX branch, or host acceptance.
-
-Binary `SCHILY.xattr.*` values are an established container-archive convention
-and an offline compatibility issue in the original scanner. However, the same
-`malformed-pax` category also covers invalid framing, key/value encodings, numeric
-fields and extension padding. Do not attribute this retained host failure to
-binary xattrs solely from that category.
-
-For a narrower observation, append **`--pax-reason`** to the diagnostic command.
-This inspects **only `image.age`**, after the same complete encrypted-envelope,
-manifest, source, provenance and preservation checks. The output adds the fixed
-`observation: original-image-pax-reason` label and a fixed `pax_reason` for that
-component. It does not repeat the project/home/registry scans or establish their
-current exclusion independently of the earlier diagnostic.
-
-The internal stdin-only `sharing_pax_reason.py` worker verifies the exact original
-scanner SHA-256, compiles those verified source bytes without a bytecode cache,
-and observes the original PAX parser's exception. It **re-raises the same
-exception**; the original parser still refuses and drains input as before. No
-format is newly accepted, no metadata is skipped, and all capture/timeout/core
-limits remain in force. Only fixed branches such as `xattr-value-nul`,
-`text-value-utf8`, `record-length` or `outside-pax-fields` may be reported; no
-member/xattr names, values, offsets or plaintext hashes are exposed.
-
-An observed first binary-xattr refusal would justify investigating that narrow
-compatibility boundary, but would still not prove that later records pass. Keep
-the original scanner, diagnostic result and failed host reports intact until a
-reviewed correction and fresh complete acceptance establish the required scope.
-
-### Confirmed binary-xattr refusal and corrected-scanner comparison
-
-The subsequent reviewed `ef34a47` file-only host observation identified
-`xattr-value-nul` on the same authenticated image ciphertext, with producer exit
-0, scanner exit 1, no timeout and unchanged original evidence. Its key
-classification requires a complete valid UTF-8 `SCHILY.xattr.*` key with a
-nonempty suffix. This establishes the **first** original-parser incompatibility;
-it does not establish that later image records pass or complete host acceptance.
-
-The corrected scanner allows opaque NUL/non-UTF-8 values only for that narrow
-SCHILY convention. It retains their mapping entries for duplicate/field budgets,
-uses lossless decoding, and does not apply them as paths, sizes or permissions.
-Semantic/ordinary values, keys, PAX framing/padding, numeric fields, sparse and
-charset refusals, path/link checks, OCI validation and resource limits stay
-strict. Every bounded raw extension payload is also checked for the never-read
-sentinel before parsing, including metadata inside expanded compressed layers.
-
-`tools/sharing_archive_scan_original.py` is an intentional **immutable historical
-tool oracle**, byte-identical to the original `e0b10f9` scanner (SHA-256
-`455abf6daab5f3777471fc960103350ed316d224dd598c20b9e08b3f4670193c`).
-Do not edit or reformat it. Original diagnostics select by the recorded Git hash,
-not the filename of the latest corrected scanner. They refuse if neither the
-current scanner nor this exact historical oracle matches; no unknown original
-version is silently replaced. `--pax-reason` remains limited to that original
-oracle and retains its original refusal decision.
-
-To inspect **only the retained image with the corrected scanner**, append
-**`--current-image-scanner`** instead of `--pax-reason`. These options are mutually
-exclusive. This comparison requires a clean diagnostic harness checkout and
-verifies its current scanner against its full Git HEAD before and after the
-inspection. Output records both the original scanner identity and the actual
-comparison scanner/commit, with `scanner_role: current-comparison` and
-`observation: current-image-scanner`. The encrypted manifest and every component's
-ciphertext hash/size are still validated, even though only the image is scanned.
-
-This mode neither changes the recorded oracle nor overwrites the failed report.
-Even `scanner_category: ok` is only a file-only corrected-oracle comparison with
-`acceptance: false`. A fresh full external-host harness run must still complete
-backup/restore, revocation, source/label preservation and every required check
-before release. Preserve all earlier failures and diagnostics unchanged.
+Host-only, file-only diagnostics later read the retained backup without running
+Podman or OpenCode or changing the failed report. Against the original
+`e0b10f9` evidence and clean candidate `8ac6829`, all four components
+authenticated completely. Project, home and registry scans returned `ok`; the
+image scanner returned `malformed-pax`. A narrower `ef34a47` observation
+identified `xattr-value-nul`: the original scanner refused binary
+`SCHILY.xattr.*` values. The corrected scanner,
+`tools/sharing_archive_scan.py`, allows opaque values for that convention only.
+These diagnostics are not acceptance, and the third attempt remains **FAIL**.
+The one-off diagnostic tools have since been removed; they are in Git history.

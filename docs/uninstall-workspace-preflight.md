@@ -125,9 +125,7 @@ explicitly incomplete. `inspect()` supplies a complete `EngineSnapshot`
 only when both container catalogs and the volume catalog are empty and all
 requested names independently agree. It refuses to pass populated inventories
 to the removal planner. In particular, lexical disjointness of a bind string
-does not identify the backing object in the relevant mount namespace. The
-[pinned source audit and synthetic KVM diagnostic recipe](plans/uninstall-podman-diagnostic.md)
-explain remaining facts and how to measure them without printing raw replies.
+does not identify the backing object in the relevant mount namespace.
 This adapter exposes no mutation transport; neither it nor the actor is a
 partial-release basis.
 
@@ -178,8 +176,8 @@ actor has no persistent replay or recreation fence.
 
 ## Minimum production admission contract
 
-The [exact-source guest receipts](plans/uninstall-podman-diagnostic.md#recorded-external-guest-evidence)
-verify two different positive controls: `fdb5023` matched a known mounted
+Exact-source guest receipts
+verified two different positive controls: `fdb5023` matched a known mounted
 rootfs against the joined Podman catalog and kernel, and `3d788f9` matched a
 deliberately attached same-device named-home bind against kernel mount
 identity and the backing descriptor and refused the old destination pin.
@@ -187,8 +185,8 @@ Neither tested production removal. In particular, the alias run's direct
 baseline remained incomplete and did not rerun the mounted-rootfs control.
 The [adapter](../src/oc_box/workspace_podman.py) still exposes only an
 empty-store proof to the [workspace planner](../src/oc_box/workspace_uninstall.py);
-the guest helpers and their setup operations are not production admission
-or a fallback for either reader.
+the removed guest diagnostic was not production admission or a fallback for
+either reader.
 
 ### Close the engine, namespace, and consumer scope
 

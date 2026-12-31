@@ -16,10 +16,6 @@ updates are distinct; read its source and scope qualifications.
   preflight and the pending automatic fallback.
 - [Host-owned terminal input](trusted-terminal-input.md): possible clipboard
   and click authorization outside a raw PTY input stream.
-- [Host uninstall](uninstall.md): launcher-only removal and the pending full
-  cleanup.
-- [Podman 5.8.1 uninstall evidence](uninstall-podman-diagnostic.md): source
-  audit and guest diagnostic.
 
 ## Parts that `oc-box web` uses
 

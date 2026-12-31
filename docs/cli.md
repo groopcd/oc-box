@@ -5876,9 +5876,6 @@ UI or output, passthrough subprocess output, masked input prompts, or raw relay
 teardown diagnostics. This is native-launch presentation only: help, preferences,
 status and other informational commands, web, the manager, and terminal shell
 clients are not decorated.
-From a source checkout, `python3 tools/demo_startup_logo.py ascii` and
-`python3 tools/demo_startup_logo.py graphics` preview the badge with synthetic
-output, without launching a workspace or saving preferences.
 
 ### --host-file-open-podman-args
 
@@ -7943,10 +7940,6 @@ For retained, structured preparation diagnostics:
 oc-box start --project ~/devel/demo --capture-preparation
 oc-box logs --tail --details -f --project ~/devel/demo
 ```
-
-From a source checkout, run `python3 tools/demo_preparation_logs.py` to see
-both modes with synthetic subprocesses and a disposable private journal, with
-no Podman, real workspaces or OpenCode sessions involved.
 
 Scripts that consume older verbose lifecycle messages should continue using
 `--lifecycle-diagnostics` for routine start/done lines in a pipe. Neither flag

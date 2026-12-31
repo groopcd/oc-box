@@ -6476,10 +6476,7 @@ clears at handoff.  Badges are not added to native OpenCode's UI or
 output, passthrough subprocess output, masked input prompts, or raw
 relay teardown diagnostics.  This is native-launch presentation only:
 help, preferences, status and other informational commands, web, the
-manager, and terminal shell clients are not decorated.  From a source
-checkout, ‘python3 tools/demo_startup_logo.py ascii’ and ‘python3
-tools/demo_startup_logo.py graphics’ preview the badge with synthetic
-output, without launching a workspace or saving preferences.
+manager, and terminal shell clients are not decorated.
 
 5.70 -host-file-open-podman-args
 ================================
@@ -8746,10 +8743,6 @@ launcher.  For retained, structured preparation diagnostics:
      oc-box start --project ~/devel/demo --capture-preparation
      oc-box logs --tail --details -f --project ~/devel/demo
 
-From a source checkout, run ‘python3 tools/demo_preparation_logs.py’ to
-see both modes with synthetic subprocesses and a disposable private
-journal, with no Podman, real workspaces or OpenCode sessions involved.
-
 Scripts that consume older verbose lifecycle messages should continue
 using ‘--lifecycle-diagnostics’ for routine start/done lines in a pipe.
 Neither flag enables native debug logging, adds raw child output to the
@@ -9281,19 +9274,19 @@ Node: Synopsis930
 Node: Description7239
 Node: Commands13416
 Node: Options315793
-Node: Lifecycle and persistence426099
-Node: Distribution images429780
-Node: Sessions and recovery435439
-Node: Devices and host permissions443109
-Node: Resource reports445466
-Node: Configuration and environment448446
-Node: Files469637
-Node: Exit status480635
-Node: Examples482043
-Node: Troubleshooting484211
-Node: Installation and manuals499874
-Node: Authors and license510665
-Node: See also511272
+Node: Lifecycle and persistence425879
+Node: Distribution images429560
+Node: Sessions and recovery435219
+Node: Devices and host permissions442889
+Node: Resource reports445246
+Node: Configuration and environment448226
+Node: Files469417
+Node: Exit status480415
+Node: Examples481823
+Node: Troubleshooting483991
+Node: Installation and manuals499437
+Node: Authors and license510228
+Node: See also510835
 
 End Tag Table
 

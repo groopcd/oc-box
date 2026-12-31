@@ -37,7 +37,8 @@ To close phase 2: repeat the virtual machine check on the final commit, then
 report.
 
 The full suite has three failures that the development branch also has: the
-thread count in `test_podman_uninstall_guest` and two release pruning tests in
+thread count in `test_podman_uninstall_guest` (since removed) and two release
+pruning tests in
 `test_installation_prune`.
 
 ## Goal
@@ -75,10 +76,10 @@ while Factory keeps its file sandbox and its apply confirmation.
 
 ## Trial
 
-[`tools/prototypes/factory_parity/probe.py`](../../tools/prototypes/factory_parity/probe.py)
-runs one real Factory sandbox with stock OpenCode 2.6.7 on source `d0efa76`,
-inside a workspace container on Linux 7.3. A fake model makes the tool calls;
-web and MCP calls are real. It is not a host acceptance run.
+A trial probe (since removed; it is in Git history) ran one real Factory sandbox
+with stock OpenCode 2.6.7 on source `d0efa76`, inside a workspace container on
+Linux 7.3. A fake model made the tool calls; web and MCP calls were real. It was
+not a host acceptance run.
 
 | Capability | Result | What it needs |
 | --- | --- | --- |
@@ -326,14 +327,3 @@ the block on unlisted servers, and none covers a commit after `a6d9acbe`.
 Phases 5 and 6 are built; see [the invariants](../architecture-invariants.md)
 and the [CLI reference](../cli.md). Saved run reports are the one exception to
 the rule that goals, plans and findings stay in memory.
-
-## Reproducing
-
-```bash
-uv run --no-project --with-editable . --with cryptography \
-  python -B tools/prototypes/factory_parity/probe.py
-```
-
-Run it inside a workspace container. It copies the setup from
-`~/.config/opencode` (`--setup` selects another) and sends real web and MCP
-requests.

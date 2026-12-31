@@ -212,16 +212,6 @@ The earlier seven-check prototype pass does not replace the initialized-store
 gate. This is native synthetic coverage, not acceptance on an existing
 openSUSE or user-configured store.
 
-For an already-fenced `rlimit type 6` failure, the optional
-`tools/probe_legacy_start.py --container NAME` diagnostic inspects the affected
-container on its rootless Podman host and tests passive startup in a disposable
-container from the same local image. It uses no explicit process limits, real
-workspace mounts, network, vault, or OpenCode. It shows any startup error from
-the probe locally and removes only its verified resource. This is not a
-workspace repair or a full launcher acceptance test. It disables host device
-defaults and CDI for the probe, and refuses an existing containers.conf
-override rather than replacing that selection.
-
 The npm upgrade fixture audits the generated public plugin SDK dependency tree at all
 reported severities before installing the resolved tree. An advisory or
 failed audit fails the job and therefore blocks PyPI publication through the
@@ -388,8 +378,6 @@ codes. Exercise `logs --tail --follow`, filters, missing/unsafe destinations,
 and untouched native/credential output. Keep preparation records in a
 separate bounded ring so older launchers can still write to the normal log.
 An interrupted final append must not replace an already-known child result.
-`tools/demo_preparation_logs.py`
-exercises these paths with disposable state and synthetic subprocesses.
 For version-pinned scripted checks that parse legacy launcher output, pass
 the flag only to the invocation under test. In the sharing host fixture that
 is the owner expecting an explicit stop, solely for its legacy pending-history
@@ -2453,28 +2441,9 @@ No broad local suite, host-fixture replay or native workload sweep is implied.
 
 ##### Large history sync benchmark
 
-The optional `tools/benchmark_history_sync.py` uses disposable stock 2.4.1
-stores and exercises fresh checked exports, ordinary quiet-source reads, and
-standalone native destination imports and readback. It reports first sync,
-unchanged retry, and one changed session separately. The unchanged and changed
-passes require complete checked export counts and zero or exactly one verified
-destination update, respectively. No timings are CI thresholds.
-
-```sh
-PYTHONPATH=src:tests python3 -B tools/benchmark_history_sync.py \
-  --opencode /path/to/stock/opencode --sessions 160 --messages 3 --text-size 100
-PYTHONPATH=src:tests python3 -B tools/benchmark_history_sync.py \
-  --opencode /path/to/stock/opencode --sessions 40 --messages 128 --text-size 16384
-```
-
-The fixture substitutes local process placement for Podman exec and excludes
-container startup, configuration preparation, and container stop. Results are
-not end-to-end host acceptance. The many-session shape measures process and
-native import/readback cost independently of total transcript size; the longer
-shape exercises pagination and archive encoding. The local archive tests keep
-the old bytes, privilege removal, and provenance independent of this benchmark,
-including oversized encoder fallback, same-size corruption, and missing-copy
-repair without duplicate host import.
+A since-removed benchmark (in Git history) timed history sync against disposable
+stock 2.4.1 stores. It substituted local process placement for Podman exec, so
+its timings were not end-to-end host acceptance.
 
 #### Native terminal preferences and open tabs
 
