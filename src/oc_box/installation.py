@@ -1,5 +1,6 @@
 """Stage complete user-local installations and atomically switch the launcher."""
 
+import contextlib
 import fcntl
 import json
 import os
@@ -1325,6 +1326,18 @@ def rollback_release(home, *, active_release, check=False):
         os.close(target_fd)
 
 
+@contextlib.contextmanager
+def _owner_only_writes():
+    """Create nothing that a group or others can write, whatever the umask."""
+    previous = os.umask(0o077)
+    os.umask(previous | 0o022)
+    try:
+        yield
+    finally:
+        os.umask(previous)
+
+
+@_owner_only_writes()
 def install(
     source,
     home=None,
@@ -1598,9 +1611,12 @@ def install(
                     + str(info)
                     + "'."
                 )
-        install_ownership.record_inventory(
+        recorded = install_ownership.record_inventory(
             home, release, outputs, lock_fd=lock_fd, staging=staging
         )
+        if not recorded and (hint := install_ownership.shared_write_hint(home)):
+            print(f"Note: automatic uninstall is unavailable. {hint}")
+            print("Then install again.")
         pruned = prune_old_releases(releases, active_release=release)
         if remember_features and (
             not (with_vault and with_tui and with_studio) or features_path.exists()

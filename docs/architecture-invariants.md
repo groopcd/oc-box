@@ -1856,6 +1856,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
 
 ## Installation, updater, packaging, and plain-host plugin tools
 
+- **Installed files and the host OpenCode program** follow the history rule for
+  group write (`host_file_open_policy.writable_by_others`); never add a bare
+  `0o022` refusal for them. The installer masks group and other write itself.
 - **`install.py` (under `src/oc_box/`)**: Copies the launcher to
   `~/.local/share/oc-box` and creates `~/.local/bin/oc-box`.
 - **`installation.py`**: Staged immutable installed copies and launcher

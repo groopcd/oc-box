@@ -1895,11 +1895,13 @@ def _group_is_own(gid):
 
 
 def _has_access_list(target):
+    # A descriptor may be path-only, which has no attribute call of its own.
+    descriptor = isinstance(target, int)
     try:
         os.getxattr(
-            target,
+            f"/proc/self/fd/{target}" if descriptor else target,
             "system.posix_acl_access",
-            follow_symlinks=isinstance(target, int),
+            follow_symlinks=descriptor,
         )
     except OSError as error:
         # Only "there is none" clears it. A network filesystem that cannot

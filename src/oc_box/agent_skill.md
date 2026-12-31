@@ -298,6 +298,12 @@ holds a one-use token.
   (Ubuntu's default) is accepted; a shared group, network accounts, an access
   list or a network filesystem that cannot report one are not.
 
+**Upgrade or uninstall refuses on Ubuntu**
+
+- "This is not the active launcher" or "could not verify the running
+  installation" from an older release on a computer with umask `002`: the user
+  reruns the public installer, which also restores `--uninstall`.
+
 **Timing**
 
 - Changes to host OpenCode config and vault values apply at the next launch that

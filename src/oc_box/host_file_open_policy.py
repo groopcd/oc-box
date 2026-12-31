@@ -196,6 +196,25 @@ def _locations(home):
     return home, registry, selected
 
 
+def writable_by_others(info, target):
+    """Whether someone besides this user can write what ``info`` describes.
+
+    The same rule as for history: group write from the user's own group, which
+    Ubuntu allows by default, is not someone else. ``target`` is the descriptor
+    or path ``info`` came from.
+    """
+    if not info.st_mode & 0o022:
+        return False
+    try:
+        if __package__:
+            from . import history_reader
+        else:
+            import history_reader
+    except ImportError:
+        return True
+    return history_reader._writable_by_others(info, target)
+
+
 def _trusted_dir(fd, *, owned=False, private=False):
     info = os.fstat(fd)
     uid = os.geteuid()
@@ -203,7 +222,7 @@ def _trusted_dir(fd, *, owned=False, private=False):
         raise ValueError("Installation directory has another owner")
     if info.st_uid not in (0, uid):
         raise ValueError("Untrusted directory owner")
-    if info.st_mode & (0o077 if private else 0o022):
+    if info.st_mode & 0o077 if private else writable_by_others(info, fd):
         # A system-managed sticky ancestor such as /tmp is not the leaf.
         if owned or info.st_uid != 0 or not info.st_mode & stat.S_ISVTX:
             raise ValueError("Untrusted directory mode")

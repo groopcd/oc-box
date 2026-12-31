@@ -1533,6 +1533,8 @@ Release channels are independent of installation method: **stable** comes from \
 .PP
 Without a saved choice, the channel is stable. A successful explicit \fB\-\-devel\fR or \fB\-\-stable\fR selection is remembered by the verified installation owner. GitHub installations and individual package\-manager installations have separate preferences. A preview or failed upgrade does not save a new preference.
 .PP
+Upgrading and uninstalling refuse when someone other than you can write to the installation folders; a personal group, Ubuntu's default, is fine. \fBoc\-box\fR then prints the \fBchmod\fR command. An installation made by an older release under a \fB002\fR umask may not be able to upgrade itself at all: run the public installer again, which also restores \fB\-\-uninstall\fR\&.
+.PP
 .nf
 .fam C
 oc\-box upgrade \-\-check

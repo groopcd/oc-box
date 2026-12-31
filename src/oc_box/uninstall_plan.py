@@ -114,6 +114,9 @@ def prepare_review(request, runtime, *, home=None, workspace_review=None):
         blockers.append(_reinstall_guidance(runtime))
     except install_ownership.OwnershipError:
         blockers.append(_UNVERIFIED)
+        if hint := install_ownership.shared_write_hint(home):
+            blockers.append(hint)
+            blockers.append("Then run 'oc-box upgrade --force' and try again.")
     else:
         if type(captured) is install_ownership.FlatInstallPlan:
             installation = captured
