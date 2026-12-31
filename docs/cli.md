@@ -2257,9 +2257,9 @@ sync, plain purge also looks in the workspace for main conversations sync did
 not cover: from any other folder, or left in the database of the other OpenCode
 major after a version change. If it finds some, or cannot look, it deletes
 nothing and lists them. `oc-box backup` keeps all of them. Those from other
-folders can also be saved as files: with the workspace open, run
-`opencode session export ID > FILE` (1.x: `opencode export ID > FILE`) in
-`oc-box terminal`. Export cannot see the other major's database. Then purge with
+folders can also be saved as files in `oc-box terminal`: with the workspace open,
+run `opencode session export ID > FILE`; on 1.x, with the workspace closed, run
+`opencode export ID > FILE`. Export cannot see the other major's database. Then purge with
 `--discard-unsynced`. Empty conversations and subagents' do not count.
 
 A workspace whose first setup never created a container holds no conversations

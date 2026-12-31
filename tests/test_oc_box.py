@@ -1222,6 +1222,22 @@ class WorkspaceTests(unittest.TestCase):
         self.assertNotIn("history retained", output)
         self.assertNotIn("no final history sync", output)
 
+    def test_export_advice_matches_when_each_major_opens_a_terminal(self):
+        for version, command, when in (
+            ("1.19.5", "'opencode export ID", "with the workspace closed"),
+            ("2.7.0", "'opencode session export ID", "with the workspace open"),
+        ):
+            with self.subTest(version=version):
+                self.data["opencode_version"] = version
+                self.record(ready=True)
+                with (
+                    patch.object(box, "detect_opencode_release", return_value=version),
+                    self.assertRaises(box.BoxError) as refused,
+                ):
+                    self.purge_with_container(None, left=["ses_elsewhere"])
+                self.assertIn(command, str(refused.exception))
+                self.assertIn(when, str(refused.exception))
+
     def test_purge_keeps_everything_when_it_cannot_check_what_sync_covered(self):
         self.record(ready=True)
         failure = box.BoxError("unreadable")

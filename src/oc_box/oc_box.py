@@ -8573,7 +8573,12 @@ def purge(path, data, args, *, before_effects=None):
                     flush=True,
                 )
         if left:
-            export = "opencode export" if major_version == 1 else "opencode session export"
+            # 1.x opens its maintenance terminal only while the workspace is closed.
+            export, when = (
+                ("opencode export", "closed")
+                if major_version == 1
+                else ("opencode session export", "open")
+            )
             found = (
                 f"{len(left)} conversation(s) in this workspace are not on the host, "
                 f"because sync does not cover them: "
@@ -8583,7 +8588,7 @@ def purge(path, data, args, *, before_effects=None):
                 raise BoxError(
                     f"{found} Nothing was deleted. 'oc-box backup' keeps all of them. "
                     f"Those from other folders can also be saved as files: with the "
-                    f"workspace open, run '{export} ID > FILE' in 'oc-box terminal'. "
+                    f"workspace {when}, run '{export} ID > FILE' in 'oc-box terminal'. "
                     f"{discard_hint}"
                 )
             startup_output.line(
