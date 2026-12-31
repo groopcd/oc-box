@@ -1,6 +1,7 @@
 import base64
 import contextlib
 import fcntl
+import resource
 import hashlib
 import io
 import json
@@ -15,9 +16,10 @@ import threading
 import time
 import unittest
 import unittest.mock
+import zlib
 from pathlib import Path
 
-from oc_box import factory_agent
+from oc_box import factory_agent, factory_result, factory_sandbox
 from oc_box import factory_engine_stages as stages
 
 
@@ -70,6 +72,145 @@ def snapshot(root):
 
 def encode(data):
     return base64.b64encode(data).decode("ascii")
+
+
+def number(value):
+    """A size as a delta spells it."""
+    out = bytearray()
+    while True:
+        out.append(value & 127 | (128 if value >> 7 else 0))
+        value >>= 7
+        if not value:
+            return bytes(out)
+
+
+def packed(kind, data, extra=b""):
+    """One object of a pack."""
+    size = len(data)
+    head, byte, size = bytearray(), kind << 4 | size & 15, size >> 4
+    while size:
+        head.append(byte | 128)
+        byte, size = size & 127, size >> 7
+    return bytes(head) + bytes([byte]) + extra + zlib.compress(data)
+
+
+class BoundsTests(unittest.TestCase):
+    """What both sandbox scripts bound, run here on their own."""
+
+    def setUp(self):
+        self.root = Path(os.path.realpath(tempfile.mkdtemp(prefix="oc-box-bounds-")))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        git(self.root, "init", "-q")
+
+    def script(self, program, memory=None, **limits):
+        """What ``program`` prints, run after the bounds as a script of a sandbox
+        does, with at most ``memory`` bytes of data in it or any process of it."""
+        head = factory_result.BOUNDS_SCRIPT + (
+            f"command = ['git', '-C', {str(self.root)!r}]\n"
+            f"env = {GIT_ENV!r}\n"
+            f"limits.update({ {**factory_result.limits(), **limits}!r})\n"
+        )
+        process = subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", head + program],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        if memory:
+            resource.prlimit(process.pid, resource.RLIMIT_DATA, (memory, memory))
+        output, errors = process.communicate(timeout=120)
+        self.assertEqual(process.returncode, 0, errors.decode()[-600:])
+        return json.loads(output)
+
+    def made(self, *args, data=None):
+        return subprocess.run(
+            ["git", "-C", str(self.root), *args],
+            env=GIT_ENV,
+            input=data,
+            check=True,
+            capture_output=True,
+        ).stdout.strip().decode()
+
+    def tree(self, *entries):
+        """``(mode, type, object, name)`` entries as a tree."""
+        lines = "".join(f"{m} {t} {o}\t{n}\n" for m, t, o, n in entries)
+        return self.made("mktree", "--missing", data=lines.encode())
+
+    def blob(self, data):
+        return self.made("hash-object", "-w", "--stdin", data=data)
+
+    def test_delta_instructions_count_against_the_budget(self):
+        # Each delta makes 40,000 bytes out of 320,000 bytes of instructions.
+        copy = bytes([0xFF, 0, 0, 0, 0, 1, 0, 0])  # one byte, spelled in full
+        delta = number(16) + number(40000) + copy * 40000
+        objects = [packed(3, b"x" * 16), *[packed(7, delta, b"\1" * 20)] * 4]
+        pack = b"PACK\0\0\0\2" + len(objects).to_bytes(4, "big") + b"".join(objects)
+        bundle = self.root / "bundle"
+        bundle.write_bytes(b"# v2 git bundle\n-" + b"0" * 40 + b"\n\n" + pack)
+        program = f"measure(open({str(bundle)!r}, 'rb').read()); done(spent)"
+        self.assertEqual(
+            self.script(program, unpacked=1 << 20),
+            {"error": "artifact", "limit": "unpacked"},
+        )
+        self.assertEqual(self.script(program)["unpacked"], 16 + 4 * (len(delta) + 40000))
+
+    def test_a_listing_is_cut_short_before_it_is_built(self):
+        # Ten names for one folder, seven deep: ten million files, which Git
+        # would queue, at several GiB, before printing the first.
+        tree = self.tree(("100644", "blob", self.blob(b"x"), "f"))
+        for _ in range(7):
+            tree = self.tree(*[("040000", "tree", tree, f"d{n}") for n in range(10)])
+        program = f"done(differences({self.tree()!r}, {tree!r}))"
+        self.assertEqual(
+            self.script(program, memory=300 << 20, files=1000),
+            {"error": "artifact", "limit": "files"},
+        )
+
+    def test_the_listing_is_the_one_git_gives(self):
+        one, two = self.blob(b"one\n"), self.blob(b"two\n")
+        commit = "0123456789012345678901234567890123456789"
+        folder = self.tree(("100644", "blob", one, "z"))
+        old = self.tree(
+            ("100644", "blob", one, "a"),
+            ("100644", "blob", one, "a.txt"),
+            ("040000", "tree", folder, "a0"),
+            ("100644", "blob", one, "gone"),
+            ("120000", "blob", one, "link"),
+            ("160000", "commit", commit, "sub"),
+            ("100644", "blob", one, "swap"),
+            ("040000", "tree", folder, "was-folder"),
+        )
+        new = self.tree(
+            ("100755", "blob", two, "a"),
+            ("100644", "blob", one, "a.txt"),
+            ("040000", "tree", self.tree(("100644", "blob", two, "z")), "a0"),
+            ("100644", "blob", two, "added"),
+            ("120000", "blob", two, "link"),
+            ("100644", "blob", two, "sub"),
+            ("120000", "blob", two, "swap"),
+            ("100644", "blob", two, "was-folder"),
+            ("040000", "tree", folder, "b"),
+        )
+        said = self.made("diff-tree", "-r", "--no-renames", "--no-abbrev", old, new)
+        expected = [
+            [line.split("\t")[0][1:].split(), line.split("\t")[1]]
+            for line in said.split("\n")
+        ]
+        got = self.script(f"done(differences({old!r}, {new!r}))")
+        self.assertEqual(got, expected)
+
+    def test_a_helper_over_its_memory_or_time_says_which(self):
+        for limit, program, timeout in (
+            ("memory", "bytearray(3 << 30)", 60),
+            ("time", "import time; time.sleep(30)", 1),
+        ):
+            with self.subTest(limit):
+                with self.assertRaises(factory_sandbox.OverLimit) as raised:
+                    factory_sandbox.bounded_run(
+                        [sys.executable, "-I", "-c", program],
+                        input=b"",
+                        timeout=timeout,
+                    )
+                self.assertEqual(raised.exception.limit, limit)
 
 
 class CheckoutFixture(unittest.TestCase):
@@ -520,6 +661,13 @@ class ApplyTests(CheckoutFixture):
             broken.append(True)  # then nothing can be told, and all is flagged
             self.assertEqual(ignored(), set(paths))
             self.assertEqual(len(asked), 2)
+
+    def test_git_over_its_memory_on_the_checkout_is_named(self):
+        payload = self.payload(("app.py", b"value = 2\n"))
+        # Git loads the whole file to see how its lines end.
+        self.write("app.py", b"a line of the user's own\r\n" * (3 << 20))
+        with unittest.mock.patch.object(factory_sandbox, "MEMORY_LIMIT", 48 << 20):
+            self.assert_refused("memory", payload)
 
     def test_a_second_apply_on_the_same_checkout_is_busy(self):
         payload = self.payload(("app.py", b"value = 2\n"))

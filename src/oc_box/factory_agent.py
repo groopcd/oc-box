@@ -107,6 +107,7 @@ REASONS = {
     "remove": "The agent folder could not be removed completely.",
     "extra": "An extra agent setting would replace one of its isolation settings.",
     "step": "The command is not valid.",
+    "limit": "Reading the agent's work needed more memory or time than allowed.",
     "changes": "The agent's changes could not be listed.",
     "stopped": "The agent was stopped while this was running.",
     "network": "The agent's network setting is not valid.",
@@ -179,15 +180,15 @@ def _original_command(project, *args):
 
 def _original_git(project, *args, code="project"):
     try:
-        done = subprocess.run(
+        done = factory_sandbox.bounded_run(
             _original_command(project, *args),
             env=_ORIGINAL_ENV,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            input=b"",
             timeout=300,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except factory_sandbox.OverLimit as error:
+        raise AgentError("limit", limit=error.limit) from None
+    except OSError:
         raise AgentError(code) from None
     if done.returncode:
         raise AgentError(code)
@@ -200,25 +201,31 @@ def _original_pack(project, objects):
 
     A local clone would also copy staged, stashed and unreachable content.
     """
-    pack = subprocess.Popen(
-        _original_command(project, "pack-objects", "--revs", "--stdout", "-q"),
-        env=_ORIGINAL_ENV,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-    )
-    try:
-        with contextlib.suppress(BrokenPipeError):
-            pack.stdin.write("".join(f"{item}\n" for item in objects).encode())
-            pack.stdin.close()
-        yield pack.stdout
-    finally:
-        pack.stdout.close()
-        if pack.poll() is None:
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                pack.wait(30)
-            pack.kill()
-        pack.wait()
+    options = *factory_result.PACKING, "pack-objects", "--revs", "--stdout", "-q"
+    with tempfile.TemporaryFile() as complaints:
+        pack = subprocess.Popen(
+            _original_command(project, *options),
+            env=_ORIGINAL_ENV,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=complaints,
+        )
+        factory_sandbox.limit_memory(pack.pid)
+        try:
+            with contextlib.suppress(BrokenPipeError):
+                pack.stdin.write("".join(f"{item}\n" for item in objects).encode())
+                pack.stdin.close()
+            yield pack.stdout
+        finally:
+            pack.stdout.close()
+            if pack.poll() is None:
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    pack.wait(30)
+                pack.kill()
+            pack.wait()
+        complaints.seek(max(0, complaints.seek(0, os.SEEK_END) - 8192))
+        if pack.returncode and factory_sandbox.ran_out(complaints.read()):
+            raise AgentError("limit", limit="memory")
 
 
 @dataclass(frozen=True)
@@ -407,16 +414,20 @@ if base:
     if listed.wait() or sized.wait():
         sys.exit(1)
 else:
-    found = subprocess.run(git + ["status", "--porcelain", "-z", "--no-renames",
-                                  "--untracked-files=all"],
-                           check=True, stdout=subprocess.PIPE).stdout
-    for entry in found.split(b"\0")[:-1]:
-        try:
-            info = os.lstat(os.path.join(os.fsencode(clone), entry[3:]))
-        except OSError:  # deleted
-            continue
-        if stat.S_ISREG(info.st_mode):
-            add(info.st_size)
+    listed = subprocess.Popen(git + ["status", "--porcelain", "-z", "--no-renames",
+                                     "--untracked-files=all"], stdout=subprocess.PIPE)
+    rest = b""
+    while chunk := listed.stdout.read(65536):
+        *entries, rest = (rest + chunk).split(b"\0")
+        for entry in entries:
+            try:
+                info = os.lstat(os.path.join(os.fsencode(clone), entry[3:]))
+                size = info.st_size if stat.S_ISREG(info.st_mode) else 0
+            except OSError:  # deleted
+                size = 0
+            add(size)
+    if listed.wait():
+        sys.exit(1)
 """
 
 _STATUS_SCRIPT = r"""set -eu
@@ -425,11 +436,16 @@ g() {
   git -c core.hooksPath=/dev/null -c core.fsmonitor=false \
     -c user.name="oc-box agent" -c user.email=agent@agents.invalid "$@"
 }
-if [ "$2" = 1 ] && [ -n "$(g status --porcelain)" ]; then
+# To a file: a shell variable would hold the whole listing.
+listed=$(mktemp)
+trap 'rm -f "$listed"' EXIT
+g status --porcelain >"$listed"
+if [ "$2" = 1 ] && [ -s "$listed" ]; then
   g add -A
   g commit -q --no-verify -m "Factory: uncommitted agent work"
+  g status --porcelain >"$listed"
 fi
-[ -z "$(g status --porcelain)" ] || echo uncommitted
+[ ! -s "$listed" ] || echo uncommitted
 g rev-list --count "$1..HEAD"
 """
 # A throwaway index, so new files are counted and a running agent's own index is
@@ -1050,17 +1066,29 @@ class Agent:
         when the operation this belongs to began: a ``stop`` since then ends it.
         """
         stops = self._stops if stops is None else stops
+        # What runs with the helpers' environment is Git or one of our scripts, on
+        # what an agent may have written: it gets ``MEMORY_LIMIT``.
+        helper = spec.get("env") is _STEP_ENV
         with self._launching:
             self._check_stopped(stops)
             spec = self._spec(argv, **spec)
+            if helper:
+                spec["memory"] = factory_sandbox.MEMORY_LIMIT
+            unheard = subprocess.PIPE if helper else subprocess.DEVNULL
             process = factory_sandbox.spawn(
                 spec,
                 stdin=subprocess.DEVNULL if stdin is None else stdin,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT if tail else subprocess.DEVNULL,
+                stderr=subprocess.STDOUT if tail else unheard,
             )
             self._steps.add(process)
-        output, cut, failed = bytearray(), [], []
+        output, cut, failed, complaints = bytearray(), [], [], bytearray()
+
+        def listen():  # the end of what a helper wrote about failing
+            with process.stderr:
+                for chunk in iter(lambda: process.stderr.read1(4096), b""):
+                    complaints.extend(chunk)
+                    del complaints[:-8192]
 
         def drain():
             written = 0
@@ -1088,8 +1116,11 @@ class Agent:
                             output.clear()
                             process.terminate()
 
-        reader = threading.Thread(target=drain, daemon=True)
-        reader.start()
+        readers = [threading.Thread(target=drain, daemon=True)]
+        if process.stderr is not None:
+            readers.append(threading.Thread(target=listen, daemon=True))
+        for reader in readers:
+            reader.start()
         try:
             status = process.wait(timeout)
         except subprocess.TimeoutExpired:
@@ -1098,10 +1129,17 @@ class Agent:
             factory_sandbox.end(process)
             self._steps.discard(process)
             self._reap(spec["gid"])
-            reader.join(30)
+            for reader in readers:
+                reader.join(30)
         self._check_stopped(stops)
         if failed:
             raise failed[0]
+        if helper:
+            if status is None:
+                raise AgentError("limit", limit="time")
+            said = bytes(complaints) + bytes(output[-8192:])
+            if status and factory_sandbox.ran_out(said):
+                raise AgentError("limit", limit="memory")
         return status, bytes(output), bool(cut)
 
     def _check_opencode(self):
@@ -1869,6 +1907,7 @@ class Agent:
                 "core.hooksPath=/dev/null",
                 "-c",
                 "core.fsmonitor=false",
+                *factory_result.PACKING,
                 "bundle",
                 "create",
                 "-q",

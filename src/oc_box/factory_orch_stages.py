@@ -77,6 +77,8 @@ _REFUSALS = {
     "unsafe": "Unsafe path",
     "filesystem": "Files cannot be replaced safely",
     "busy": "Another apply is running",
+    "memory": "Git needed too much memory on your checkout",
+    "time": "Git took too long on your checkout",
     "failed": "Writing failed; nothing changed",
     "digest": "Not applied: the stored changes are not the ones shown",
     "repository": "This checkout cannot be changed here",

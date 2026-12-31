@@ -3356,6 +3356,11 @@ these limits, and the run says which:
      replaced count, and so do files an agent left uncommitted.  A
      builder over a limit waits for you like any failed one.
 
+Each Git and helper process that reads what agents wrote, in their
+sandboxes or on your checkout, may also use 2 GiB of memory and as long
+as its step allows.  One that needs more fails, and the run says which
+it was.
+
 Reading back and applying the largest results takes a few minutes and up
 to about 650 MiB of the workspace's memory.
 
@@ -9255,20 +9260,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7239
 Node: Commands13416
-Node: Options314658
-Node: Lifecycle and persistence424394
-Node: Distribution images428075
-Node: Sessions and recovery433734
-Node: Devices and host permissions441404
-Node: Resource reports443761
-Node: Configuration and environment446741
-Node: Files467932
-Node: Exit status478930
-Node: Examples480338
-Node: Troubleshooting482506
-Node: Installation and manuals498169
-Node: Authors and license508960
-Node: See also509567
+Node: Options314877
+Node: Lifecycle and persistence424613
+Node: Distribution images428294
+Node: Sessions and recovery433953
+Node: Devices and host permissions441623
+Node: Resource reports443980
+Node: Configuration and environment446960
+Node: Files468151
+Node: Exit status479149
+Node: Examples480557
+Node: Troubleshooting482725
+Node: Installation and manuals498388
+Node: Authors and license509179
+Node: See also509786
 
 End Tag Table
 

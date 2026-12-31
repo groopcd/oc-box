@@ -41,6 +41,12 @@ REFUSED_EXIT = 78
 SANDBOX_UID = 1000
 # Processes and threads of one launch, well below the container's own limit.
 PROCESS_LIMIT = 1024
+# The data each process may have that reads a repository: Git and helpers, inside a
+# sandbox or outside it. The largest honest use measured is under 800 MiB.
+MEMORY_LIMIT = 2 << 30
+_NO_MEMORY = re.compile(
+    rb"MemoryError|[Oo]ut of memory|[Cc]annot allocate|unable to create thread"
+)
 # With ``command_processes`` in a spec, a file that only the launcher can write:
 # bash reads it first (BASH_ENV), takes that lower process limit and, for the
 # commands of agents' shell tool, the variables of ``command_env``.
@@ -169,6 +175,52 @@ _RESOLVER = b"nameserver 127.0.0.1\n"
 # Tries while system files change underneath the sandbox being set up.
 _CHURN_ATTEMPTS = 5
 _START_TIMEOUT = 60
+
+
+class OverLimit(Exception):
+    """A helper needed more than it may have: ``limit`` is "memory" or "time"."""
+
+    def __init__(self, limit):
+        self.limit = limit
+        super().__init__(limit)
+
+
+def ran_out(complaints):
+    """Whether what a failed process wrote says that it was refused memory."""
+    return bool(_NO_MEMORY.search(complaints))
+
+
+def _data_limit(wanted, hard):
+    return wanted if hard == resource.RLIM_INFINITY else min(wanted, hard)
+
+
+def limit_memory(pid):
+    """Hold process ``pid``, and what it starts from now, to ``MEMORY_LIMIT``."""
+    with contextlib.suppress(ProcessLookupError):
+        hard = resource.prlimit(pid, resource.RLIMIT_DATA)[1]
+        limit = _data_limit(MEMORY_LIMIT, hard)
+        resource.prlimit(pid, resource.RLIMIT_DATA, (limit, limit))
+
+
+def bounded_run(argv, *, input, timeout, **options):
+    """``subprocess.run`` under ``limit_memory``, keeping the output only. Raises
+    ``OverLimit`` when it took too long or failed for want of memory."""
+    with subprocess.Popen(
+        argv,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        **options,
+    ) as process:
+        limit_memory(process.pid)
+        try:
+            output, complaints = process.communicate(input, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            raise OverLimit("time") from None
+    if process.returncode and ran_out(complaints[-8192:]):
+        raise OverLimit("memory")
+    return subprocess.CompletedProcess(argv, process.returncode, output)
 
 
 class Refused(Exception):
@@ -1410,6 +1462,9 @@ def enter(spec, report_fd):
     _run_first_process(spec, forwards, limits, api_fd, owner, launcher, report_fd, abi)
     with _step("setup", "command"):
         resource.setrlimit(resource.RLIMIT_NPROC, (command_limit, command_limit))
+        if wanted := spec.get("memory"):  # the command's own, and what it starts
+            data = _data_limit(wanted, resource.getrlimit(resource.RLIMIT_DATA)[1])
+            resource.setrlimit(resource.RLIMIT_DATA, (data, data))
         os.setsid()  # its own process group, apart from the launcher's
         _drop_capabilities()
     with _step("landlock"):

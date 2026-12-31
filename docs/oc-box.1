@@ -1048,6 +1048,8 @@ builders' commits over 256 MiB as Git data;
 .IP "\(bu" 2
 agents' commits that hold more than 512 MiB unpacked, more than 400,000 Git objects or more than 400,000 changes across their history, or any version of a file over 128 MiB. Versions they replaced count, and so do files an agent left uncommitted. A builder over a limit waits for you like any failed one.
 .PP
+Each Git and helper process that reads what agents wrote, in their sandboxes or on your checkout, may also use 2 GiB of memory and as long as its step allows. One that needs more fails, and the run says which it was.
+.PP
 Reading back and applying the largest results takes a few minutes and up to about 650 MiB of the workspace's memory.
 .PP
 \fBapply RUN_ID \-\-head HEAD_COMMIT\fR, with the head that \fBshow\fR prints, writes the result into your working tree. Nothing is staged or committed; new files appear as untracked. The workspace must be open.

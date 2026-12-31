@@ -23,6 +23,8 @@ UNPACKED_LIMIT = 4 * MAX_CONTENT
 OBJECT_LIMIT = 20 * MAX_ENTRIES
 FOLDER_LIMIT = 5 * MAX_ENTRIES  # changed folders in one listing
 HISTORY_LIMIT = 20 * MAX_ENTRIES  # files, and folders, listed over all commits
+# So that packing needs no more memory on a computer with many processors.
+PACKING = ("-c", "pack.threads=4", "-c", "pack.windowMemory=256m")
 
 
 def limits():
@@ -48,7 +50,7 @@ class Over(ValueError):
 # Refuses more than a result may hold before doing the work it would cost. Part of
 # the review script and of the stage scripts, which set ``command`` and ``env`` for
 # Git and fill ``limits``.
-BOUNDS_SCRIPT = r"""
+BOUNDS_SCRIPT = f"PACKING = {list(PACKING)!r}\n" + r"""
 import json, subprocess, sys, zlib
 
 limits, spent = {}, {"unpacked": 0, "objects": 0}
@@ -60,7 +62,8 @@ def name(token):
 
 def done(report):
     json.dump(report, sys.stdout)
-    sys.exit(0)
+    # A failure exits non-zero, so that a refused allocation is looked for.
+    sys.exit(isinstance(report, dict) and report.get("error") == "engine")
 
 
 def over(limit):
@@ -124,6 +127,7 @@ def walk_pack(data):
                 at += 1
             at += 1
         allow(size)
+        spent["unpacked"] += size  # inflated here and by Git, whatever it makes
         stream, inflated, first = zlib.decompressobj(), 0, b""
         piece = view[at : at + min(size + 128, 65536)]
         at += len(piece)
@@ -141,44 +145,84 @@ def walk_pack(data):
                 piece = view[at : at + 65536]
                 at += len(piece)
         at -= len(stream.unused_data)
-        if kind in (6, 7):  # what counts is the object it makes
-            size = made_by(first)
-            allow(size)
-        spent["unpacked"] += size
+        if kind in (6, 7):  # and the object a delta makes
+            made = made_by(first)
+            allow(made)
+            spent["unpacked"] += made
 
 
-def listed(files, folders, *arguments):
-    # What a raw -t -z listing of git arguments names, as (fields, path), read as
-    # it comes: one too long is refused at its first entries, not listed whole.
-    # Folders count too, as a few shared trees can stand for millions. The two
-    # names are those of the limits.
-    listing = subprocess.Popen(command + list(arguments), env=env,
-                               stdout=subprocess.PIPE)
-    found, seen, fields, rest = [], 0, None, b""
-    while chunk := listing.stdout.read(65536):
-        *tokens, rest = (rest + chunk).split(b"\0")
-        for token in tokens:
-            if fields is None:
-                token = token.lstrip(b"\n")
-                if token.startswith(b":"):
-                    fields = token.decode("ascii").lstrip(":").split()
-                continue
-            if set(fields[:2]) <= {"040000", "000000"}:
-                seen += 1
-            else:
-                found.append((fields, name(token)))
-            fields = None
-            if len(found) > limits[files] or seen > limits[folders]:
-                listing.kill()
-                over(files if len(found) > limits[files] else folders)
-    if listing.wait():
+reader = []
+
+
+def read(kind, oid):
+    # One Git process hands out the objects, one at a time.
+    if not reader:
+        reader.append(subprocess.Popen(command + ["cat-file", "--batch"], env=env,
+                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE))
+    git = reader[0]
+    git.stdin.write(oid.encode("ascii") + b"\n")
+    git.stdin.flush()
+    head = git.stdout.readline().split()
+    if len(head) != 3 or head[1] != kind:
         done({"error": "engine"})
+    data = git.stdout.read(int(head[2]))
+    if len(data) != int(head[2]) or git.stdout.read(1) != b"\n":
+        done({"error": "engine"})
+    return data
+
+
+def entries(tree):
+    # {name, a folder's with "/", which gives Git's order: (mode, object)}
+    if tree is None:
+        return {}
+    data, found, at, size = read(b"tree", tree), {}, 0, len(tree) // 2
+    while at < len(data):
+        space = data.index(b" ", at)
+        nul = data.index(b"\0", space)
+        mode = data[at:space]
+        at = nul + 1 + size
+        key = data[space + 1 : nul] + (b"/" if mode == b"40000" else b"")
+        found[key] = mode.decode("ascii").zfill(6), data[nul + 1 : at].hex()
     return found
 
 
-def differences(old, new):
-    return listed("files", "folders", "diff-tree", "-r", "-t", "-z",
-                  "--no-renames", "--no-abbrev", old, new)
+def differences(old, new, files="files", folders="folders", tally=None):
+    # What differs between two trees, as (fields, path) in the order and form of
+    # "diff-tree -r". Walked here, one tree at a time, because Git queues a whole
+    # recursive listing, however large, before it prints the first line. Folders
+    # count too, as a few shared trees can stand for millions. ``files`` and
+    # ``folders`` name the limits; ``tally`` counts over several listings.
+    tally = [0, 0] if tally is None else tally
+
+    def changed(a, b, prefix):
+        x, y = entries(a), entries(b)
+        for key in sorted(x.keys() | y.keys()):
+            if x.get(key) != y.get(key):
+                yield prefix + key, x.get(key), y.get(key)
+
+    found, within = [], [changed(old, new, b"")]
+    while within:
+        if (item := next(within[-1], None)) is None:
+            within.pop()
+            continue
+        path, before, after = item
+        if path.endswith(b"/"):
+            tally[1] += 1
+            if tally[1] > limits[folders]:
+                over(folders)
+            within.append(changed(before and before[1], after and after[1], path))
+            continue
+        tally[0] += 1
+        if tally[0] > limits[files]:
+            over(files)
+        none = "000000", "0" * len(new or old)
+        (was, first), (now, last) = before or none, after or none
+        if not before or not after:
+            status = "D" if before else "A"
+        else:
+            status = "T" if was[:2] != now[:2] else "M"
+        found.append(([was, now, first, last, status], name(path)))
+    return found
 """
 
 
@@ -367,7 +411,7 @@ import os, shutil
 
 base, object_format = sys.argv[1], sys.argv[2]
 limits.update(json.loads(sys.argv[3]))
-command = ["git", "--git-dir=repo.git", "-c", "core.hooksPath=/dev/null"]
+command = ["git", "--git-dir=repo.git", "-c", "core.hooksPath=/dev/null"] + PACKING
 env = None  # the sandbox's own
 
 
@@ -375,7 +419,7 @@ def git(*args):
     return subprocess.run(command + list(args), check=True, stdout=subprocess.PIPE).stdout
 
 
-def entries(found):
+def entries_of(found):
     kept = {(fields[1], fields[4], path) for fields, path in found}
     return sorted(kept, key=lambda item: item[2])
 
@@ -395,18 +439,28 @@ git(
     "fetch", "-q", "--no-tags", "./in.bundle", "HEAD:refs/factory/result",
 )
 head = git("rev-parse", "--verify", "refs/factory/result^{commit}").decode().strip()
-changes = entries(differences(base, head))  # bounded, before history is walked
 linear = subprocess.run(command + ["merge-base", "--is-ancestor", base, head])
 span = base + ".." + head
-log = ("log", "-m", "--raw", "-t", "-z", "--no-renames", "--no-abbrev",
-       "--format=", span)
+
+
+def tree_of(commit):
+    return read(b"commit", commit)[5 : 5 + len(commit)].decode("ascii")
+
+
+changes = entries_of(differences(tree_of(base), tree_of(head)))  # before history
+history, walked = [], [0, 0]
+for line in git("rev-list", "--parents", span).decode("ascii").splitlines():
+    commit, *parents = line.split()
+    for parent in parents or [None]:
+        history += differences(parent and tree_of(parent), tree_of(commit),
+                               "history", "history", walked)
 json.dump(
     {
         "head": head,
         "linear": linear.returncode == 0,
         "commits": int(git("rev-list", "--count", span)),
         "changes": changes,
-        "history": entries(listed("history", "history", *log)),
+        "history": entries_of(history),
     },
     sys.stdout,
 )

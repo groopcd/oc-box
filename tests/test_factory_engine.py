@@ -246,10 +246,14 @@ class CollectRefusalTests(unittest.TestCase):
         engine = factory_engine.Engine(None)
         sent = []
         engine.send = sent.append
-        for limit, detail in (("content", "over-content"), (None, "bundle")):
+        for code, limit, detail in (
+            ("bundle", "content", "over-content"),
+            ("bundle", None, "bundle"),
+            ("limit", "memory", "over-memory"),
+        ):
 
-            def collect(args, limit=limit):
-                raise factory_agent.AgentError("bundle", limit=limit)
+            def collect(args, code=code, limit=limit):
+                raise factory_agent.AgentError(code, limit=limit)
 
             engine._run(1, collect, {})
             self.assertEqual((sent[-1]["error"], sent[-1]["detail"]), ("artifact", detail))

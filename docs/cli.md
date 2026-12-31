@@ -3034,6 +3034,10 @@ limits, and the run says which:
   file over 128 MiB. Versions they replaced count, and so do files an agent left
   uncommitted. A builder over a limit waits for you like any failed one.
 
+Each Git and helper process that reads what agents wrote, in their sandboxes or on
+your checkout, may also use 2 GiB of memory and as long as its step allows. One
+that needs more fails, and the run says which it was.
+
 Reading back and applying the largest results takes a few minutes and up to about
 650 MiB of the workspace's memory.
 
