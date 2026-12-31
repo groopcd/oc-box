@@ -40,13 +40,13 @@ if __package__:
         MAX_CONTENT,
         MAX_ENTRIES,
         OBJECT as _OBJECT,
-        ResultError,
-        read_export,
+        WriteSet,
         blocked_reason,
         listed_flags,
         parents,
         section as _section,
         unsafe_path,
+        write_record,
     )
 else:
     import factory_agent
@@ -66,13 +66,13 @@ else:
         MAX_CONTENT,
         MAX_ENTRIES,
         OBJECT as _OBJECT,
-        ResultError,
-        read_export,
+        WriteSet,
         blocked_reason,
         listed_flags,
         parents,
         section as _section,
         unsafe_path,
+        write_record,
     )
 
 
@@ -168,6 +168,7 @@ _STREAM_LIMIT = 2 * MAX_CONTENT + _DIFF_LIMIT + 64 * 1024 * 1024
 _PAGE = 64 * 1024  # characters; below the 1 MiB protocol line however escaped
 _TAIL = 64 * 1024
 _NAMES_PAGE, _NAMES_BYTES = 500, 128 * 1024  # unrestored paths in one reply
+_EXPORT_CHUNK = 512 * 1024  # of the export in one reply, within a protocol line
 _STEP_TIMEOUT = 1800
 _WORK_TIMEOUT = 900  # each preparation or check
 _COMBINED, _SHOWN, _STATE = "combined.bundle", "combined.diff", "combined.json"
@@ -991,56 +992,53 @@ def _derive(engine, base, excludes=b""):
         yield state, changes, header
 
 
-def _export(project, base, changes):
-    """The result as data for the host, which verifies it against ``base``: the
-    new content, the commit and trees that prove what was there, and the old
-    content to show the difference with."""
-
-    def encoded(kind, data):
-        return [kind, base64.b64encode(data).decode("ascii")]
+def _export(project, base, changes, stream):
+    """Write the result to ``stream`` as data for the host, which verifies it
+    against ``base``: the new content, the commit and trees that prove what was
+    there, and the old content to show the difference with. ``changes`` reads
+    them one at a time, as ``_derive``'s does."""
 
     def stored(*args, data=None):
         found = _git(project, *args, data=data)
         return found.encode("utf-8", "surrogateescape")
 
-    folders = {folder for path, *_ in changes for folder in parents(path)}
+    folders = {
+        folder for path, *_ in changes(contents=False) for folder in parents(path)
+    }
     listed = _git(project, "ls-tree", "-d", "-r", "-z", "--full-tree", base)
     wanted = [_git(project, "rev-parse", "--verify", base + "^{tree}").strip()]
     for record in listed.split("\0"):
         fields, _, path = record.partition("\t")
         if record and path in folders:
             wanted.append(fields.split(" ")[2])
-    objects = [encoded("commit", stored("cat-file", "commit", base))]
+    commit = stored("cat-file", "commit", base)
     batch = stored(
         "cat-file", "--batch", data="".join(f"{o}\n" for o in wanted).encode()
     )
+    write_record(stream, ["oc-box-export", 2])
+    write_record(stream, ["object", "commit", len(commit)], commit)
     at = 0
     for _ in wanted:
         end = batch.index(b"\n", at)
         size = int(batch[at:end].split()[2])
-        objects.append(encoded("tree", batch[end + 1 : end + 1 + size]))
+        write_record(stream, ["object", "tree", size], batch[end + 1 : end + 1 + size])
         at = end + size + 2
     total, modified = 0, []
-    for path, old, new, _ in changes:
+    for path, old, new, _ in changes():
         if old and new:
             modified.append(path)
         if old and old[0] != "160000" and len(old[2]) <= FILE_SHOWN:
             total += len(old[2])
             if total <= MAX_CONTENT:
-                objects.append(encoded("blob", old[2]))
-    value = {
-        "version": 1,
-        "objects": objects,
-        "entries": [
-            [path, new[0], base64.b64encode(new[2]).decode("ascii")]
-            if new
-            else [path, None, None]
-            for path, _, new, _ in changes
-        ],
-        # A hint on which files to look at; the host does not ask Git.
-        "crlf": sorted(_converted(project, modified)) if modified else [],
-    }
-    return json.dumps(value, separators=(",", ":"))
+                write_record(stream, ["object", "blob", len(old[2])], old[2])
+        if new:
+            write_record(stream, ["entry", path, new[0], len(new[2])], new[2])
+        else:
+            write_record(stream, ["entry", path, None, None])
+    for path in sorted(_converted(project, modified)) if modified else []:
+        write_record(stream, ["crlf", path])
+    write_record(stream, ["end"])
+    stream.flush()
 
 
 # ---- the engine's handlers ---------------------------------------------------------------
@@ -1228,7 +1226,10 @@ def _describe(engine, args):
             )
             if reason or path in layouts:
                 blocked.append([shown, reason or "bare"])
-        engine.export = _export(project, base, list(changes()))
+        if engine.export is not None:
+            engine.export.close()
+        engine.export = tempfile.TemporaryFile(dir=engine.run_dir)
+        _export(project, base, changes, engine.export)
     _save(engine, _SHOWN, "".join(sections).encode("utf-8"))
     state = {**state, "described": True}
     _save(engine, _STATE, json.dumps(state).encode())
@@ -1247,14 +1248,21 @@ def _describe(engine, args):
 
 def _export_page(engine, args):
     """A part of what the last ``stage-describe`` prepared for the host."""
-    text = engine.export
-    if text is None:
+    stream = engine.export
+    if stream is None:
         raise StageError("artifact")
     start = args["offset"]
-    end = start + _PAGE
-    if end >= len(text):
+    stream.seek(start)
+    data = stream.read(_EXPORT_CHUNK)
+    end = start + len(data)
+    size = os.fstat(stream.fileno()).st_size
+    if end >= size:
         engine.export = None
-    return {"text": text[start:end], "next": end if end < len(text) else None}
+        stream.close()
+    return {
+        "data": base64.b64encode(data).decode("ascii"),
+        "next": end if end < size else None,
+    }
 
 
 def _checkout(engine, agent, mode, listed=None):
@@ -1595,15 +1603,24 @@ def _write_result(engine, args):
     _select(engine, args)
     base = args["base"]
     project = os.path.realpath(engine.project)
+    entries, modified = {}, []
     with _derive(engine, base) as (state, changes, _):
         if state["head"] != args["head"]:
             raise StageError("artifact")
-        changes = list(changes())
-    try:
-        exported = _export(project, base, changes).encode("utf-8")
-        writeset, _ = read_export(exported, base)
-    except ResultError:
-        raise StageError("artifact") from None
+        for path, old, new, _ in changes():
+            if old and new:
+                modified.append(path)
+            data = new[2] if new else b""
+            entries[path] = old and (old[0], old[1]), new and new[0], data
+    # What the host builds from the export, so the digest is the confirmed one.
+    listed = _git(project, "ls-tree", "-r", "-z", "--full-tree", base)
+    gitlinks = frozenset(
+        record.partition("\t")[2]
+        for record in listed.split("\0")
+        if record.startswith("160000 ")
+    )
+    crlf = frozenset(_converted(project, modified)) if modified else frozenset()
+    writeset = WriteSet(base, entries, gitlinks, crlf)
     try:
         filemode = _config(project, "core.filemode", "bool") != "false"
         crlf = line_endings(project, writeset, filemode=False)  # as the host asked

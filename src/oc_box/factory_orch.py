@@ -4415,17 +4415,17 @@ class Orchestrator:
             summary = _stored(described)
             if summary["head"] != run.head:
                 raise _Fail("artifact")
-            export = factory_orch_stages.exported(
+            with factory_orch_stages.exported(
                 lambda offset: _stored(
                     link.call("stage-export", {"offset": offset}, 600)
                 )
-            )
-            try:
-                changes, shown = self._host.verify(
-                    run.base, export, summary["flags"], protect
-                )
-            except factory_writeset.ResultError:
-                raise _Fail("artifact") from None
+            ) as export:
+                try:
+                    changes, shown = self._host.verify(
+                        run.base, export, summary["flags"], protect
+                    )
+                except factory_writeset.ResultError:
+                    raise _Fail("artifact") from None
             writeset, diff = (run.head, changes), shown["diff"]
             blocked = shown["blocked"] or summary.get("blocked")
             result = _stored_result(run, {**summary, **shown, "blocked": blocked})

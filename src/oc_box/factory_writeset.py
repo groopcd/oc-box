@@ -7,7 +7,6 @@ everything about the base commit is taken from Git objects this module hashes
 itself, starting at the commit ID the caller already holds.
 """
 
-import base64
 import contextlib
 import difflib
 import fnmatch
@@ -26,16 +25,21 @@ else:
     from factory_text import visible
 
 
-MAX_ENTRIES = 5000
-MAX_CONTENT = 32 * 1024 * 1024  # new file content in one result
+# Of one result. The content limit counts the changed files before the changes,
+# and apart from that after them.
+MAX_ENTRIES = 20000
+MAX_CONTENT = 128 * 1024 * 1024
 MODES = ("100644", "100755", "120000", "160000")
 _TREE = "40000"
 OBJECT = re.compile(r"[a-f0-9]{40}|[a-f0-9]{64}")
 _DEPTH_LIMIT = 64  # folders in one path
 _PATH_BYTES = 2048
 _NAME_BYTES = 255
-EXPORT_LIMIT = 150 * 1024 * 1024
 OBJECT_LIMIT = 64 * 1024 * 1024  # the commit and trees of one export
+# Both sides, the trees and a line for every entry and object.
+EXPORT_LIMIT = 2 * MAX_CONTENT + OBJECT_LIMIT + 64 * 1024 * 1024
+_EXPORT = ["oc-box-export", 2]  # the first record of an export
+_HEADER = 32 * 1024  # one record's line, a path of the longest kind escaped
 DIFF_LIMIT = 8 * 1024 * 1024
 FILE_SHOWN = 1024 * 1024  # larger files are summed up
 # Lines of the old side times lines of the new side that are still matched;
@@ -196,50 +200,92 @@ class _Base:
             oid = entry[1]
 
 
-def _decode(text):
-    if type(text) is not str:
-        raise ResultError("content")
-    return base64.b64decode(text, validate=True)
+# ---- the export -------------------------------------------------------------------
+# A record is a line of JSON and then, as they are, the bytes whose number ends it:
+# ``["object", kind, size]``, ``["entry", path, mode, size]`` (both None for a
+# deletion), ``["crlf", path]``, and ``["end"]`` last. Nothing has to hold the
+# whole of one.
+def write_record(stream, header, data=b""):
+    stream.write(json.dumps(header, separators=(",", ":")).encode("ascii") + b"\n")
+    stream.write(data)
 
 
-def read_export(data, base):
-    """``(write set, {path: old content})`` of an export, verified against
-    ``base``. Old content is there only where the export proved it."""
+def write_export(stream, objects, entries, crlf=()):
+    """``objects`` are ``(kind, content)``, ``entries`` ``(path, mode, content)``,
+    both None for a deletion. Each is read once and written at once."""
+    write_record(stream, _EXPORT)
+    for kind, content in objects:
+        write_record(stream, ["object", kind, len(content)], content)
+    for path, mode, content in entries:
+        size = None if mode is None else len(content)
+        write_record(stream, ["entry", path, mode, size], content or b"")
+    for path in crlf:
+        write_record(stream, ["crlf", path])
+    write_record(stream, ["end"])
+    stream.flush()
+
+
+def _header(stream):
+    line = stream.readline(_HEADER)
+    if not line.endswith(b"\n"):
+        raise ResultError("shape")
+    return json.loads(line)
+
+
+def _content(stream, size, room):
+    if type(size) is not int or not 0 <= size <= room:
+        raise ResultError("size")
+    data = stream.read(size)
+    if len(data) != size:
+        raise ResultError("shape")
+    return data
+
+
+def read_export(stream, base):
+    """``(write set, {path: old content})`` of an export read from ``stream``,
+    verified against ``base``. Old content is there only where the export proved
+    it."""
     try:
-        if len(data) > EXPORT_LIMIT or not OBJECT.fullmatch(base):
-            raise ResultError("size")
-        value = json.loads(data)
-        if set(value) != {"version", "objects", "entries", "crlf"}:
-            raise ResultError("shape")
-        if value["version"] != 1:
+        if not OBJECT.fullmatch(base) or _header(stream) != _EXPORT:
             raise ResultError("shape")
         algorithm = "sha1" if len(base) == 40 else "sha256"
-        objects, trees = {}, 0
-        for kind, encoded in value["objects"]:
-            if kind not in ("commit", "tree", "blob"):
-                raise ResultError("object")
-            content = _decode(encoded)
-            trees += len(content) if kind != "blob" else 0
-            oid = _object_id(algorithm, kind.encode(), content)
-            objects[oid] = kind, content
-        if trees > OBJECT_LIMIT:
-            raise ResultError("size")
+        objects, trees, shown = {}, 0, 0
+        items, crlf, total = [], set(), 0
+        while (head := _header(stream)) != ["end"]:
+            if head[0] == "object":
+                _, kind, size = head
+                if kind not in ("commit", "tree", "blob"):
+                    raise ResultError("object")
+                blob = kind == "blob"
+                room = MAX_CONTENT - shown if blob else OBJECT_LIMIT - trees
+                content = _content(stream, size, room)
+                shown, trees = shown + blob * size, trees + (not blob) * size
+                objects[_object_id(algorithm, kind.encode(), content)] = kind, content
+            elif head[0] == "entry":
+                _, path, mode, size = head
+                if len(items) >= MAX_ENTRIES:
+                    raise ResultError("entries")
+                content = b""
+                if mode is not None:
+                    if mode not in MODES:
+                        raise ResultError("mode")
+                    content = _content(stream, size, MAX_CONTENT - total)
+                    total += size
+                elif size is not None:
+                    raise ResultError("content")
+                items.append((path, mode, content))
+            elif head[0] == "crlf" and len(crlf) < MAX_ENTRIES:
+                _, path = head
+                crlf.add(path)
+            else:
+                raise ResultError("shape")
+        if stream.read(1) or not items:
+            raise ResultError("shape")
         proof = _Base(base, objects)
-        items = value["entries"]
-        if type(items) is not list or not 0 < len(items) <= MAX_ENTRIES:
-            raise ResultError("entries")
-        entries, before, gitlinks, total = {}, {}, set(), 0
-        for path, mode, encoded in items:
+        entries, before, gitlinks = {}, {}, set()
+        for path, mode, content in items:
             if type(path) is not str or not path or path in entries:
                 raise ResultError("path")
-            content = b""
-            if mode is not None:
-                if mode not in MODES:
-                    raise ResultError("mode")
-                content = _decode(encoded)
-                total += len(content)
-            elif encoded is not None:
-                raise ResultError("content")
             old = proof.lookup(path, gitlinks)
             if old is not None and old[0] not in MODES:
                 raise ResultError("mode")
@@ -250,18 +296,15 @@ def read_export(data, base):
             if old and old[1] in objects and objects[old[1]][0] == "blob":
                 before[path] = objects[old[1]][1]
             entries[path] = old, mode, content
-        if total > MAX_CONTENT:
-            raise ResultError("size")
         for path, (_, mode, _) in entries.items():
             if mode and any(entries.get(p, (0, None))[1] for p in parents(path)):
                 raise ResultError("file below a file")
-        crlf = frozenset(value["crlf"]) & entries.keys()
+        crlf = frozenset(crlf) & entries.keys()
     except ResultError:
         raise
     except (ValueError, TypeError, KeyError, IndexError, RecursionError):
         raise ResultError("shape") from None
-    writeset = WriteSet(base, entries, frozenset(gitlinks), crlf)
-    return writeset, before
+    return WriteSet(base, entries, frozenset(gitlinks), crlf), before
 
 
 # ---- what the user sees ---------------------------------------------------------------

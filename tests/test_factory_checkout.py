@@ -294,7 +294,14 @@ class CheckoutFixture(unittest.TestCase):
     def payload(self, *changes):
         """The engine's export of ``(path, data)`` writes, ``(path, None)``
         deletes and ``(path, data, mode)``."""
-        return stages._export(str(self.project), self.base, self.entries(*changes))
+        return self.exported(self.entries(*changes))
+
+    def exported(self, entries):
+        stream = io.BytesIO()
+        stages._export(
+            str(self.project), self.base, lambda contents=True: iter(entries), stream
+        )
+        return stream.getvalue()
 
     def entries(self, *changes):
         """``changes`` as the engine reads them back from a stored result."""
@@ -309,7 +316,7 @@ class CheckoutFixture(unittest.TestCase):
         return entries
 
     def writeset(self, payload):
-        return factory_writeset.read_export(payload.encode(), self.base)[0]
+        return factory_writeset.read_export(io.BytesIO(payload), self.base)[0]
 
     def everything(self):
         """One change of every supported kind."""
@@ -352,12 +359,13 @@ class CheckoutFixture(unittest.TestCase):
     def child(self, before):
         """A script for another process that applies the export on its stdin."""
         return (
-            "import os, signal, sys\n"
+            "import io, os, signal, sys\n"
             f"sys.path.insert(0, {SOURCE!r})\n"
             "from oc_box import factory_checkout as checkout, factory_writeset\n"
             f"{before}"
             "data = sys.stdin.buffer.read()\n"
-            f"writeset = factory_writeset.read_export(data, {self.base!r})[0]\n"
+            "stream = io.BytesIO(data)\n"
+            f"writeset = factory_writeset.read_export(stream, {self.base!r})[0]\n"
             f"folder = os.open({str(self.host)!r}, os.O_RDONLY | os.O_DIRECTORY)\n"
             "def run():\n"
             f"    return checkout.apply({str(self.project)!r}, writeset,\n"
@@ -377,7 +385,7 @@ class CheckoutFixture(unittest.TestCase):
         ) + ("try:\n    run()\nexcept KeyboardInterrupt:\n    print('interrupted')\n")
         return subprocess.run(
             [sys.executable, "-I", "-B", "-c", script],
-            input=payload.encode(),
+            input=payload,
             capture_output=True,
             timeout=120,
         )
@@ -518,7 +526,7 @@ class ApplyTests(CheckoutFixture):
         ):
             with self.subTest(path=path):
                 entry = path, None, ("100644", None, b"x"), None
-                payload = stages._export(str(self.project), self.base, [entry])
+                payload = self.exported([entry])
                 self.assert_refused(code, payload)
         self.assert_refused(
             "submodule", self.payload(("vendor", self.base.encode(), "160000"))
@@ -1235,7 +1243,7 @@ class HardeningTests(CheckoutFixture):
         )
         done = subprocess.run(
             [*namespace, sys.executable, "-I", "-B", "-c", script],
-            input=payload.encode(),
+            input=payload,
             capture_output=True,
             timeout=60,
         )
@@ -1268,12 +1276,11 @@ class HardeningTests(CheckoutFixture):
         payload = self.payload(("app.py", b"one\n2\n"), ("keep.txt", None))
         self.assert_refused("dirty", payload, ["app.py"])
 
-
     def test_line_endings_are_judged_the_same_read_in_pieces(self):
         # A CR that ends one piece and the LF that starts the next are a pair.
-        hashed = lambda data: hashlib.sha1(
-            b"blob %d\0" % len(data) + data
-        ).hexdigest()
+        def hashed(data):
+            return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
         with tempfile.TemporaryDirectory() as folder:
             root = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
             self.addCleanup(os.close, root)
@@ -1288,10 +1295,11 @@ class HardeningTests(CheckoutFixture):
                 Path(folder, "file").write_bytes(data)
                 info = os.stat("file", dir_fd=root)
                 for size in (1, 2, 3, 4, 64):
-                    with self.subTest(data=data, size=size), unittest.mock.patch.object(
-                        stages, "_CHUNK", size
+                    with (
+                        self.subTest(data=data, size=size),
+                        unittest.mock.patch.object(checkout, "_CHUNK", size),
                     ):
-                        found = stages._fingerprint(
+                        found = checkout._fingerprint(
                             root, "file", info, "sha1", crlf=True
                         )
                         self.assertEqual(found and found[1], expected)
@@ -1624,7 +1632,7 @@ class HostileWorkspaceTests(CheckoutFixture):
                 script = self.child(failure + cut) + "print(run())\n"
                 done = subprocess.run(
                     [sys.executable, "-I", "-B", "-c", script],
-                    input=payload.encode(),
+                    input=payload,
                     capture_output=True,
                     timeout=120,
                 )
@@ -1884,7 +1892,7 @@ class WorkspaceApplyTests(CheckoutFixture):
         ) + (f"checkout.apply_in_workspace({str(self.project)!r}, writeset)\n")
         done = subprocess.run(
             [sys.executable, "-I", "-B", "-c", before + script],
-            input=payload.encode(),
+            input=payload,
             capture_output=True,
             timeout=120,
         )
@@ -2020,7 +2028,7 @@ class MountTests(CheckoutFixture):
         )
         done = subprocess.run(
             ["unshare", "-Urm", sys.executable, "-I", "-B", "-c", script],
-            input=payload.encode(),
+            input=payload,
             capture_output=True,
             timeout=120,
         )
@@ -2416,7 +2424,7 @@ class DurabilityTests(CheckoutFixture):
         )
         done = subprocess.run(
             [sys.executable, "-I", "-B", "-c", script],
-            input=payload.encode(),
+            input=payload,
             capture_output=True,
             timeout=120,
         )
@@ -2456,10 +2464,14 @@ class AcknowledgedPathTests(CheckoutFixture):
             "mounts": [],
             "write_set": writeset.digest(endings),
         }
-        state = ({"head": self.base}, entries, None)
+
+        @contextlib.contextmanager
+        def derived(*_):
+            yield {"head": self.base}, lambda contents=True: iter(entries), None
+
         engine = SimpleNamespace(project=str(self.project))
         with unittest.mock.patch.object(stages, "_select"):
-            with unittest.mock.patch.object(stages, "_derive", return_value=state):
+            with unittest.mock.patch.object(stages, "_derive", derived):
                 return stages.HANDLERS["stage-write"](engine, args)
 
     def recover_there(self):
@@ -2494,7 +2506,7 @@ class AcknowledgedPathTests(CheckoutFixture):
         )
         done = subprocess.run(
             [sys.executable, "-I", "-B", "-c", script],
-            input=payload.encode(),
+            input=payload,
             capture_output=True,
             timeout=120,
         )
@@ -2549,7 +2561,7 @@ class AcknowledgedPathTests(CheckoutFixture):
         )
         done = subprocess.run(
             [sys.executable, "-I", "-B", "-c", script],
-            input=payload.encode(),
+            input=payload,
             capture_output=True,
             timeout=120,
         )
@@ -2591,7 +2603,7 @@ class AcknowledgedPathTests(CheckoutFixture):
         )
         done = subprocess.run(
             [sys.executable, "-I", "-B", "-c", script],
-            input=payload.encode(),
+            input=payload,
             capture_output=True,
             timeout=120,
         )
@@ -2696,6 +2708,24 @@ class NamedAfterRecoveryTests(CheckoutFixture):
         self.assertEqual(
             raised.exception.paths, ["aaa.txt", "app.py", "keep.txt", "pair/one"]
         )
+
+
+class LimitTests(CheckoutFixture):
+    """As many files and as much content as a result may hold."""
+
+    def test_a_result_past_the_old_limits_is_verified_and_applied(self):
+        big = os.urandom(33 * 1024 * 1024)
+        new = [("big.bin", big)]
+        new += [(f"many/{number:04d}.txt", b"x\n") for number in range(5000)]
+        entries = [(path, None, ("100644", None, data), None) for path, data in new]
+        payload = self.exported(entries)  # all new, so Git is not asked of each
+        writeset = self.writeset(payload)
+        self.assertEqual(len(writeset.entries), 5001)
+        with unittest.mock.patch.object(os, "fsync"):  # not what this is about
+            self.assertEqual(self.apply(payload)["state"], "applied")
+        self.assertEqual((self.project / "big.bin").read_bytes(), big)
+        self.assertEqual(len(os.listdir(self.project / "many")), 5000)
+        self.assert_no_leftovers()
 
 
 if __name__ == "__main__":

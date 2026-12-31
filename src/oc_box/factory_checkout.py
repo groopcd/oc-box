@@ -55,7 +55,8 @@ else:
     )
 
 
-_JOURNAL_LIMIT = 16 * 1024 * 1024
+_JOURNAL_LIMIT = 64 * 1024 * 1024  # holds MAX_ENTRIES with long paths
+_CHUNK = 1 << 20
 _FILE_LIMIT = 4 * 1024 * 1024 * 1024  # larger ones are not read to compare
 # Labels and signatures the kernel makes itself: right to lose with new content.
 # Any other ``security.*`` attribute may be an access rule.
@@ -271,23 +272,49 @@ def _file_digest(handle, algorithm, crlf):
     if not stat.S_ISREG(current.st_mode) or current.st_size > _FILE_LIMIT:
         return None
     if crlf:
-        data = handle.read(2 * MAX_CONTENT + 1)
-        if len(data) > 2 * MAX_CONTENT or data.count(b"\n") != data.count(b"\r\n"):
+        if not _hash_as_lf(handle, hasher, algorithm):
             return None
-        data = data.replace(b"\r\n", b"\n")
-        if algorithm:
-            hasher.update(b"blob %d\0" % len(data))
-        hasher.update(data)
     else:
         if algorithm:
             hasher.update(b"blob %d\0" % current.st_size)
         left = current.st_size
-        while left and (chunk := handle.read(min(left, 1 << 20))):
+        while left and (chunk := handle.read(min(left, _CHUNK))):
             hasher.update(chunk)
             left -= len(chunk)
         if left or handle.read(1):  # it changes while read
             return None
     return "100755" if current.st_mode & 0o100 else "100644", hasher.hexdigest()
+
+
+def _without_cr(handle):
+    """The file's pieces with CRLF made LF, and each piece's LFs that had none."""
+    carried = b""
+    handle.seek(0)
+    while chunk := handle.read(_CHUNK):
+        chunk = carried + chunk
+        carried = b"\r" if chunk.endswith(b"\r") else b""
+        chunk = chunk[: len(chunk) - len(carried)]
+        bare = chunk.count(b"\n") - chunk.count(b"\r\n")
+        yield chunk.replace(b"\r\n", b"\n"), bare
+    yield carried, 0
+
+
+def _hash_as_lf(handle, hasher, algorithm):
+    """Hash the content as with LF line endings. False unless every line ends in
+    CRLF. A blob ID starts with the length, so that is counted first."""
+    length = 0
+    for piece, bare in _without_cr(handle):
+        length += len(piece)
+        if bare or length > 2 * MAX_CONTENT:
+            return False
+    if algorithm:
+        hasher.update(b"blob %d\0" % length)
+    for piece, bare in _without_cr(handle):
+        length -= len(piece)
+        if bare:
+            return False
+        hasher.update(piece)
+    return not length  # it changed in between
 
 
 def _converts(data):
@@ -1514,8 +1541,7 @@ def _write(root_fd, git_fd, base, journal, plan, kept, note, made, moved):
                     raise ApplyError("untracked", [path]) from None
                 except ApplyError as error:
                     raise ApplyError(error.code, [path]) from None
-                os.fsync(folder)
-        _sync(root_fd, git_fd, journal)
+        _sync(root_fd, git_fd, journal)  # every folder, before success
         _require_base(git_fd, base)
         nothing_changed()
         if changed := list(not_written()):
@@ -1903,7 +1929,6 @@ def _write_named(root_fd, git_fd, base, record, plan, moved, git=None):
                     )
                 except FileExistsError:
                     raise ApplyError("untracked", [op["path"]]) from None
-                os.fsync(folder)
         _sync(root_fd, git_fd, record)
         _require_base(git_fd, base, git)
         nothing_changed()

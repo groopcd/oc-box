@@ -105,7 +105,7 @@ NOTES_PER_AGENT = 10
 NOTES_PER_RUN = 40
 CHANGES = 20
 FILES = 200
-MAX_UNRESTORED = 20000  # paths a recovery can name; a result has at most 5000
+MAX_UNRESTORED = 40000  # paths a recovery can name; a result has at most 20,000
 # Those names are shown whole, as each may have to be restored: a path with the
 # most escapes fits, and a view holds what fits in a page.
 UNRESTORED_BYTES, UNRESTORED_PAGE_BYTES = 16 * 1024, 64 * 1024

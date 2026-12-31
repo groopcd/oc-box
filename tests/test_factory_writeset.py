@@ -1,6 +1,6 @@
 import base64
 import hashlib
-import json
+import io
 import os
 import random
 import shutil
@@ -20,6 +20,35 @@ def b64(data):
 
 def object_id(kind, data, algorithm="sha1"):
     return hashlib.new(algorithm, b"%s %d\0" % (kind, len(data)) + data).hexdigest()
+
+
+def records(value):
+    """The export a document like this stands for, one record after another."""
+    stream = io.BytesIO()
+
+    def record(header, data=b""):
+        writesets.write_record(stream, header, data)
+
+    record(["oc-box-export", value.pop("version")])
+    for kind, encoded in value.pop("objects"):
+        data = base64.b64decode(encoded)
+        record(["object", kind, len(data)], data)
+    for path, mode, encoded in value.pop("entries"):
+        if encoded == "!!":  # less content than the record says
+            record(["entry", path, mode, 5], b"!!")
+        else:
+            data = b"" if encoded is None else base64.b64decode(encoded)
+            record(["entry", path, mode, None if encoded is None else len(data)], data)
+    for path in value.pop("crlf"):
+        record(["crlf", path])
+    for name, other in value.items():  # nothing else is a record
+        record([name, other])
+    record(["end"])
+    return stream.getvalue()
+
+
+def read(data, base):
+    return writesets.read_export(io.BytesIO(data), base)
 
 
 class Repository:
@@ -58,7 +87,7 @@ class Repository:
 
     def export(self, wanted, /, **changes):
         value = {
-            "version": 1,
+            "version": 2,
             "objects": self.objects,
             "entries": [
                 [path, None, None]
@@ -71,7 +100,7 @@ class Repository:
             "crlf": [],
             **changes,
         }
-        return json.dumps(value).encode()
+        return records(value)
 
 
 FILES = {
@@ -90,7 +119,7 @@ class ReadExportTests(unittest.TestCase):
                 "vendor": ("160000", b"1" * (40, 64)[algorithm != "sha1"]),
             }
             repository = Repository(files, algorithm)
-            writeset, before = writesets.read_export(
+            writeset, before = read(
                 repository.export(
                     [
                         ("app.py", b"value = 2\n"),
@@ -119,7 +148,7 @@ class ReadExportTests(unittest.TestCase):
 
     def refused(self, data, base):
         with self.assertRaises(writesets.ResultError):
-            writesets.read_export(data, base)
+            read(data, base)
 
     def test_an_object_that_is_not_the_one_named_is_not_the_one_named(self):
         repository = Repository(FILES)
@@ -132,7 +161,7 @@ class ReadExportTests(unittest.TestCase):
             forged[number] = [kind, b64(base64.b64decode(encoded) + b"x")]
             data = repository.export(entries, objects=forged)
             try:
-                writeset, before = writesets.read_export(data, repository.base)
+                writeset, before = read(data, repository.base)
             except writesets.ResultError:
                 continue
             # Only an object the proof did not need can be altered, and then it
@@ -151,15 +180,11 @@ class ReadExportTests(unittest.TestCase):
         repository = Repository(FILES)
         good = [("app.py", b"value = 2\n")]
         self.assertEqual(
-            len(
-                writesets.read_export(repository.export(good), repository.base)[
-                    0
-                ].entries
-            ),
+            len(read(repository.export(good), repository.base)[0].entries),
             1,
         )
         for changes in (
-            {"version": 2},
+            {"version": 1},
             {"entries": []},
             {"entries": [["app.py", "100644", b64(b"2")]] * 2},
             {"entries": [["app.py", "100600", ""]]},
@@ -176,7 +201,15 @@ class ReadExportTests(unittest.TestCase):
         ):
             with self.subTest(changes=changes):
                 self.refused(repository.export(good, **changes), repository.base)
-        for data in (b"", b"[]", b"[" * 100000, b'{"version": 1}'):
+        whole = repository.export(good)
+        for data in (
+            b"",
+            b"[]",
+            b"[" * 100000,
+            b'{"version": 1}',
+            whole[: -len(b'["end"]\n')],  # cut off
+            whole + b"x",
+        ):
             self.refused(data, repository.base)
         self.refused(repository.export(good), "HEAD")
         with unittest.mock.patch.object(writesets, "MAX_CONTENT", 3):
@@ -186,9 +219,7 @@ class ReadExportTests(unittest.TestCase):
 class DescribeTests(unittest.TestCase):
     def describe(self, entries, files=FILES, **options):
         repository = Repository(files)
-        writeset, before = writesets.read_export(
-            repository.export(entries), repository.base
-        )
+        writeset, before = read(repository.export(entries), repository.base)
         return writesets.describe(writeset, before, **options)
 
     def test_files_flags_and_the_diff_come_from_the_content(self):

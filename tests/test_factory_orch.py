@@ -41,7 +41,8 @@ DIFF = "diff --git a/a b/a\n+one\n"
 
 def exported(diff=DIFF):
     """What the fake engine exports; the fake host shows it as it is."""
-    return {"text": json.dumps({"diff": diff, "blocked": []}), "next": None}
+    data = json.dumps({"diff": diff, "blocked": []}).encode()
+    return {"data": base64.b64encode(data).decode("ascii"), "next": None}
 
 
 def written(base):
@@ -321,7 +322,7 @@ class Host:
         return contextlib.nullcontext()
 
     def verify(self, base, export, reported, protect=()):
-        return written(base), json.loads(export)
+        return written(base), json.load(export)
 
     def unprotected(self):
         return self.lacking
@@ -7828,7 +7829,12 @@ class WindowClosedTests(StoredResultsCase):
         run_id = self.ready()
         self.outcomes = [("uncertain", "uncertain")]
         self.call(
-            "orch_apply", run_id=run_id, head=HEAD, ack_flags=False, ack_findings=False
+            "orch_apply",
+            run_id=run_id,
+            head=HEAD,
+            write_set=self.write_set(run_id),
+            ack_flags=False,
+            ack_findings=False,
         )
         self.in_state(run_id, "uncertain")
         command = f"oc-box factory recover {run_id}"

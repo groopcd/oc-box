@@ -366,10 +366,10 @@ class SeamFixture(unittest.TestCase):
         ctx = Context(engine, base)
         summary = ctx.engine("stage-describe", {"base": base, "head": head}, 60)
         self.assertEqual(summary["head"], head)
-        export = stages.exported(
+        with stages.exported(
             lambda offset: ctx.engine("stage-export", {"offset": offset}, 60)
-        )
-        self.assertIsNotNone(ctx.verify(summary, export))
+        ) as export:
+            self.assertIsNotNone(ctx.verify(summary, export))
         ctx.head = head
         ctx.write()
 

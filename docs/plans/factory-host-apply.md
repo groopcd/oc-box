@@ -48,15 +48,21 @@ The engine no longer writes the checkout for an apply (`stage-apply` and
 
 ## Reading and verifying the result
 
-`stage-export` pages one JSON document prepared by the preceding
-`stage-describe`:
+`stage-export` pages, in base64, a file the preceding `stage-describe` wrote.
+It is a list of records, each a line of JSON followed, as they are, by the bytes
+whose number ends the line, so that neither side holds the whole of it:
 
-```json
-{"version": 1,
- "objects": [["commit", "<base64>"], ["tree", "<base64>"], ["blob", "<base64>"]],
- "entries": [["path", "100644", "<base64 new content>"], ["gone", null, null]],
- "crlf": ["path"]}
+```text
+["oc-box-export", 2]
+["object", "commit" | "tree" | "blob", SIZE]   then SIZE bytes
+["entry", PATH, "100644", SIZE]                then SIZE bytes of new content
+["entry", PATH, null, null]                    a deletion
+["crlf", PATH]
+["end"]
 ```
+
+The host writes the pages into a private temporary file and reads it record by
+record, keeping the new content.
 
 - The host computes each object's ID itself (`<type> <size>\0<content>`, SHA-1
   or SHA-256 as the base commit's length says) and never takes a label.
@@ -64,11 +70,12 @@ The engine no longer writes the checkout for an apply (`stage-apply` and
   subtrees. The old mode and object ID of every path come from that walk, never
   from the engine. A missing tree is an error. (A Merkle proof: without a hash
   second preimage the container cannot claim other old content.)
-- Old blobs (up to 1 MiB each, 32 MiB in all) are only for the diff; one is used
-  only under the ID the walk proved.
-- Limits: 5000 entries, 32 MiB new content, 150 MiB export, path depth and
-  length as before. A no-change entry, duplicate path or file-below-file is
-  refused.
+- Old blobs (up to 1 MiB each, 128 MiB in all) are only for the diff; one is
+  used only under the ID the walk proved.
+- Limits: 20,000 entries, 128 MiB new content (and apart from that of old), path
+  depth and length as before. A no-change entry, duplicate path or
+  file-below-file is refused. The coordinator keeps the new content of each
+  result it can still apply in memory.
 - Blocked, as before and now on the host: unsafe paths (`.git` in any spelling,
   control and format characters, `..`), submodules and `.gitmodules`, links that
   leave the tree, folders Git would read as a repository, and `.oc-box-id` at
@@ -269,8 +276,8 @@ behind a warning that must be acknowledged.
   `ack_unprotected`. It is not stored with the result. The probe of the apply
   request chooses the writer, and nothing switches afterwards: a refusal or a
   failure of either writer is never tried the other way.
-- The engine's `stage-write` rebuilds the export from the stored result and
-  writes only if its digest, with the CRLF paths, is the confirmed one. That
+- The engine's `stage-write` builds the same write set from the stored result
+  and writes only if its digest, with the CRLF paths, is the confirmed one. That
   guards against mistakes, not against a hostile workspace, which runs this code.
 - What is lost: the host no longer ensures that only the changes shown are
   written, and takes the workspace's word that they were.

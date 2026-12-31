@@ -11,6 +11,7 @@ import functools
 import hashlib
 import json
 import re
+import tempfile
 
 if __package__:
     from . import factory_checkout, factory_relay, factory_writeset
@@ -160,24 +161,30 @@ def _extra(ctx, name, *args):
         method(*args)
 
 
+@contextlib.contextmanager
 def exported(page):
-    """The engine's export, read part by part; ``page(offset)`` gets one."""
-    parts, offset, size = [], 0, 0
-    while offset is not None:
-        reply = page(offset)
-        text, after = reply.get("text"), reply.get("next")
-        if not isinstance(text, str):
-            break
-        size += len(text)
-        if size > factory_writeset.EXPORT_LIMIT or not (
-            after is None or text and type(after) is int and after > offset
-        ):
-            break
-        parts.append(text)
-        offset = after
-    else:
-        return "".join(parts).encode("utf-8", "replace")
-    return b""  # no result can be verified from it
+    """The engine's export, read part by part into a private file, which is left
+    empty where the parts do not make one. ``page(offset)`` gets a part."""
+    with tempfile.TemporaryFile() as stream:
+        offset = 0
+        while offset is not None:
+            reply = page(offset)
+            data, after = reply.get("data"), reply.get("next")
+            try:
+                part = base64.b64decode(data, validate=True)
+            except (TypeError, ValueError):
+                break
+            if stream.tell() + len(part) > factory_writeset.EXPORT_LIMIT or not (
+                after is None or part and type(after) is int and after > offset
+            ):
+                break
+            stream.write(part)
+            offset = after
+        if offset is not None:  # no result can be verified from it
+            stream.seek(0)
+            stream.truncate()
+        stream.seek(0)
+        yield stream
 
 
 def _path(text, *, shown=True):
@@ -276,9 +283,11 @@ def _checked(ctx, result, carried=None):
     protect = getattr(ctx, "protect", [])
     summary = _call(ctx, "stage-describe", {"base": ctx.base, **_protecting(protect)})
     head = summary["head"]
-    export = exported(lambda offset: _call(ctx, "stage-export", {"offset": offset}))
-    # What is shown and can be applied is what the host read for itself.
-    shown = ctx.verify(summary, export)
+    with exported(
+        lambda offset: _call(ctx, "stage-export", {"offset": offset})
+    ) as export:
+        # What is shown and can be applied is what the host read for itself.
+        shown = ctx.verify(summary, export)
     if shown is None:
         raise _End(Outcome("failed", "artifact"))
     diff = shown["diff"]
