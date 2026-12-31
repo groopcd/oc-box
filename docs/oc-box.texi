@@ -58,7 +58,7 @@ oc-box share PATH [--project PATH | --workspace ID] [--acknowledge-risk]
 oc-box attach PATH --session ID [--project PATH | --workspace ID] [--text TEXT] [--send] [--acknowledge-risk]
 oc-box attach --broker --session ID [--project PATH | --workspace ID]
 oc-box preferences [--project PATH | --workspace ID] [--host-drop on|off] [--host-clipboard on|off] [--host-clipboard-symlinks on|off] [--host-file-open on|off] [--host-file-open-podman-args on|off] [--host-file-open-strict on|off] [--image-preview on|off] [--live-history-sync on|off] [--live-history-sync-sidebar on|off] [--features-sidebar on|off] [--factory on|off] [--factory-alerts on|off] [--factory-local-limits N|off] [--startup-logo ascii|graphics] [--json | --table]
-oc-box purge [--project PATH | --workspace ID] [--delete-sessions | --all] [-y]
+oc-box purge [--project PATH | --workspace ID] [--delete-sessions | --all | --discard-unsynced] [-y]
 oc-box purge --workspace ID --discard-guarded
 oc-box purge --cleanup
 oc-box list
@@ -411,7 +411,7 @@ V2 archives remain independent top-level host conversations. Parent and fork pro
 
 A host conversation that @code{oc-box} has no verified record of, because the record was lost or a write was cut off, is replaced only if nothing in it would be lost: its title starts with @code{[oc-box } and every message in it is also in the workspace copy. Otherwise, for example when it was continued on the host, it is left as it is, the other sessions still synchronize and the command names it. To keep its messages, first save them on the host with @code{opencode session export ID > ID.json} (OpenCode 1.x: @code{opencode export ID > ID.json}), then delete it with @code{opencode session delete ID} and sync again. A conversation that cannot be checked is left the same way: sync again, and if it keeps failing, look at it on the host and delete it there if you do not need it. While @code{oc-box} is recovering after a disconnect, a copy that cannot be checked stops that pass. Background sync never replaces such a copy; the sync at exit decides. On OpenCode 1.x, if the host copy could not be read, new messages may already have been added to it; its old title and text are kept.
 
-A conversation @code{oc-box} did record is left alone too once its host copy holds a message written on the host, for example because you continued it there. Sync and background sync keep the copy, sync names it, and it stops following the workspace until you save it if you need it, delete it and sync again. Until then @code{purge} without @code{--delete-sessions} or @code{--all} refuses, since it would discard what the workspace added. Messages you remove in the workspace are still removed from the copy. Other changes made on the host, such as a new title, are overwritten. @code{purge --delete-sessions} and @code{--all} keep a continued copy too.
+A conversation @code{oc-box} did record is left alone too once its host copy holds a message written on the host, for example because you continued it there. Sync and background sync keep the copy, sync names it, and it stops following the workspace until you save it if you need it, delete it and sync again. Until then @code{purge} without @code{--delete-sessions}, @code{--all} or @code{--discard-unsynced} refuses, since it would discard what the workspace added. Messages you remove in the workspace are still removed from the copy. Other changes made on the host, such as a new title, are overwritten. @code{purge --delete-sessions} and @code{--all} keep a continued copy too.
 
 Treat generated host conversations as archive mirrors, not bidirectional working copies. Do not edit them or create native children while sync runs: the child preflight and replacement are not an atomic transaction with unrelated host clients.
 
@@ -1480,9 +1480,24 @@ Remove this workspace's labeled containers, owned volumes, owned networks, resum
 
 Default purge retains project files and host archive conversations. Host archives hold main conversations only, so subagent transcripts are deleted with the private volume. It attempts a final history sync while the project and container exist. If that sync fails, the private volume is retained for recovery.
 
-If the container is missing but the private volume remains, for example after @code{podman system prune}, plain purge refuses and deletes nothing: run @code{oc-box sync}, which recreates the container, then purge again. A workspace whose first setup never created a container holds no conversations and is removed.
+Plain purge never deletes a private volume whose conversations it could not copy to the host, unless you pass @code{--discard-unsynced}. It refuses, deletes nothing and names the remedy when:
 
-There is no final sync if the project directory is not there (deleted, moved or on a drive that is not mounted). There is also none if the container is missing and @code{oc-box} no longer recognises the directory as this workspace's: it belongs to another workspace, its @code{.oc-box-id} is gone or unreadable, or its identity changed. Purge then deletes the private volume, keeps only the conversations already on the host and says so. If the directory is still this workspace's, reconnect it with @code{oc-box repair --project PATH} and run @code{oc-box sync} before purging.
+@itemize @bullet
+@item
+the container is missing, for example after @code{podman system prune}: run @code{oc-box sync}, which recreates it, then purge again;
+@item
+the container is missing and @code{oc-box} no longer recognises the directory as this workspace's, because its @code{.oc-box-id} is gone or unreadable or its identity changed: run @code{oc-box repair}, then @code{oc-box sync}, then purge again;
+@item
+the project directory is not there (deleted, moved or on a drive that is not mounted): put it back first;
+@item
+the container is missing and the directory now belongs to another workspace: it cannot be recreated;
+@item
+the final sync fails.
+@end itemize
+
+Only conversations that sync covers are protected this way: those of the project folder and, on 2.x, of its git repository. A conversation started in an unrelated folder inside the workspace is never copied to the host and is deleted with the private volume.
+
+A workspace whose first setup never created a container holds no conversations and is removed without the option. So is an unfinished restore: it can never be started, nothing is synced from it, and the backup you restored from remains the source of its conversations.
 
 For a **standalone** workspace, conversations, configuration, and authentication live only in the container's private home volume and are not mirrored to host OpenCode: purge skips host history sync and permanently deletes that container-local state while retaining host project files (unless @code{--all} is given). Back up a standalone workspace with @code{oc-box backup} before purging it if you want to preserve its conversations, configuration, or auth.
 
@@ -2710,6 +2725,10 @@ Purge-only. Remove environment resources, host session copies that hold only wha
 @section -y, --yes
 
 Skip purge's ID-prefix confirmation. Purge-only; it does not answer OpenCode questions or bypass permissions on other commands. Example: @code{oc-box purge --workspace WORKSPACE_ID --all --yes}.
+
+@section --discard-unsynced
+
+Purge-only, without @code{--delete-sessions} or @code{--all}. Remove the workspace even though its conversations cannot be copied to the host first: the container or project directory is missing or unrecognised, or the final sync fails. A final sync is still attempted when one is possible. What is not already on the host is permanently lost; host copies and project files are kept. It does not apply to runtime-guarded workspaces. See [purge](#purge).
 
 @section --discard-guarded
 

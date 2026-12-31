@@ -997,7 +997,7 @@ class WorkspaceTests(unittest.TestCase):
     def test_purge_without_a_container_says_no_sync_ran_when_none_could(self):
         cases = {
             "no private volume": lambda: 1,
-            "project folder deleted": lambda: shutil.rmtree(self.project) or 0,
+            "never set up, folder deleted": lambda: shutil.rmtree(self.project) or 0,
         }
         for name, prepare in cases.items():
             with self.subTest(name=name):
@@ -1034,6 +1034,206 @@ class WorkspaceTests(unittest.TestCase):
                 with self.assertRaisesRegex(box.BoxError, "nothing was deleted"):
                     self.purge_without_container(volume=0)
                 self.remove.assert_not_called()
+
+    def block_the_final_sync(self):
+        """Each way a used workspace can end up unable to sync before purge."""
+        marker = self.project / box.MARKER
+
+        def replaced():
+            self.project.rename(self.root / "old")
+            self.project.mkdir()
+            shutil.copy(self.root / "old" / box.MARKER, marker)
+
+        return {
+            "marker removed": (marker.unlink, "oc-box repair --workspace"),
+            "marker hardlinked": (
+                lambda: os.link(marker, self.root / "copy"),
+                "oc-box repair --workspace",
+            ),
+            "folder replaced": (replaced, "oc-box repair --workspace"),
+            "folder moved": (
+                lambda: self.project.rename(self.root / "moved"),
+                "missing or has moved",
+            ),
+            "another workspace's marker": (
+                lambda: marker.write_text("f" * 32 + "\n"),
+                "belongs to another workspace",
+            ),
+        }
+
+    def fresh_workspace(self):
+        for name in ("old", "moved", "copy", "state", "project with spaces"):
+            target = self.root / name
+            if target.is_dir():
+                shutil.rmtree(target)
+            else:
+                target.unlink(missing_ok=True)
+        self.project.mkdir()
+        self.path, self.data = box.create_workspace(self.project, "tumbleweed")
+        self.record(ready=True)
+
+    def test_purge_refuses_whenever_it_cannot_sync_and_says_what_to_do(self):
+        for name in self.block_the_final_sync():
+            with self.subTest(name=name):
+                self.fresh_workspace()
+                prepare, advice = self.block_the_final_sync()[name]
+                prepare()
+                with self.assertRaises(box.BoxError) as refused:
+                    self.purge_without_container(volume=0)
+                message = str(refused.exception)
+                self.assertIn("nothing was deleted", message)
+                self.assertIn(advice, message)
+                self.assertIn("--discard-unsynced", message)
+                self.remove.assert_not_called()
+                self.assertTrue(self.path.exists())
+
+    def test_purge_discards_unsynced_conversations_only_when_asked(self):
+        for name in self.block_the_final_sync():
+            with self.subTest(name=name):
+                self.fresh_workspace()
+                self.block_the_final_sync()[name][0]()
+                output = self.purge_without_container(volume=0, discard_unsynced=True)
+                self.remove.assert_called_once()
+                self.assertIn("There was no final history sync", output)
+
+    def purge_with_container(self, sync, **options):
+        args = argparse.Namespace(
+            yes=True, all=False, delete_sessions=False, discard_unsynced=False
+        )
+        for name, value in options.items():
+            setattr(args, name, value)
+        output, errors = io.StringIO(), io.StringIO()
+        with (
+            patch.object(
+                box, "inspect_owned", return_value={"State": {"Running": True}}
+            ),
+            patch.object(box, "sync_sessions", side_effect=sync) as synced,
+            patch.object(box, "podman", return_value=self.completed(0)),
+            patch.object(box, "stop_container"),
+            patch.object(box, "remove_resources") as remove,
+            contextlib.redirect_stdout(output),
+            contextlib.redirect_stderr(errors),
+        ):
+            try:
+                box.purge(self.path, self.data, args)
+            finally:
+                self.remove, self.synced = remove, synced
+                self.output = output.getvalue() + errors.getvalue()
+        return self.output
+
+    def test_purge_keeps_a_moved_project_even_with_its_container_present(self):
+        self.record(ready=True)
+        self.project.rename(self.root / "moved")
+        with self.assertRaisesRegex(box.BoxError, "missing or has moved"):
+            self.purge_with_container(None)
+        self.synced.assert_not_called()
+        self.remove.assert_not_called()
+
+    def test_purge_after_a_failed_sync_needs_the_explicit_option(self):
+        self.record(ready=True)
+        failure = box.BoxError("1 session(s) not settled yet.")
+        with self.assertRaisesRegex(box.BoxError, "not settled"):
+            self.purge_with_container(failure)
+        self.assertIn("--discard-unsynced", self.output)
+        self.remove.assert_not_called()
+        output = self.purge_with_container(failure, discard_unsynced=True)
+        self.synced.assert_called_once()
+        self.remove.assert_called_once()
+        self.assertIn("not settled", output)
+        self.assertIn("There was no final history sync", output)
+
+    def test_purge_discard_option_still_syncs_when_it_can(self):
+        self.record(ready=True)
+        output = self.purge_with_container(None, discard_unsynced=True)
+        self.synced.assert_called_once()
+        self.assertIn("OpenCode history retained", output)
+
+    def test_purge_discard_option_never_swallows_an_interrupt(self):
+        self.record(ready=True)
+        with self.assertRaises(KeyboardInterrupt):
+            self.purge_with_container(KeyboardInterrupt(), discard_unsynced=True)
+        self.remove.assert_not_called()
+
+    def test_purge_discard_option_removes_without_a_usable_host_opencode(self):
+        for failure in (box.BoxError("no host OpenCode"), None):
+            with self.subTest(failure=failure):
+                self.fresh_workspace()
+                # Either no host OpenCode at all, or another major version.
+                with patch.object(
+                    box,
+                    "detect_opencode_release",
+                    side_effect=failure,
+                    return_value="2.7.0",
+                ):
+                    with self.assertRaisesRegex(box.BoxError, "--discard-unsynced"):
+                        self.purge_with_container(None)
+                    self.remove.assert_not_called()
+                    self.purge_with_container(None, discard_unsynced=True)
+                self.synced.assert_not_called()
+                self.remove.assert_called_once()
+
+    def test_plain_purge_accepts_discard_unsynced(self):
+        with (
+            patch.object(box, "purge") as purge,
+            patch.object(box, "check_backend"),
+            patch.object(box.os, "geteuid", return_value=1000),
+        ):
+            self.assertEqual(
+                box.main(
+                    ["purge", "--project", str(self.project), "--discard-unsynced"]
+                ),
+                0,
+            )
+        self.assertTrue(purge.call_args.args[2].discard_unsynced)
+
+    def test_discard_unsynced_applies_only_to_plain_purge(self):
+        for arguments in (
+            ["sync", "--discard-unsynced"],
+            ["reset", "--discard-unsynced"],
+            ["purge", "--delete-sessions", "--discard-unsynced"],
+            ["purge", "--all", "--discard-unsynced"],
+            ["purge", "--cleanup", "--discard-unsynced"],
+            ["purge", "--workspace", "a" * 32, "--discard-guarded", "--discard-unsynced"],
+        ):
+            with self.subTest(arguments=arguments):
+                errors = io.StringIO()
+                with (
+                    patch.object(box, "purge") as purge,
+                    patch.object(box, "podman") as podman,
+                    patch.object(box.os, "geteuid", return_value=1000),
+                    contextlib.redirect_stderr(errors),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    try:
+                        code = box.main(["--project", str(self.project), *arguments])
+                        message = errors.getvalue()
+                    except (box.BoxError, SystemExit) as exc:
+                        code, message = 2, str(exc) + errors.getvalue()
+                self.assertNotEqual(code, 0)
+                self.assertRegex(message, "--discard-unsynced|no other options|apply only")
+                purge.assert_not_called()
+                podman.assert_not_called()
+
+    def test_purge_of_an_unfinished_restore_says_nothing_was_synced(self):
+        # It can never be started, so the volume holds only what the backup does.
+        self.record(ready=False, restore_incomplete=True)
+        output = self.purge_without_container(volume=0)
+        self.remove.assert_called_once()
+        self.assertNotIn("history retained", output)
+        self.assertIn("keep the backup", output)
+
+    def test_recreated_slot_workspace_with_conversations_is_not_taken_for_unused(
+        self,
+    ):
+        self.record(
+            ready=False, slot_volume="oc-box-slots-" + self.data["id"]
+        )
+        box.atomic_json(
+            box.session_file(self.path), {"sessions": ["ses_one"], "last": None}
+        )
+        with self.assertRaisesRegex(box.BoxError, "nothing was deleted"):
+            self.purge_without_container(volume=0)
+        self.remove.assert_not_called()
 
     def test_purge_of_sessions_does_not_need_the_container(self):
         self.record(ready=True)

@@ -1193,6 +1193,7 @@ def purge(box, path, selected, args, *, before_effects=None):
             not (
                 args.all
                 or args.delete_sessions
+                or getattr(args, "discard_unsynced", False)
                 or args.new
                 or args.resume
                 or args.import_session

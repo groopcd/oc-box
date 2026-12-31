@@ -40,7 +40,7 @@ If that says *a source checkout*, oc-box runs straight from a git checkout:
 | Exit, or `oc-box stop` | Kept; running processes end | Kept | Kept |
 | `oc-box reset` (plain: rebuilds; changing distro or devices needs `--recreate`) | **Deleted** | Kept | Kept |
 | `oc-box reset --cpus/--memory/--swap/--pids-limit` or settings only | Kept (no rebuild) | Kept | Kept |
-| `oc-box purge` | **Deleted** | **Deleted** after a final history sync; kept if that sync fails or the container is missing (run `oc-box sync` first) | Kept |
+| `oc-box purge` | **Deleted** | **Deleted** after a final history sync; kept, and nothing removed, if the history cannot be copied | Kept |
 | `oc-box purge --delete-sessions` | **Deleted** | **Deleted**, and the host copies that hold only what oc-box wrote (others are kept) | Kept |
 | `oc-box purge --all` | **Deleted** | **Deleted**, and the host copies that hold only what oc-box wrote (others are kept) | **Deleted** |
 
@@ -49,12 +49,15 @@ reports are part of the main conversation), so **every `purge`, plain too,
 discards subagent transcripts**. On OpenCode 2.x in a git project, main
 conversations moved to other folders, such as worktrees, are copied too.
 
-`purge` cannot do the final sync when the project folder is not there (deleted,
-moved, drive not mounted), or when the container is gone and the folder belongs
-to another workspace, lost its `.oc-box-id` or changed identity. It then still
-deletes, and only what was already copied stays on the host. If the folder is
-still the workspace's, have the user run `oc-box repair` and `oc-box sync` before
-purging.
+Conversations started in folders unrelated to the project are never copied, and
+`purge` deletes them. Otherwise plain `purge` refuses, deleting nothing, when it
+cannot copy the history first:
+the container or project folder is missing, the folder is no longer recognised
+as the workspace's, or the final sync fails. Have the user follow the remedy it
+prints (usually `oc-box sync`, or `oc-box repair` and then `sync`).
+`oc-box purge --discard-unsynced` removes the workspace anyway and permanently
+loses what is not on the host: suggest it only after saying so, and only if the
+user does not need those conversations.
 
 A **standalone** workspace (`oc-box create --standalone`) has no host copy of its
 conversations: `purge` destroys them. Back it up first. `purge` asks the user to
