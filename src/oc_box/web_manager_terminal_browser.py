@@ -9,11 +9,10 @@ it never forwards a native frame, cookie or service credential.
 
 import base64
 import binascii
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from hashlib import sha1
 import re
 import struct
-from threading import Lock
 
 if __package__:
     from . import web_manager_terminal_commands as commands
@@ -56,7 +55,6 @@ class Upgrade:
     challenge: bytes
     proof: bytes
     reply: bytes
-    _review_claim: Lock = field(default_factory=Lock, init=False)
 
 
 def parse_upgrade(head, *, authority, origin):

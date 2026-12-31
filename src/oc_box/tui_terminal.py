@@ -1052,8 +1052,6 @@ if Widget is not None and pyte is not None:
                 elif self.screen.selections:
                     self.screen.clear_selection()
 
-        _color = staticmethod(_resolve_color)
-
         def _selection_line(self, y):
             width = self.content_size.width
             screen = self.emulator.screen

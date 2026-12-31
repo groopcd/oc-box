@@ -10,6 +10,3 @@ class BrowserSession:
     principal: str
     expires_at: float
     _token: str
-    native_cookie: object = (
-        None  # Private upstream data, never serialized to the browser.
-    )

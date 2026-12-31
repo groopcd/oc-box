@@ -244,7 +244,6 @@ class SessionCatalog:
         self.ownership = ownership
         self.managed_ids = frozenset(managed_ids)
         self._snapshots, self._previews = {}, {}
-        self._snapshot_directory = None
 
     def _validate_binding(self):
         request, origin, store = self._binding
@@ -256,7 +255,6 @@ class SessionCatalog:
         values = list_sessions(self.request, directory=directory, cancelled=cancelled)
         # A failed/cancelled refresh never replaces the last complete snapshot.
         self._snapshots = {item["id"]: copy.deepcopy(item) for item in values}
-        self._snapshot_directory = directory
         self._previews.clear()
         return values
 

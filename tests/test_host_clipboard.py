@@ -183,23 +183,29 @@ class HostClipboardTests(unittest.TestCase):
                     ) as start,
                     patch.object(host_clipboard.os, "set_blocking"),
                     patch.object(host_clipboard.select, "select", return_value=ready),
-                    patch.object(host_clipboard.os, "read", side_effect=[content, b""]),
+                    patch.object(
+                        host_clipboard.os,
+                        "read",
+                        side_effect=[b"image/png\n", b"", content, b""],
+                    ),
                     patch.object(host_clipboard, "MAX_BYTES", maximum),
                 ):
                     if case == "png":
-                        self.assertEqual(reader.read_png(), PNG)
+                        self.assertEqual(reader.read_selection(), ("image/png", PNG))
                     else:
                         with self.assertRaises(host_clipboard.ClipboardError) as error:
-                            reader.read_png()
+                            reader.read_selection()
                         self.assertNotIn("private text", str(error.exception))
                     self.assertFalse(start.call_args.kwargs["shell"])
                     self.assertEqual(
                         start.call_args.kwargs["stderr"],
                         host_clipboard.subprocess.DEVNULL,
                     )
-                    process.stdout.close.assert_called_once()
+                    self.assertEqual(
+                        process.stdout.close.call_count, 1 if case == "timeout" else 2
+                    )
                     if case in ("oversize", "timeout"):
-                        process.kill.assert_called_once()
+                        process.kill.assert_called()
 
     def test_selected_targets_never_request_plaintext_or_retry_another_format(self):
         examples = (

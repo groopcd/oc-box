@@ -18,7 +18,7 @@ class ManagerAccessTests(unittest.TestCase):
             "http://127.0.0.2:8124",
         )
         self.browser = GuestGrant(expires_at=25)
-        self.other_browser = BrowserSession("synthetic", 29, "hidden", "private-cookie")
+        self.other_browser = BrowserSession("synthetic", 29, "hidden")
         self.owner = Mock(return_value=self.scope)
         self.session = Mock(side_effect=lambda browser: browser)
         self.access = manager.ManagerAccess(
@@ -114,7 +114,7 @@ class ManagerAccessTests(unittest.TestCase):
     def test_cookie_liveness_and_independent_revocation(self):
         first = self.issue()
         other = self.issue(self.other_browser)
-        self.assertNotIn("private-cookie", repr(other))
+        self.assertNotIn("hidden", repr(other))
         self.session.side_effect = lambda browser: (
             None if browser is self.browser else browser
         )

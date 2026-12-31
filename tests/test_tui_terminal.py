@@ -608,8 +608,8 @@ class NativeTerminalTests(FastAsyncioTestCase):
             line = widget.render_line(0)
             self.assertTrue(line.text.startswith("XY"))
             self.assertEqual(line.cell_length, widget.content_size.width)
-            self.assertIsNone(widget._color("1000000"))
-            self.assertIsNone(widget._color("not-a-color"))
+            self.assertIsNone(terminal._resolve_color("1000000"))
+            self.assertIsNone(terminal._resolve_color("not-a-color"))
 
     async def test_visible_output_selection_uses_literal_unicode_not_widget_name(self):
         app = self.app()

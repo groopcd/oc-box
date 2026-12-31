@@ -256,13 +256,6 @@ class Reader:
             raise ClipboardError("Host clipboard does not contain a PNG image.")
         return mime, data
 
-    def read_png(self) -> bytes:
-        """Explicit PNG-only read, retained for the bounded image reader."""
-        data = self._read(self.command, MAX_BYTES, time.monotonic() + READ_TIMEOUT)
-        if not data.startswith(_PNG_SIGNATURE):
-            raise ClipboardError("Host clipboard does not contain a PNG image.")
-        return data
-
     def _read(self, command, limit, deadline):
         process = None
         try:
