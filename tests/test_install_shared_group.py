@@ -2,6 +2,7 @@
 
 import contextlib
 import errno
+import fcntl
 import io
 import os
 from pathlib import Path
@@ -18,6 +19,7 @@ from oc_box import guarded_devices, host_backup_auth, package_updates
 from oc_box import session_backups, web_ssl
 from oc_box import workspace_podman, workspace_uninstall
 from oc_box import history_reader as reader
+from oc_box import host_backup_restore, workspace_control
 from oc_box import tui_backend
 from oc_box import host_backup_payload as payload, log_config
 from oc_box import host_file_open_policy as layout
@@ -161,6 +163,55 @@ class SharedWriteRuleTests(unittest.TestCase):
             with group(False), self.assertRaises(log_config.LogConfigError):
                 log_config.load_host_settings()
 
+    def test_saving_settings_and_restoring_follow_the_group_rule(self):
+        config = self.settings()
+        folder = os.open(config / "oc-box", os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, folder)
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config)}):
+            with group(True):
+                shown = log_config.load_host_settings()
+            with group(False), self.assertRaises(log_config.LogConfigError):
+                log_config.save_host_settings(shown, directory=None, journald=True)
+            with group(True):
+                log_config.save_host_settings(shown, directory=None, journald=True)
+                host_backup_restore._check_directory(folder, owned=True, private=False)
+        self.assertEqual(
+            stat.S_IMODE((config / "oc-box/config.json").stat().st_mode), 0o600
+        )
+        with group(False), self.assertRaises(ValueError):
+            host_backup_restore._check_directory(folder, owned=True, private=False)
+
+    def test_taking_the_lock_leaves_a_link_or_a_held_lock_alone(self):
+        record = self.root / "record.json"
+        lock = self.root / "lock"
+        script = self.root / "script"
+        script.touch()
+        script.chmod(0o775)
+        lock.symlink_to(script)
+        with oc_box.workspace_lock(record):
+            pass
+        self.assertEqual(stat.S_IMODE(script.stat().st_mode), 0o775)
+        lock.unlink()
+        lock.touch()
+        lock.chmod(0o664)
+        with lock.open() as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            with self.assertRaises(oc_box.BoxError), oc_box.workspace_lock(record):
+                pass
+        self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o664)
+
+    def test_the_resource_fix_closes_an_older_group_writable_lock(self):
+        lock = self.root / "lock"
+        lock.touch()
+        lock.chmod(0o664)
+        directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, directory)
+        fd = workspace_control._open_file(
+            directory, "lock", write=True, private=False, tighten=True
+        )
+        os.close(fd)
+        self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o600)
+
     def test_host_backup_folders_follow_the_group_rule(self):
         folder = self.root / "captured"
         folder.mkdir()
@@ -199,6 +250,10 @@ class SharedWriteRuleTests(unittest.TestCase):
         with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config.resolve())}):
             with group(True):
                 oc_box.image_preview_cli_config()
+            with group(False), self.assertRaises(oc_box.BoxError):
+                oc_box.image_preview_cli_config()
+            # The file alone, in a folder only its owner can write.
+            folder.chmod(0o755)
             with group(False), self.assertRaises(oc_box.BoxError):
                 oc_box.image_preview_cli_config()
 
@@ -317,6 +372,11 @@ class SharedWriteRuleTests(unittest.TestCase):
                         expected,
                     )
         own.assert_called_once()
+
+    def test_group_write_on_a_system_file_is_not_overlooked(self):
+        info = SimpleNamespace(st_mode=stat.S_IFREG | 0o775, st_uid=0, st_gid=1000)
+        with group(True), patch.object(reader.os, "getuid", return_value=1000):
+            self.assertTrue(reader._writable_by_others(info, "/nonexistent"))
 
     def test_group_write_on_another_user_s_file_is_not_overlooked(self):
         info = SimpleNamespace(

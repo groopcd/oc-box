@@ -120,7 +120,25 @@ def _same_file(directory, name, fd, *, private=True):
         raise ControlError("unsafe-control")
 
 
-def _open_file(directory, name, *, write=False, create=False, private=True):
+def tighten_lock(fd):
+    """Remove group and world write from this user's own workspace lock.
+
+    Older releases created it group-writable under a 002 umask, which the checks
+    on it refuse. ``fd`` may be a path-only descriptor.
+    """
+    info = os.fstat(fd)
+    if (
+        stat.S_ISREG(info.st_mode)
+        and info.st_uid == os.getuid()
+        and info.st_nlink == 1
+        and info.st_mode & 0o022
+    ):
+        os.chmod(f"/proc/self/fd/{fd}", 0o600)
+
+
+def _open_file(
+    directory, name, *, write=False, create=False, private=True, tighten=False
+):
     flags = (
         (os.O_RDWR if write else os.O_RDONLY)
         | os.O_CLOEXEC
@@ -133,6 +151,8 @@ def _open_file(directory, name, *, write=False, create=False, private=True):
     try:
         if create:
             os.fchmod(fd, 0o600)
+        if tighten:
+            tighten_lock(fd)
         _file_info(fd, private=private)
         return fd
     except BaseException:
