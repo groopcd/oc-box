@@ -31,9 +31,11 @@ import time
 from urllib.parse import quote, urlsplit
 
 if __package__:
+    from . import host_file_open_policy
     from . import opencode_v2_io as bridge
     from . import tui_sessions as sessions
 else:
+    import host_file_open_policy
     import opencode_v2_io as bridge
     import tui_sessions as sessions
 
@@ -353,7 +355,10 @@ def _parent(path, *, writing=False):
             os.close(descriptor)
             descriptor = child
         info = os.fstat(descriptor)
-        if writing and (info.st_uid != os.getuid() or info.st_mode & 0o022):
+        if writing and (
+            info.st_uid != os.getuid()
+            or host_file_open_policy.writable_by_others(info, descriptor)
+        ):
             _fail("unsafe-output-directory")
         yield descriptor, path.name
     except OSError:

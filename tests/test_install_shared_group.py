@@ -14,7 +14,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from oc_box import guarded_devices, web_ssl, workspace_podman, workspace_uninstall
+from oc_box import guarded_devices, host_backup_auth, session_backups, web_ssl
+from oc_box import workspace_podman, workspace_uninstall
 from oc_box import history_reader as reader
 from oc_box import tui_backend
 from oc_box import host_backup_payload as payload, log_config
@@ -269,6 +270,30 @@ class SharedWriteRuleTests(unittest.TestCase):
             self.assertFalse(
                 web_ssl._is_owner_regular(os.fstat(leaf), leaf, strict_mode=False)
             )
+
+    def test_credential_restore_and_session_export_folders_follow_the_group_rule(self):
+        folder = self.root / "data" / "opencode"
+        folder.mkdir(parents=True)
+        for path in (folder.parent, folder):
+            path.chmod(0o775)
+
+        def destination():
+            os.close(host_backup_auth._directory(folder))
+
+        def export():
+            with session_backups._parent(folder / "session.ocbox", writing=True):
+                pass
+
+        checks = (
+            ("restore", destination, host_backup_auth.NativeAuthError),
+            ("export", export, session_backups.SessionBackupError),
+        )
+        for name, check, refused in checks:
+            with self.subTest(name):
+                with group(True):
+                    check()
+                with group(False), self.assertRaises(refused):
+                    check()
 
     def test_write_for_everyone_is_refused_and_owner_only_asks_nobody(self):
         target = self.root / "item"
