@@ -817,7 +817,13 @@ class FakeOrchestrator:
         }
 
     def _orch_run(
-        self, run_id, extras=False, rounds=False, replies=False, said=False
+        self,
+        run_id,
+        extras=False,
+        rounds=False,
+        replies=False,
+        said=False,
+        messages=False,
     ):
         view = copy.deepcopy(self._find(run_id).view)
         if view["result"] is not None:
@@ -1014,7 +1020,7 @@ class FakeOrchestrator:
         view["plan"]["summary"] = f"Revised: {comment}"[: protocol.PLAN_SUMMARY_BYTES]
         return self._done(run)
 
-    def _orch_answer(self, run_id, request_id, answer, message):
+    def _orch_answer(self, run_id, request_id, answer, message, via=None):
         run = self._find(run_id)
         requests = run.view["requests"]
         asked = next((item for item in requests if item["id"] == request_id), None)
@@ -1038,7 +1044,7 @@ class FakeOrchestrator:
             self._say(run, agent["id"], "status", reply)
         return self._done(run)
 
-    def _orch_message(self, run_id, agent_id, text):
+    def _orch_message(self, run_id, agent_id, text, via=None):
         run = self._find(run_id)
         agent = self._agent_of(run, agent_id)
         if agent["role"] != "builder":
