@@ -629,7 +629,7 @@ class OriginalPairTransport:
             or (
                 stock_session is not None
                 and (
-                    not (stock_events or chat)
+                    not (stock_events or (chat and (auto_panels or not stock_mount)))
                     or not session_view.valid_session(stock_session)
                 )
             )

@@ -2212,7 +2212,8 @@ def bind_possession(
             and (
                 type(_stock_session) is not SelectedSession
                 or not (
-                    (_stock_mount and _observe_events is not None) or _chat is not None
+                    (_stock_mount and _observe_events is not None)
+                    or (_chat is not None and (_auto_panels or not _stock_mount))
                 )
             )
         )

@@ -89,7 +89,7 @@ def _launch_arguments(*, session, **mode):
 class RestrictedStudioRouteTests(unittest.TestCase):
     exchange = fixture.OriginalPairTransportTests.read_reply
 
-    def serve(self, stack, session, **mode):
+    def serve(self, stack, session, *, bind=None, **mode):
         arguments = _launch_arguments(session=session, **mode)
         root = Path(stack.enter_context(TemporaryDirectory()))
         stack.enter_context(
@@ -160,7 +160,9 @@ class RestrictedStudioRouteTests(unittest.TestCase):
         allocation = ports.DualReservations()
         stack.callback(allocation.close)
         pair = allocation.take()
-        state = pairing.OriginalPairTransport(owner, allocation, pair).bind(**arguments)
+        state = pairing.OriginalPairTransport(owner, allocation, pair).bind(
+            **{**arguments, **(bind or {})}
+        )
         stack.callback(state.coordinator.drain_review)
         stack.callback(state.close)
         invite = state.take_invitation()
@@ -401,6 +403,16 @@ class RestrictedStudioRouteTests(unittest.TestCase):
                     self.chat(pair, slot, 3, 2, b"hello"),
                     {"status": "queued"} if send else None,
                 )
+
+    def test_restricted_chat_cannot_be_bound_with_the_native_app_mounted(self):
+        for mode in ("read_only", "send_only"):
+            with self.subTest(mode=mode), ExitStack() as stack:
+                with self.assertRaises(
+                    (ingress.IngressError, native.NativePairError)
+                ):
+                    self.serve(
+                        stack, _SESSION, bind={"stock_mount": True}, **{mode: True}
+                    )
 
     def test_restricted_modes_without_a_conversation_serve_no_native_home(self):
         for mode in ("read_only", "send_only"):

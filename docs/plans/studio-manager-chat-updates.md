@@ -2,8 +2,8 @@
 
 > **Changed:** `--send-only` no longer has the Original OpenCode view.
 
-This applies to `--send-only`, where Chat sits beside the Original OpenCode
-view. The full live Studio instead keeps refreshing the transcript itself.
+This applies to `--send-only`. The full live Studio instead keeps refreshing
+the transcript itself.
 
 After an explicit Chat **Send** returns the existing authenticated `queued`
 receipt, Chat schedules one snapshot from the original native root. It uses
