@@ -22,6 +22,9 @@ Module names below refer to `src/oc_box/` unless a path prefix is given.
   Stop a leftover npm, found by its environment marker, before restoring. Where
   the rename fails, change nothing. The registry check never cancels an install:
   read only npm's error code, and do not retry a failed install within a launch.
+- **The window's input is the user's**: a captured or preparation-step
+  `podman exec -i` given no input gets `/dev/null`, so setup never passes what
+  the user types into the workspace.
 - **`terminal_ui.py`**: Native TUI relay and startup loading indicator. Keep
   native OpenCode output/UI unchanged, except for clipboard control sequences:
   only bounded OSC 52 writes reach the host terminal. OSC 52 reads and every
@@ -661,6 +664,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     402 budget used up, 400 refused request). Unknown cost
     counts as the reservation. Never leave a relay without a budget, and report
     a spent budget from the relay's own codes, not from OpenCode's error type.
+  - The user's saved `factory_local_limits` multiplies the ceilings only while
+    every route an engine has loaded is local by address (`is_local`; never a
+    Copilot route). An unreadable preference means 1, and `off` is a ceiling no
+    run reaches, never a missing budget.
   - Restricted network access (`EgressProxy`: dependency preparation, and
     asking per website) is HTTPS `CONNECT` on port 443 to approved host names,
     with the TLS server name checked. Preparation's registry route is closed
@@ -957,6 +964,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     Nothing there fails the run, except losing the engine; what cannot be done
     keeps the plan. A revision may drop the planner's own checks, each listed in
     `dropped`, never a required one, and keeps a replaced check's `replaced`.
+    From the command line a revised plan is approved only with `--revision`,
+    since the workspace can revise one the user read.
+  - Every result and apply screen lists the plan comments and answers the agents
+    took as the user's (`result.said`), since the workspace can send them too.
   - Reviewers of a fix round, and of every later round, are given the messages of
     the adopted fix rounds as the user's instruction. Since any program in the
     workspace can send one, every result and apply screen lists them
@@ -1698,6 +1709,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   `--send-only` once embedded it as Original OpenCode; do not bring that back
   without a reviewed design. For native releases returning a JSON pairing token,
   keep the native token server-side and issue a listener-local HttpOnly cookie.
+- **`--send-only` Send and a pending undo**: OpenCode commits a staged revert
+  when it admits a prompt. Re-read the session under Send admission, just before
+  the POST, and refuse when a revert is staged or that cannot be told.
 - **Saved tab membership (`native_tabs.py`, `workspace_service.py`)**: No private
   native-store seeding, asset patches, or nested wrappers. Preserve
   authenticated `/auth/` routing and native cookie/Origin checks.

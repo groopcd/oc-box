@@ -6488,7 +6488,8 @@ oc-box preferences --project ~/devel/demo --factory-alerts off
 model requests and tokens, set low because providers bill by use. For models on
 this computer you can save `N`, a whole number from 1 to 100, to multiply every
 one of them (each agent's, the run's, and those of fix rounds, moves and
-verifications), or `off` to remove them. The default is `1`.
+verifications), or `off` to remove them. The default is `1`. Studio's Settings
+tab and the dashboard's session settings offer it too.
 
 It applies only while every model in use is addressed as `localhost`,
 `127.0.0.1`, `::1`, `host.containers.internal` or its address `169.254.1.2`.
@@ -6865,9 +6866,11 @@ purge --delete-sessions kept      deleted                deleted
 purge --all            deleted   deleted                deleted
 ```
 
-Default purge retains host archive copies; `--delete-sessions` and `--all`
-remove the recorded host archive copies whose last write `oc-box` verified, and
-keep the others. Imported source host conversations remain.
+Default purge retains host archive copies. `--delete-sessions` and `--all` also
+remove the recorded copies that hold only what `oc-box` wrote; they keep those
+whose last write was not verified, that were written on the host or that have
+child conversations there. Host copies hold main conversations only, so any purge
+deletes subagent transcripts. Imported source host conversations remain.
 Shared base images are retained by all operations. Stop/reset do not checkpoint
 running processes. Packages installed in the private home survive reset;
 system-wide packages do not. No command currently manages Btrfs snapshots.

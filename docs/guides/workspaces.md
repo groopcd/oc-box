@@ -78,7 +78,10 @@ threads.
 
 Purge asks for an ID-prefix confirmation. **`--delete-sessions` additionally
 deletes recorded host archive copies; `--all` includes that action and deletes
-the project directory.** A copy whose last write was not verified is kept. Shared image caches and unrelated resources remain.
+the project directory.** A copy whose last write was not verified, that holds messages
+written on your computer or that has child conversations there is kept. Host archives hold
+main conversations only, so every purge deletes subagent transcripts with the private home.
+Shared image caches and unrelated resources remain.
 Take an [encrypted backup](backups.md) before destructive work when needed.
 
 A **standalone** workspace keeps conversations, configuration and authentication

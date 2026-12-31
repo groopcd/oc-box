@@ -41,12 +41,13 @@ If that says *a source checkout*, oc-box runs straight from a git checkout:
 | `oc-box reset` (plain: rebuilds; changing distro or devices needs `--recreate`) | **Deleted** | Kept | Kept |
 | `oc-box reset --cpus/--memory/--swap/--pids-limit` or settings only | Kept (no rebuild) | Kept | Kept |
 | `oc-box purge` | **Deleted** | **Deleted** after a final history sync; kept if that sync fails | Kept |
-| `oc-box purge --delete-sessions` | **Deleted** | **Deleted**, and the verified host copies of its conversations (others are kept) | Kept |
-| `oc-box purge --all` | **Deleted** | **Deleted**, and the verified host copies of its conversations (others are kept) | **Deleted** |
+| `oc-box purge --delete-sessions` | **Deleted** | **Deleted**, and the host copies that hold only what oc-box wrote (others are kept) | Kept |
+| `oc-box purge --all` | **Deleted** | **Deleted**, and the host copies that hold only what oc-box wrote (others are kept) | **Deleted** |
 
 Host copies hold main conversations only, not the ones subagents ran (their
-reports are part of the main conversation). On OpenCode 2.x in a git project,
-main conversations moved to other folders, such as worktrees, are copied too.
+reports are part of the main conversation), so **every `purge`, plain too,
+discards subagent transcripts**. On OpenCode 2.x in a git project, main
+conversations moved to other folders, such as worktrees, are copied too.
 
 A **standalone** workspace (`oc-box create --standalone`) has no host copy of its
 conversations: `purge` destroys them. Back it up first. `purge` asks the user to
@@ -183,8 +184,10 @@ per run; `-m` sends a message), `move` (once `apply` found `HEAD` moved) and `ve
 what gave no result) each start a paid round only with `--confirm`, so ask the
 user; six rounds per run at most. The earlier result stays unless the round's is
 taken, and rounds are not offered after Factory restarts, as after `oc-box stop`.
-After a round, apply with the command `show` prints, `--round` included:
-references/commands/factory-fix-rounds.md and
+After a round, apply with the command `show` prints, `--round` included.
+A result also lists the plan comments and answers the agents took as the user's,
+which the workspace or Studio over SSH could have sent: have the user check them
+before applying: references/commands/factory-fix-rounds.md and
 references/commands/factory-moving-and-verifying-again.md.
 
 **See how a web page looks after a Factory run.** A plan's check that starts
@@ -211,7 +214,9 @@ MODEL` (that provider receives the code too), `--reviewer-web` (that reviewer
 alone may fetch pages, and can send out what it reads; with OpenCode 2.7, which
 has no `webfetch` tool, the run warns that it has no web access, and the planner
 cannot fetch either) and `--ask-first` (questions before the plan, answered with
-`factory answer`). `revise-plan RUN_ID` changes a waiting plan; `fix` takes `--comments --head` for lines of the
+`factory answer`). `revise-plan RUN_ID` changes a waiting plan, and a revised
+plan is approved from the command line with `approve-plan RUN_ID --revision N`,
+as `show` prints it; `fix` takes `--comments --head` for lines of the
 diff or `--finding` for single objections. The screens offer the same:
 references/commands/factory-starting-a-run.md,
 references/commands/factory-plan-approval-and-permissions.md and
@@ -247,6 +252,10 @@ Remove that value from the text or file and send again.
 command again when the computer is less loaded. If it keeps happening on an idle
 computer, the workspace itself may not be responding. When a link expires
 although the user opened it, slowness is only one possible cause.
+
+**No "Original OpenCode" view in Studio.** `oc-box web --read-only` and
+`--send-only` show Chat and the approved panels only; they no longer embed the
+OpenCode web app.
 
 **Studio says "Not sent: an undo is pending in this session".** `oc-box web
 --send-only` will not send over an undo; finish or clear it in OpenCode

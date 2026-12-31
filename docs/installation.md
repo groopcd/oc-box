@@ -330,6 +330,16 @@ global Git configuration, helpers, hooks or forwarded environment secrets.
 These identity checks are not a signed-release or reproducible-build scheme;
 see [Security](../SECURITY.md).
 
+#### Upgrade refused on Ubuntu
+
+Ubuntu's default `002` umask leaves the installed folders writable by your
+group. Older releases then stop `oc-box upgrade` with "This is not the active
+launcher", and uninstall can refuse for the same reason. Rerun the
+[published installer](#published-github-release) once: it keeps your release
+channel, and the current release accepts your own personal group. `oc-box` still
+refuses when someone else could write to those folders, for example through a
+shared group, and then prints the `chmod` command.
+
 Old pre-channel 1.7 launchers need the channel-aware bootstrap, not unsupported
 new flags; exact v1.6.60 needs one plain upgrade first. See
 [bootstrap compatibility](update-channels.md#bootstrap-and-older-installations).

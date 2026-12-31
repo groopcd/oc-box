@@ -346,7 +346,7 @@ interactive TUI permission-prompt/reload pass has been accepted. See the publish
 | MCP | Native tools | Native V2 MCP and default Code Mode preserved |
 | Formatter | Native | Native |
 | LSP | Native language servers | Upstream 2.2.6 does not run LSP/diagnostics; use lint/typecheck/compiler tools |
-| History | V1 export/import, part verification | Paginated root/child discovery, checked native exports, verified independent host archives and relationship provenance, distinct namespace |
+| History | V1 export/import, part verification | Paginated discovery of main conversations (not subagents'), checked native exports, verified independent host archives and relationship provenance, distinct namespace |
 | Model/new/resume | V1 CLI flags | Session create/switch-model API and launch-local TUI config |
 | Backup/reset/restore | Complete private home | Both databases and major selection preserved, internal paths retained |
 | Status/doctor/completion | Available | Available without starting OpenCode |
@@ -421,10 +421,11 @@ V2 archives use a distinct namespace so the same source ID cannot replace a V1
 archive. Host imports never overwrite original host conversations.
 
 V2 synchronization discovers all pages of conversations at the exact workspace
-directory, including archived and nested child sessions; forks are separate root
-conversations. Other locations are excluded and automatic resume remains
-root-only. Missing/deleted sources stop blocking later exports, while their last
-private and host archives are retained. Failed or incomplete inventories never
+directory and, in a git project, the main conversations in the repository's other
+folders. It copies main conversations only, including archived ones and forks,
+not the ones subagents ran. Automatic resume stays with top-level conversations
+in the workspace directory. Missing/deleted sources stop blocking later exports,
+while their last private and host archives are retained. Failed or incomplete inventories never
 authorize retiring source IDs.
 
 Host archive copies remain independent roots so replacing one cannot recursively
