@@ -353,6 +353,8 @@ class InventoryTests(unittest.TestCase):
                 [dict(row, Names=["replacement"])],
                 [dict(row, mountpoint="/PRIVATE_EXTERNAL")],
                 [{"id": _CID, "names": [_CONTAINER], "mountpoint": row["mountpoint"]}],
+                row,  # Not a list.
+                [row] * 64,  # More rows than the containers observed.
             ):
                 self.engine.mounted = bad
                 self.refused("mount-catalog-unverified", reader.scan, _EXPECTED)

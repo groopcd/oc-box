@@ -180,7 +180,9 @@ Exact-source guest receipts
 verified two different positive controls: `fdb5023` matched a known mounted
 rootfs against the joined Podman catalog and kernel, and `3d788f9` matched a
 deliberately attached same-device named-home bind against kernel mount
-identity and the backing descriptor and refused the old destination pin.
+identity and the backing descriptor and refused the old destination pin. Their
+hash table was in `docs/plans/uninstall-podman-diagnostic.md`, removed with its
+fixture; it is in Git history before 31 December.
 Neither tested production removal. In particular, the alias run's direct
 baseline remained incomplete and did not rerun the mounted-rootfs control.
 The [adapter](../src/oc_box/workspace_podman.py) still exposes only an
