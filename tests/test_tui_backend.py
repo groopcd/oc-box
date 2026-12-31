@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from oc_box import history_reader
 from oc_box import activity_log, oc_box as box, tui_backend as backend
 
 
@@ -887,13 +888,17 @@ class EphemeralHostServiceTests(unittest.TestCase):
             (dangling_home / ".local" / "state").symlink_to(root / "does-not-exist")
             self.assertTrue(backend._host_service_present({"HOME": str(dangling_home)}))
 
-            # 7. Group-writable opencode state dir -> fail-safe True.
-            os.chmod(oc_dir, 0o770)
-            self.assertTrue(
-                backend._host_service_present(
-                    {"HOME": str(root), "XDG_STATE_HOME": str(state_home)}
-                )
-            )
+            # 7. Writable by a shared group or by everyone -> fail-safe True.
+            for mode, own_group in ((0o770, False), (0o707, True)):
+                os.chmod(oc_dir, mode)
+                with patch.object(
+                    history_reader, "_group_is_own", return_value=own_group
+                ):
+                    self.assertTrue(
+                        backend._host_service_present(
+                            {"HOME": str(root), "XDG_STATE_HOME": str(state_home)}
+                        )
+                    )
             os.chmod(oc_dir, 0o700)
 
             # 8. Relative / traversal / NUL / missing XDG_STATE_HOME or HOME -> fail-safe True
