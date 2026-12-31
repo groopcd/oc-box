@@ -1312,6 +1312,31 @@ class KernelSandboxTests(SandboxCase):
         for client in held:
             client.close()
 
+    def test_only_harmless_devices_open_and_no_terminal_can_be_made(self):
+        # A fixed list: opening a watchdog would arm it, were this ever broken.
+        harmless = ["null", "zero", "full", "random", "urandom"]
+        other = ["tty", "ptmx", "console", "kmsg", "mem", "kvm", "fuse", "fb0"]
+        other += ["net/tun", "vsock", "dri/renderD128"]
+        script = (
+            "import os, sys\n"
+            "def opens(name):\n"
+            "    flags = os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK\n"
+            "    try: os.close(os.open('/dev/' + name, flags))\n"
+            "    except OSError: return False\n"
+            "    return True\n"
+            "print(*[name for name in sys.argv[1:] if opens(name)])\n"
+            "for made in (os.openpty, lambda: os.mknod('/tmp/n', 0o20600, 259)):\n"
+            "    try: made(); print('made')\n"
+            "    except OSError: print('refused')\n"
+        )
+        argv = ["/usr/bin/python3", "-I", "-c", script, *harmless, *other]
+        process = self.launch(self.spec(argv))
+        output, errors = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 0, errors.decode())
+        self.assertEqual(
+            output.decode().split("\n"), [" ".join(harmless), "refused", "refused", ""]
+        )
+
     def test_a_full_process_limit_leaves_the_control_channel_working(self):
         control = self.root / "ctl"
         control.mkdir()
