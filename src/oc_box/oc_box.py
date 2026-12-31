@@ -8571,9 +8571,10 @@ def purge(path, data, args, *, before_effects=None):
             )
             if not discard:
                 raise BoxError(
-                    f"{found} Nothing was deleted. Keep them with 'oc-box backup', "
-                    f"or export what you need inside the workspace with "
-                    f"'{export} ID > FILE' into the project folder. {discard_hint}"
+                    f"{found} Nothing was deleted. 'oc-box backup' keeps all of them. "
+                    f"Those from other folders can also be saved as files: with the "
+                    f"workspace open, run '{export} ID > FILE' in 'oc-box terminal'. "
+                    f"{discard_hint}"
                 )
             startup_output.line(
                 f"oc-box: {found} Deleting them, as requested.",
