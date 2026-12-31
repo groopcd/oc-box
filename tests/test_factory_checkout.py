@@ -1096,7 +1096,19 @@ class HardeningTests(CheckoutFixture):
         stage = self.project / ".git/oc-box-apply"
         stage.mkdir()
         record = self.host / "apply-journal.json"
-        for text in ("{", "[]", '{"state": "applying", "ops": [{}]}'):
+
+        def numbered(**folders):
+            op = {"path": "a/b", "old": None, "new": None, "crlf": False}
+            record = {"state": "applying", "head": None, "filemode": True, "id": "x"}
+            record.update(ops=[op], make_numbers=[], remove_numbers=[], folders=[])
+            return json.dumps({**record, **folders})
+
+        # Folder 1 is the only one above the only file.
+        bad = [numbered(make_numbers=[number]) for number in (0, 2, 65, -63, True)]
+        bad += [numbered(make_numbers=value) for value in ([1.0], ["1"], 1)]
+        bad += [numbered(remove_numbers=[1])]  # nothing to make it again with
+        bad += [numbered(remove_numbers=[1], folders=[kept]) for kept in (-1, True)]
+        for text in ("{", "[]", '{"state": "applying", "ops": [{}]}', *bad):
             with self.subTest(text=text):
                 (stage / "journal").write_text(text)
                 with self.assertRaises(checkout.ApplyError) as raised:
@@ -2785,6 +2797,121 @@ class LimitTests(CheckoutFixture):
             files,
         )
         self.assert_no_leftovers()
+
+    def deep(self, count):
+        """``count`` new files, each below 63 folders of its own with names that
+        take three bytes in the journal for each of theirs."""
+        name = "\u00e9" * 15
+        paths = []
+        for number in range(count):
+            top = f"{number:05d}" + "\u00e9" * 10
+            paths.append("/".join([top, *[name] * 62, "f"]))
+        return [(path, None, ("100644", None, b"x\n"), None) for path in paths]
+
+    def verified(self, payload):
+        writeset, before = factory_writeset.read_export(io.BytesIO(payload), self.base)
+        shown = factory_writeset.describe(
+            writeset, before, reported=[], bare=set(), protect=[]
+        )
+        self.assertEqual(shown["blocked"], [])
+        return writeset
+
+    def test_a_deep_result_within_the_limits_fits_its_journal(self):
+        # By name, the folders of these take 70 MiB in the journal.
+        writeset = self.verified(self.exported(self.deep(400)))
+        refused = []
+
+        def apply():
+            with self.assertRaises(checkout.ApplyError) as raised:
+                checkout.apply(str(self.project), writeset, journal=self.journal)
+            refused.append(raised.exception.code)
+
+        class Planned(Exception):
+            pass
+
+        # Stops before anything is staged: the size was judged just before.
+        with unittest.mock.patch.object(checkout, "_stage", side_effect=Planned):
+            with unittest.mock.patch.multiple(
+                checkout.gitstate, _INDEX_LIMIT=self.MIB, _PACKED_LIMIT=self.MIB
+            ):
+                peak = self.peak(apply)
+        self.assertEqual(refused, ["failed"])  # not "limit"
+        self.assertLess(peak, 16)  # the folders' names alone are 25 MiB
+
+    def test_deep_folders_are_made_removed_and_put_back_from_the_journal(self):
+        entries = self.deep(8)
+        paths = [path for path, *_ in entries]
+        before = snapshot(self.project)
+        # Killed at the last new file: the first link only tries hard links.
+        payload = self.exported(entries)
+        done = self.process(payload, "SIGKILL", 9)
+        self.assertEqual(done.returncode, -signal.SIGKILL, done.stderr)
+        written = json.loads((self.host / "apply-journal.json").read_text())
+        self.assertEqual(len(written["make_numbers"]), 8 * 63)
+        self.assertNotIn("make", written)
+        self.assertEqual(self.recover()["state"], "restored")
+        self.assertEqual(snapshot(self.project), before)
+        self.assert_no_leftovers()
+
+        self.assertEqual(self.apply(payload)["state"], "applied")
+        git(self.project, "add", "-A")
+        git(self.project, "commit", "-qm", "deep")
+        self.base = git(self.project, "rev-parse", "HEAD")
+        odd = self.project / paths[3].rsplit("/", 1)[0]
+        odd.chmod(0o750)  # comes back as it was
+        before = snapshot(self.project)
+        payload = self.payload(*((path, None) for path in paths), ("zz", b"z"))
+        done = self.process(payload, "SIGKILL", 2)
+        self.assertEqual(done.returncode, -signal.SIGKILL, done.stderr)
+        self.assertFalse(odd.exists())
+        self.assertEqual(self.recover()["state"], "restored")
+        after = snapshot(self.project)
+        self.assertEqual(after.keys(), before.keys())
+        folders = {k: v for k, v in before.items() if v[0] == "dir"}
+        self.assertEqual({k: after[k] for k in folders}, folders)
+        self.assert_no_leftovers()
+
+        self.assertEqual(self.apply(payload)["state"], "applied")
+        self.assertEqual(
+            sorted(os.listdir(self.project)),
+            sorted(
+                [
+                    ".git",
+                    ".gitignore",
+                    "alias",
+                    "app.py",
+                    "becomes-file",
+                    "becomes-folder",
+                    "blob.bin",
+                    "gone",
+                    "keep.txt",
+                    "old",
+                    "tool.sh",
+                    "zz",
+                ]
+            ),
+        )
+        self.assert_no_leftovers()
+
+    def test_the_checkouts_copy_names_folders_while_an_older_release_reads(self):
+        payload = self.payload(("new/nested/file", b"x\n"))
+        written = []
+        real = checkout._write_journal
+
+        def keep(stage_fd, record):
+            real(stage_fd, record)
+            path = self.project / ".git/oc-box-apply/journal"
+            written.append(json.loads(path.read_text()))
+
+        with unittest.mock.patch.object(checkout, "_write_journal", keep):
+            self.assertEqual(self.apply(payload)["state"], "applied")
+            self.assertEqual(written[0]["make"], ["new", "new/nested"])
+            shutil.rmtree(self.project / "new")
+            written.clear()
+            with unittest.mock.patch.object(checkout, "_PLAIN_LIMIT", 100):
+                self.assertEqual(self.apply(payload)["state"], "applied")
+        self.assertNotIn("make", written[0])  # which an older release refuses
+        self.assertEqual(written[0]["make_numbers"], [1, 2])
 
     def peak(self, action):
         """The most memory ``action`` had allocated at once, in MiB."""

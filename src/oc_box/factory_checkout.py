@@ -17,13 +17,16 @@ the folders are synced.
 place) pairs of originals set aside in the Git folder.
 """
 
+import array
 import bisect
+import collections.abc
 import contextlib
 import ctypes
 import errno
 import fcntl
 import functools
 import hashlib
+import itertools
 import json
 import os
 import secrets
@@ -56,7 +59,11 @@ else:
     )
 
 
-_JOURNAL_LIMIT = 64 * 1024 * 1024  # holds MAX_ENTRIES with long paths
+# Every path shows at least twice in a diff of DIFF_LIMIT, so those of a result
+# take 4 MiB at most. With folders by number that holds its journal, escaped.
+_JOURNAL_LIMIT = 64 * 1024 * 1024
+_PLAIN_LIMIT = 16 * 1024 * 1024  # the largest journal a release from before reads
+_DEPTHS = 64  # more than the parts of any folder above a safe path
 _CHUNK = 1 << 20
 _FILE_LIMIT = 4 * 1024 * 1024 * 1024  # larger ones are not read to compare
 # Labels and signatures the kernel makes itself: right to lose with new content.
@@ -227,13 +234,60 @@ def _sync_staging(git_fd):
     os.fsync(git_fd)
 
 
+# ---- folders ---------------------------------------------------------------------
+class _Folders(collections.abc.Sequence):
+    """Folders above the files of an apply, each held as a number: its file's in
+    ``paths`` times ``_DEPTHS``, plus how many parts of that path it is. Their
+    names are made as they are asked for: with 63 above each file, those of one
+    result take gigabytes."""
+
+    def __init__(self, paths, refs=()):
+        self.paths, self.refs = paths, array.array("q", refs)
+
+    def __len__(self):
+        return len(self.refs)
+
+    def __getitem__(self, index):
+        return self.name(self.refs[index])
+
+    def name(self, ref):
+        number, depth = divmod(ref, _DEPTHS)
+        return "/".join(self.paths[number].split("/", depth)[:depth])
+
+
+def _each_folder(paths):
+    """``(index, depth, folder)`` once for every folder above the sorted
+    ``paths``: those below one folder follow each other, so no name is kept."""
+    before = ""
+    for index, path in enumerate(paths):
+        at, depth = path.find("/"), 1
+        while at >= 0:
+            if not before.startswith(path[: at + 1]):
+                yield index, depth, path[:at]
+            at, depth = path.find("/", at + 1), depth + 1
+        before = path
+
+
+def _first_below(paths, folder):
+    """Where the first of the sorted ``paths`` below ``folder`` is, or None."""
+    at = bisect.bisect_left(paths, folder + "/")
+    return at if at < len(paths) and paths[at].startswith(folder + "/") else None
+
+
+def _by_depth(folders):
+    """The indexes of ``folders``, those nearest the top first."""
+    return sorted(range(len(folders)), key=lambda index: folders[index].count("/"))
+
+
 def _sync(root_fd, git_fd, record):
     """Make what was added, moved or removed survive a power cut: in the staging
     folder, and in every folder above a path of the apply ``record`` is of. One
     that is gone, or is no folder now, is recorded in the folder above it."""
     _sync_staging(git_fd)
-    paths = [op["path"] for op in record["ops"]] + record["make"] + record["remove"]
-    for folder in sorted({""}.union(*(parents(path) for path in paths))):
+    # Every folder an apply made or removed is above one of its files.
+    paths = sorted(op["path"] for op in record["ops"])
+    folders = (folder for _, _, folder in _each_folder(paths))
+    for folder in itertools.chain([""], folders):
         with contextlib.suppress(FileNotFoundError, NotADirectoryError):
             inside = f"{folder}/_" if folder else "_"
             with _parent(root_fd, inside) as (descriptor, _):
@@ -400,25 +454,37 @@ def _repository_layout(names):
 
 def _inside_repository_layouts(root_fd, entries, gone):
     """New or changed paths below a folder that would look like a repository."""
-    added = {}
-    new = [path for path, (_, mode, _) in entries.items() if mode]
+    new = sorted(path for path, (_, mode, _) in entries.items() if mode)
+    above, found = [], set()  # ``above``: (folder, names in it) of the path at hand
+
+    def judge(keep):
+        while len(above) > keep:
+            folder, names = above.pop()
+            with contextlib.suppress(OSError):
+                with _parent(root_fd, folder + "/_") as (descriptor, _):
+                    names |= {
+                        name.casefold()
+                        for name in os.listdir(descriptor)
+                        if f"{folder}/{name}" not in gone
+                    }
+            if _repository_layout(names):
+                at = bisect.bisect_left(new, folder + "/")
+                while at < len(new) and new[at].startswith(folder + "/"):
+                    found.add(new[at])
+                    at += 1
+
     for path in new:
+        keep = 0
+        while keep < len(above) and path.startswith(above[keep][0] + "/"):
+            keep += 1
+        judge(keep)  # nothing further on is below the others
         parts = path.split("/")
-        for index in range(1, len(parts)):
-            folder = "/".join(parts[:index])
-            added.setdefault(folder, set()).add(parts[index].casefold())
-    found = set()
-    for folder, names in added.items():
-        with contextlib.suppress(OSError):
-            with _parent(root_fd, folder + "/_") as (descriptor, _):
-                names |= {
-                    name.casefold()
-                    for name in os.listdir(descriptor)
-                    if f"{folder}/{name}" not in gone
-                }
-        if _repository_layout(names):
-            found.add(folder)
-    return sorted(path for path in new if found.intersection(parents(path)))
+        for depth in range(1, len(parts)):
+            if depth > len(above):
+                above.append(("/".join(parts[:depth]), set()))
+            above[depth - 1][1].add(parts[depth].casefold())
+    judge(0)
+    return sorted(found)
 
 
 def line_endings(project, writeset, *, filemode=True):
@@ -578,10 +644,6 @@ def _plan(
     # every staged path: the workspace writes the index, and sets no limit.
     staged = sorted(path for path in index if path not in gone)
 
-    def holds_staged(folder):
-        at = bisect.bisect_left(staged, folder + "/")
-        return at < len(staged) and staged[at].startswith(folder + "/")
-
     for path, (old, _, _) in sorted(entries.items()):
         if writeset.gitlinks.intersection(parents(path)):
             problems.append(("submodule", path))
@@ -594,7 +656,7 @@ def _plan(
         if index.get(path) != expected or (
             old is None
             and (
-                holds_staged(path)
+                _first_below(staged, path) is not None
                 or any(p in index and p not in gone for p in parents(path))
             )
         ):
@@ -645,10 +707,24 @@ def _plan(
     refuse_problems()
 
     # Folders emptied by the deletions go away, as Git does on checkout.
-    kept = {p for path, (_, mode, _) in entries.items() if mode for p in parents(path)}
-    emptied = {p for path in gone for p in parents(path)} - kept
-    remove, folders = [], {}
-    for folder in sorted(emptied, key=lambda p: -p.count("/")):
+    paths = sorted(entries)  # the order of the journal's ops
+    numbers = [number for number, path in enumerate(paths) if path in gone]
+    deleted = [paths[number] for number in numbers]
+    live = [path for path in paths if path not in gone]
+    emptied = [[] for _ in range(_DEPTHS)]
+    for at, depth, folder in _each_folder(deleted):
+        if _first_below(live, folder) is None:
+            emptied[depth].append(numbers[at] * _DEPTHS + depth)
+    remove, folders, removed = _Folders(paths), [], set()
+
+    def goes(folder):
+        at = _first_below(deleted, folder)
+        return (
+            at is not None and numbers[at] * _DEPTHS + folder.count("/") + 1 in removed
+        )
+
+    for ref in itertools.chain.from_iterable(reversed(emptied)):
+        folder = remove.name(ref)
         with _parent(root_fd, folder) as (above, name):
             info = _lstat(above, name)
             if info is None or not stat.S_ISDIR(info.st_mode):
@@ -656,31 +732,38 @@ def _plan(
             with _open(name, above) as descriptor:
                 inside = [f"{folder}/{child}" for child in os.listdir(descriptor)]
                 attributes = set(_attribute_names(descriptor))
-        if all(child in gone or child in remove for child in inside):
+        if all(child in gone or goes(child) for child in inside):
             # A rollback makes it again, which can give it nothing else.
             if not moved_whole and info.st_uid != os.geteuid():
                 problems.append(("filesystem", folder))
             elif not moved_whole and attributes - set(_KERNEL_LABELS):
                 problems.append(("attributes", folder))
-            remove.append(folder)
-            folders[folder] = [stat.S_IMODE(info.st_mode), info.st_gid]
+            remove.refs.append(ref)
+            removed.add(ref)
+            folders.append(info.st_gid << 12 | stat.S_IMODE(info.st_mode))
 
-    make, groups = set(), {}
-    for path, (old, mode, data) in sorted(entries.items()):
+    make, groups = [[] for _ in range(_DEPTHS)], {}
+    before_path, missing = "", _DEPTHS  # the new file before, and from which depth
+    for number, path in enumerate(paths):
+        old, mode, data = entries[path]
         if not mode:
             continue
-        nearest = ""  # the deepest folder that already exists
-        for folder in parents(path):
-            if folder not in make:
-                info = _walk(root_fd, folder, gone, forbidden)
-                if info is None or folder in gone:
-                    make.add(folder)
-                    continue
-                if info.st_dev != device:
-                    problems.append(("filesystem", path))
-                nearest = folder
+        nearest, made = "", _DEPTHS  # the deepest folder that already exists
+        for depth, folder in enumerate(parents(path), 1):
+            if depth >= missing and before_path.startswith(folder + "/"):
+                made = min(made, depth)  # to be made for the file before
+                continue
+            info = _walk(root_fd, folder, gone, forbidden)
+            if info is None or folder in gone:
+                make[depth].append(number * _DEPTHS + depth)
+                made = min(made, depth)
+                continue
+            if info.st_dev != device:
+                problems.append(("filesystem", path))
+            nearest = folder
+        before_path, missing = path, made
         info = _walk(root_fd, path, gone, forbidden)
-        if info is not None and stat.S_ISDIR(info.st_mode) and path not in remove:
+        if info is not None and stat.S_ISDIR(info.st_mode) and not goes(path):
             problems.append(("untracked", path))
         if mode == "120000" and not _link_stays(
             root_fd, path, data, entries, gone, forbidden
@@ -699,7 +782,7 @@ def _plan(
                 if os.fstat(above).st_mode & stat.S_ISGID:
                     groups[path] = os.fstat(above).st_gid
     refuse_problems()
-    make = sorted(make, key=lambda p: (p.count("/"), p))
+    make = _Folders(paths, itertools.chain.from_iterable(make))
     return _Plan(existing, entries, converted, crlf, groups, make, remove, folders)
 
 
@@ -747,7 +830,7 @@ class Journal:
             os.unlink(temporary, dir_fd=self.directory)
         descriptor = os.open(temporary, _NEW, 0o600, dir_fd=self.directory)
         with os.fdopen(descriptor, "w") as handle:
-            json.dump(record, handle)
+            json.dump(_by_number(record), handle)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(
@@ -776,13 +859,13 @@ class Journal:
             descriptor = os.open(self.name + ".made", _READ, dir_fd=self.directory)
         except FileNotFoundError:
             return {}
-        with os.fdopen(descriptor, "rb") as handle:
-            lines = handle.read(_JOURNAL_LIMIT).split(b"\n")[:-1]  # whole ones
         found = {}
-        for line in lines:
-            with contextlib.suppress(ValueError):
-                number, device, inode = map(int, line.split())
-                found[number] = device, inode
+        with os.fdopen(descriptor, "rb") as handle:
+            for line in handle:
+                with contextlib.suppress(ValueError):
+                    if line.endswith(b"\n"):  # whole ones
+                        number, device, inode = map(int, line.split())
+                        found[number] = device, inode
         return found
 
     def remove(self):
@@ -897,6 +980,27 @@ def _locked(project, check_root=None, git=None):
         raise ApplyError("failed") from None
 
 
+def _by_number(record):
+    """The record as written, its folders as numbers."""
+    written = {k: v for k, v in record.items() if k not in ("make", "remove")}
+    written["make_numbers"] = record["make"].refs.tolist()
+    written["remove_numbers"] = record["remove"].refs.tolist()
+    return written
+
+
+def _for_older(record):
+    """The record with its folders by name where a release from before can read
+    it at that size, else by number: it then refuses it."""
+    room = _PLAIN_LIMIT - len(json.dumps(_by_number(record)))
+    for name in itertools.chain(record["make"], record["remove"]):
+        if room < 0:
+            break
+        room -= len(json.dumps(name)) + 2
+    if room < 0:
+        return _by_number(record)
+    return {**record, "make": list(record["make"]), "remove": list(record["remove"])}
+
+
 def _write_journal(stage_fd, journal):
     """The copy in the checkout, which a release from before the host's own
     journal reads."""
@@ -904,7 +1008,7 @@ def _write_journal(stage_fd, journal):
         os.unlink("journal.tmp", dir_fd=stage_fd)
     descriptor = os.open("journal.tmp", _NEW | os.O_NOFOLLOW, 0o600, dir_fd=stage_fd)
     with os.fdopen(descriptor, "w") as handle:
-        json.dump(journal, handle)
+        json.dump(_for_older(journal), handle)
         handle.flush()
         os.fsync(handle.fileno())
     os.rename("journal.tmp", "journal", src_dir_fd=stage_fd, dst_dir_fd=stage_fd)
@@ -929,9 +1033,21 @@ def _valid_journal(data):
         if len(data) > _JOURNAL_LIMIT:
             raise ValueError
         journal = json.loads(data)
-        paths = [*journal["make"], *journal["remove"]]
+        paths = [op["path"] for op in journal["ops"]]
+        if "make_numbers" in journal:  # a folder above a safe path is safe
+            for part in ("make", "remove"):
+                refs = journal.pop(part + "_numbers")
+                for ref in refs:
+                    number, depth = divmod(ref, _DEPTHS)
+                    if type(ref) is not int or not (
+                        0 <= number < len(paths)
+                        and 0 < depth <= paths[number].count("/")
+                    ):
+                        raise ValueError
+                journal[part] = _Folders(paths, refs)
+        else:
+            paths = [*paths, *journal["make"], *journal["remove"]]
         for op in journal["ops"]:
-            paths.append(op["path"])
             for side in (op["old"], op["new"]):
                 if side is not None and not (
                     side[0] in MODES and OBJECT.fullmatch(side[1])
@@ -945,9 +1061,9 @@ def _valid_journal(data):
             or not (journal["head"] is None or OBJECT.fullmatch(journal["head"]))
             or any(unsafe_path(path) for path in paths)
             or "id" in journal
-            and any(
-                [type(value) for value in journal["folders"][path]] != [int, int]
-                for path in journal["remove"]
+            and (
+                len(journal["folders"]) != len(journal["remove"])
+                or any(type(kept) is not int or kept < 0 for kept in journal["folders"])
             )
         ):
             raise ValueError
@@ -1123,7 +1239,8 @@ def _rollback(root_fd, git_fd, journal, made, moved, *, exact=True):
                 except OSError as error:
                     if error.errno != errno.ENAMETOOLONG:  # then it is not there
                         undone.failed.append(op["path"])
-            for index, path in reversed(list(enumerate(journal["make"]))):
+            for index in reversed(range(len(journal["make"]))):
+                path = journal["make"][index]
                 with contextlib.suppress(OSError), _parent(root_fd, path) as (up, name):
                     info = _lstat(up, name)
                     # Only a folder this apply is recorded to have made; rmdir
@@ -1131,16 +1248,17 @@ def _rollback(root_fd, git_fd, journal, made, moved, *, exact=True):
                     if info and (legacy or made.get(-1 - index) == _identity(info)):
                         os.rmdir(name, dir_fd=up)
             if not legacy:
-                for path in sorted(journal["remove"], key=lambda p: p.count("/")):
+                for index in _by_depth(journal["remove"]):
+                    path = journal["remove"][index]
+                    group, mode = divmod(journal["folders"][index], 4096)
                     try:
-                        _make_again(root_fd, path, *journal["folders"][path])
+                        _make_again(root_fd, path, mode, group)
                     except OSError:
                         undone.failed.append(path)
-            for number, path in sorted(
-                enumerate(journal["remove"]), key=lambda item: item[1].count("/")
-            ):
-                if not legacy or _lstat(dirs_fd, str(number)) is None:
+            for number in _by_depth(journal["remove"]) if legacy else ():
+                if _lstat(dirs_fd, str(number)) is None:
                     continue
+                path = journal["remove"][number]
                 try:
                     with _parent(root_fd, path) as (above, name):
                         info = _lstat(above, name)
@@ -1487,6 +1605,7 @@ def _write(root_fd, git_fd, base, journal, plan, kept, note, made, moved):
         def not_written():
             """The paths that do not hold what this apply was to leave there."""
             written = {op["path"] for _, op in ops if op["new"]}
+            ordered = sorted(written)
             for number, op in ops:
                 path = op["path"]
                 try:
@@ -1501,7 +1620,8 @@ def _write(root_fd, git_fd, base, journal, plan, kept, note, made, moved):
                             )
                         else:
                             good = info is None or (
-                                stat.S_ISDIR(info.st_mode) and path in journal["make"]
+                                stat.S_ISDIR(info.st_mode)  # made for new files
+                                and _first_below(ordered, path) is not None
                             )
                 except FileNotFoundError:
                     good = not op["new"]
@@ -1521,7 +1641,8 @@ def _write(root_fd, git_fd, base, journal, plan, kept, note, made, moved):
                     _move(folder, name, old_fd, str(number), exact=True)
         _sync(root_fd, git_fd, journal)  # safely aside before anything is new
         nothing_changed()  # an edit may have landed since the check
-        for path in sorted(journal["remove"], key=lambda p: -p.count("/")):
+        for index in reversed(_by_depth(journal["remove"])):
+            path = journal["remove"][index]
             with _parent(root_fd, path) as (above, name):
                 try:
                     os.rmdir(name, dir_fd=above)
@@ -1597,7 +1718,7 @@ def apply(
         record["folders"] = plan.folders
         committed = {**record, "state": "committed"}
         # A journal that could not be read back would block recovery.
-        if len(json.dumps(committed)) > _JOURNAL_LIMIT:
+        if len(json.dumps(_by_number(committed))) > _JOURNAL_LIMIT:
             raise ApplyError("limit")
         touching, made, moved = False, {}, {}
 
@@ -1785,7 +1906,7 @@ def apply_in_workspace(
             moved_whole=True,
         )
         committed = {**record, "state": "committed"}
-        if len(json.dumps(committed)) > _JOURNAL_LIMIT:
+        if len(json.dumps(_by_number(committed))) > _JOURNAL_LIMIT:
             raise ApplyError("limit")
 
         def journal(value):
@@ -1917,9 +2038,8 @@ def _write_named(root_fd, git_fd, base, record, plan, moved, git=None):
         _sync(root_fd, git_fd, record)
         nothing_changed()  # an edit may have landed since the check
         # Moved rather than removed, so rolling back restores them exactly.
-        for number, path in sorted(
-            enumerate(record["remove"]), key=lambda item: -item[1].count("/")
-        ):
+        for number in reversed(_by_depth(record["remove"])):
+            path = record["remove"][number]
             with _parent(root_fd, path) as (above, name):
                 _move(above, name, dirs_fd, str(number), exact=False)
         nothing_changed()

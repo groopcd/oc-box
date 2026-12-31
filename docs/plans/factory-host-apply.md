@@ -74,12 +74,17 @@ record, keeping the new content.
   used only under the ID the walk proved.
 - Limits: 20,000 entries, 128 MiB new content (and apart from that of old), path
   depth and length as before. A no-change entry, duplicate path or
-  file-below-file is refused.
+  file-below-file is refused. Each path is measured (2,048 bytes, 64 parts, 255
+  bytes a name) as its record is read, before it is kept or split into its
+  folders, and there is at most one old content for each entry.
 - Memory, measured at 20,000 entries with 128 MiB on each side: the workspace's
   engine adds up to 256 MiB (both sides of one large file) while it describes or
   writes a result. The coordinator adds 145 MiB to read one and keeps the new
   content of every result it can still apply, so up to 512 MiB for four
-  unfinished runs. Apply adds one converted copy of a CRLF file at a time.
+  unfinished runs. Apply adds one converted copy of a CRLF file at a time. With
+  the most folders there can be (20,000 files, each below 63 of its own), apply
+  adds 79 MiB to plan, 77 MiB to read its journal back and 259 MiB for the
+  record of the folders it made. Such a result is very slow to write.
 - Blocked, as before and now on the host: unsafe paths (`.git` in any spelling,
   control and format characters, `..`), submodules and `.gitmodules`, links that
   leave the tree, folders Git would read as a repository, and `.oc-box-id` at
@@ -205,6 +210,12 @@ says when the checkout did not hold it when it finished.
 - Before moving anything the host writes the journal to **its own** Factory state
   folder (`apply-journal.json`), and the same journal into `.git/oc-box-apply/`
   as before, so that an older release can recover after a downgrade.
+- A journal holds each folder apply makes or removes as a number (one of its
+  files, and how deep), never by name: the names of 63 folders above each of
+  20,000 files take gigabytes. Every path shows at least twice in the diff of at
+  most 8 MiB, so by number the largest journal stays below 50 MiB, under the 64
+  MiB it may be. The copy in the project names folders, as earlier releases do,
+  while that stays within the 16 MiB they read.
 - The host recovers only from its own journal; the copy in the project is never
   followed. A set-aside original in `.git/oc-box-apply/old` is put back only if
   it holds the committed content, or if it is the very file the running apply
