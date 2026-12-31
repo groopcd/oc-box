@@ -167,8 +167,52 @@ def _matches_inventory_stamp(recorded, observed, device_remap):
     return recorded == list(observed)
 
 
-def _owner(info, *, private=False):
-    if info.st_uid != os.geteuid() or info.st_mode & (0o077 if private else 0o022):
+def shared_write_hint(home=None):
+    """The command that closes installation folders others can write, or "".
+
+    Only fixed names under the home directory appear in it, never real paths.
+    """
+    home = Path.home() if home is None else Path(home)
+    opened = []
+    for folder in (
+        Path(".local"),
+        Path(".local/share"),
+        layout.INSTALL_PATH,
+        layout.INSTALL_PATH / "releases",
+        layout.LAUNCHER.parent,
+        Path(".local/share/man"),
+        Path(".local/share/man/man1"),
+        Path(".local/share/info"),
+        Path(".local/share/bash-completion"),
+        Path(".local/share/bash-completion/completions"),
+    ):
+        try:
+            fd = os.open(home / folder, _ENTRY)
+        except OSError:
+            continue
+        try:
+            if layout.writable_by_others(os.fstat(fd), fd):
+                opened.append(folder)
+        finally:
+            os.close(fd)
+    commands = []
+    inside = [f for f in opened if f.is_relative_to(layout.INSTALL_PATH)]
+    if inside:
+        commands.append(f"chmod -R go-w ~/{layout.INSTALL_PATH}")
+    if outside := [f"~/{f}" for f in opened if f not in inside]:
+        commands.append("chmod go-w " + " ".join(outside))
+    if not commands:
+        return ""
+    return (
+        "Others can write to oc-box's installation folders. If that is not "
+        "intended, run: " + " && ".join(commands)
+    )
+
+
+def _owner(info, target, *, private=False):
+    if info.st_uid != os.geteuid() or (
+        info.st_mode & 0o077 if private else layout.writable_by_others(info, target)
+    ):
         raise OwnershipError("Installation ownership or permissions are unsafe.")
 
 
@@ -200,7 +244,7 @@ def _home(path):
 def _directory(parent, name, mount, *, private=False):
     fd = os.open(name, _DIR, dir_fd=parent)
     try:
-        _owner(os.fstat(fd), private=private)
+        _owner(os.fstat(fd), fd, private=private)
         if _mount(fd) != mount:
             raise OwnershipError("An installation directory crosses a mount boundary.")
         yield fd
@@ -218,7 +262,7 @@ def _inspect(parent, name, mount):
             if info.st_uid != os.geteuid() or info.st_nlink != 1:
                 raise OwnershipError("An installation link is unsafe.")
         else:
-            _owner(info)
+            _owner(info, fd)
             if not (
                 stat.S_ISDIR(info.st_mode)
                 or (
@@ -420,7 +464,8 @@ def verify_active_launcher(home, release):
                 raise ValueError()
     except (OSError, ValueError):
         raise OwnershipError(
-            "This is not the active launcher. Use the installed launcher or the verified installer."
+            shared_write_hint(home)
+            or "This is not the active launcher. Use the installed launcher or the verified installer."
         ) from None
 
 

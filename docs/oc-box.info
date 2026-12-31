@@ -2847,6 +2847,13 @@ installation owner.  GitHub installations and individual package-manager
 installations have separate preferences.  A preview or failed upgrade
 does not save a new preference.
 
+Upgrading and uninstalling refuse when someone other than you can write
+to the installation folders; a personal group, Ubuntu's default, is
+fine.  ‘oc-box’ then prints the ‘chmod’ command.  An installation made
+by an older release under a ‘002’ umask may not be able to upgrade
+itself at all: run the public installer again, which also restores
+‘--uninstall’.
+
      oc-box upgrade --check
      oc-box upgrade --devel --check
      oc-box upgrade --devel
@@ -7205,20 +7212,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6776
 Node: Commands12756
-Node: Options213669
-Node: Lifecycle and persistence314599
-Node: Distribution images317082
-Node: Sessions and recovery322738
-Node: Devices and host permissions330366
-Node: Resource reports332723
-Node: Configuration and environment335063
-Node: Files354170
-Node: Exit status365080
-Node: Examples366488
-Node: Troubleshooting368656
-Node: Installation and manuals382154
-Node: Authors and license392738
-Node: See also393345
+Node: Options214046
+Node: Lifecycle and persistence314976
+Node: Distribution images317459
+Node: Sessions and recovery323115
+Node: Devices and host permissions330743
+Node: Resource reports333100
+Node: Configuration and environment335440
+Node: Files354547
+Node: Exit status365457
+Node: Examples366865
+Node: Troubleshooting369033
+Node: Installation and manuals382531
+Node: Authors and license393115
+Node: See also393722
 
 End Tag Table
 

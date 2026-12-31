@@ -22,10 +22,12 @@ import stat
 
 if __package__:
     from . import (
+        host_file_open_policy,
         native_runtime_guard,
         workspace_control,
     )
 else:
+    import host_file_open_policy
     import native_runtime_guard
     import workspace_control
 
@@ -511,7 +513,8 @@ def _verify_host_binary(host_binary, expected_digest: str) -> os.stat_result:
         if (
             runtime_safeguard._signature(info) != host_binary.identity
             or not stat.S_ISREG(info.st_mode)
-            or bool(info.st_mode & (stat.S_ISUID | stat.S_ISGID | 0o022))
+            or bool(info.st_mode & (stat.S_ISUID | stat.S_ISGID))
+            or host_file_open_policy.writable_by_others(info, host_binary.fd)
             or not (info.st_mode & 0o111)
             or not 64 <= info.st_size <= _MAX_BINARY
         ):

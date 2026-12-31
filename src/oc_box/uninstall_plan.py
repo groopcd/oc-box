@@ -90,6 +90,9 @@ def prepare_review(request, runtime, *, home=None, workspace_review=None):
         captured = install_ownership.review_installation(runtime, home=home)
     except install_ownership.OwnershipError:
         blockers.append("Automatic removal could not verify the running installation.")
+        if hint := install_ownership.shared_write_hint(home):
+            blockers.append(hint)
+            blockers.append("Then run 'oc-box upgrade --force' and try again.")
     else:
         if type(captured) is install_ownership.FlatInstallPlan:
             installation = captured

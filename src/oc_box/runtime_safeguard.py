@@ -23,6 +23,7 @@ if __package__:
         entrypoint_migration,
         guarded_devices,
         history_recovery,
+        host_file_open_policy,
         lifecycle_output,
         native_preflight,
         native_runtime_guard,
@@ -39,6 +40,7 @@ else:
     import entrypoint_migration
     import guarded_devices
     import history_recovery
+    import host_file_open_policy
     import lifecycle_output
     import native_preflight
     import native_runtime_guard
@@ -350,6 +352,7 @@ class HostBinary:
 def pinned_host(box):
     """Keep the selected real ELF, not a mutable PATH shim, for this invocation."""
     fd = None
+    shared = False
     try:
         found = shutil.which("opencode")
         if found is None:
@@ -358,9 +361,11 @@ def pinned_host(box):
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
         info = os.fstat(fd)
         identity = _signature(info)
+        shared = host_file_open_policy.writable_by_others(info, fd)
         if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_mode & (stat.S_ISUID | stat.S_ISGID | 0o022)
+            shared
+            or not stat.S_ISREG(info.st_mode)
+            or info.st_mode & (stat.S_ISUID | stat.S_ISGID)
             or not info.st_mode & 0o111
             or not 1 <= info.st_size <= _MAX_BINARY
             or os.pread(fd, 4, 0) != b"\x7fELF"
@@ -379,6 +384,11 @@ def pinned_host(box):
     except (OSError, RuntimeError, ValueError):
         if fd is not None:
             os.close(fd)
+        if shared:
+            raise box.BoxError(
+                "Others can write to the host OpenCode program. If that is not "
+                'intended, run: chmod go-w "$(readlink -f "$(command -v opencode)")"'
+            ) from None
         raise box.BoxError(
             "Cannot pin the host OpenCode native executable for guarded startup. "
             "Use the official executable rather than a shell or package-manager shim."
