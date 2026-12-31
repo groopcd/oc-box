@@ -9,7 +9,7 @@ enter real credentials. The top-left account menu shows the signed-in name or
 **Workspace guest** for the one-use-link preview, with **Log out** inside.
 Use `?auth=password&bind=all` to preview the explicit network sign-in variant.
 The HTML never opens a listener.
-See the [web sign-in design](web-sign-in.md) for the proposed launcher modes.
+Password mode is a picture only: oc-box has no named sign-in.
 
 - **Studio** keeps chat, sessions and the inspector side by side. Drag a
   divider, or focus it and use Left/Right (Shift for larger steps, Home/End for
@@ -46,6 +46,3 @@ A live browser manager would need separate authorization for host operations.
 A workspace OpenCode pairing does not grant access to host catalogs,
 terminals, configuration, or backups. This prototype does not implement or
 validate that live integration.
-
-See the [Textual parity checklist](manager-parity.md) for what is represented
-and what still needs design, implementation or validation.

@@ -12,8 +12,6 @@ updates are distinct; read its source and scope qualifications.
   container-to-host channel, its security and the build plan.
 - [Subagent parity for Factory agents](factory-subagent-parity.md): trial
   results, the approved design, its threat model and the Factory roadmap.
-- [Exit-time history synchronization timeout](exit-sync-activity-timeout.md):
-  investigation, recovery design and follow-up observations.
 - [Known-working native OpenCode fallback](native-runtime-fallback.md): update
   preflight and the pending automatic fallback.
 - [Host-owned terminal input](trusted-terminal-input.md): possible clipboard
@@ -22,13 +20,9 @@ updates are distinct; read its source and scope qualifications.
   cleanup.
 - [Podman 5.8.1 uninstall evidence](uninstall-podman-diagnostic.md): source
   audit and guest diagnostic.
-- [Upstream requests](upstream-requests.md): guarantees wanted from OpenCode and
-  Podman, with acceptance criteria.
 
 ## Parts that `oc-box web` uses
 
-- [Manager tab binding](studio-manager-tab-binding.md): origins, pairing and
-  manager document possession.
 - [Stock plain-text Send](studio-manager-stock-send.md): Send from the Original
   OpenCode view.
 - [Chat transcript check after Send](studio-manager-chat-updates.md): the single
@@ -36,10 +30,6 @@ updates are distinct; read its source and scope qualifications.
 - [Conversation reader](web-studio-conversation.md): bounded transcript
   projection.
 - [Text Send](web-studio-send.md): the strict send checks and their outcomes.
-- [Transcript view](web-studio-transcript-view.md): plain-text transcript
-  component.
-- [Composer smoke receipt](web-studio-composer-view.md): dated browser check of
-  the composer.
 - [Guest duplex worker](web-guest-duplex-worker.md): private byte tunnel into
   the container.
 - [Browser worker drain](web-guest-worker-drain.md): accounting for accepted
@@ -47,7 +37,6 @@ updates are distinct; read its source and scope qualifications.
 
 ## Internal parts that are not activated
 
-- [Named sign-in](web-runtime.md): why it was removed, and the decision.
 - [Named owner and stop fence](web-named-stop-fence.md): durable stop intent for
   a named owner.
 - [Stock composer context](studio-manager-stock-composer.md): provider, model
@@ -55,14 +44,8 @@ updates are distinct; read its source and scope qualifications.
 
 ## Records of removed or superseded work
 
-- [Studio integration gates](studio-integration-gates.md): earlier
-  authorization, stop and removal gates.
-- [Owning guest proof](web-studio-guest-owner.md): original workspace owner
-  evidence.
 - [Private managed Gateway](web-studio-managed-gateway.md): includes the durable
   guest fence that still ships.
-- [Guest admission](web-studio-guest.md): confirmation and page grants for a
-  guest.
 
 For current commands, use the [CLI reference](../cli.md). For acceptance status
 and publication requirements, use [Testing](../testing.md),
