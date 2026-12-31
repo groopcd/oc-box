@@ -82,7 +82,10 @@ class ChangelogWorkflowTests(unittest.TestCase):
         self.assertIn("  release:\n    types: [published]\n", refresh)
         self.assertIn("  workflow_call:\n", refresh)
         self.assertIn("needs: github_release", publish)
-        self.assertIn("if: needs.github_release.result == 'success'", publish)
+        self.assertIn(
+            "if: ${{ !cancelled() && needs.github_release.result == 'success' }}",
+            publish,
+        )
         self.assertIn(
             "uses: ./.github/workflows/refresh-release-changelog.yml", publish
         )
@@ -143,7 +146,11 @@ class AnnouncementWorkflowTests(unittest.TestCase):
             "inputs.run_linkedin": False,
             "inputs.skip_linkedin": False,
             "vars.LINKEDIN_ANNOUNCEMENTS": "true",
+            "cancelled()": False,
+            "needs.candidate.result": "success",
+            "needs.build.result": "success",
             "needs.candidate.outputs.route": "legacy",
+            "needs.candidate.outputs.reused": "false",
             "needs.candidate.outputs.release_skip_linkedin": "false",
             "needs.publish.result": "success",
             "needs.build.outputs.publish_validated": "true",
@@ -211,7 +218,13 @@ class AnnouncementWorkflowTests(unittest.TestCase):
             ("requested", "", False, "false", True),
             ("skip-input", "", True, "false", False),
             ("release-body-skip", "", False, "true", False),
-            ("unrelated-marker", "<!-- linkedin-image:readme-tui -->", False, "false", True),
+            (
+                "unrelated-marker",
+                "<!-- linkedin-image:readme-tui -->",
+                False,
+                "false",
+                True,
+            ),
             ("linkedin-skip", "<!-- linkedin:skip -->", False, "false", False),
             ("oc-box-skip", "<!-- oc-box: skip-linkedin -->", False, "false", False),
         )
@@ -250,6 +263,8 @@ class AnnouncementWorkflowTests(unittest.TestCase):
                 "needs.source.result": "success",
                 "needs.distros.result": "success",
                 "needs.codeql.result": "success",
+                "needs.sdk_audit.result": "skipped",
+                "needs.candidate.outputs.reused": "false",
                 "needs.build.result": "success",
                 "needs.github_release.result": "success",
                 "needs.candidate.outputs.release_draft": "true",
@@ -906,9 +921,7 @@ class SelectedDevelToolFenceTests(unittest.TestCase):
         before = source.index("name: Validate tag and approval before selecting source")
         checkout = source.index("uses: actions/checkout@")
         verify = source.index("name: Verify selected devel tool approval fence")
-        dependencies = source.index(
-            "name: Install hash-locked card renderer"
-        )
+        dependencies = source.index("name: Install hash-locked card renderer")
         secret = source.index("BUFFER_API_KEY: ${{ secrets.BUFFER_API_KEY }}")
         execution = source.index('args=("$ACTION")')
         self.assertLess(before, checkout)

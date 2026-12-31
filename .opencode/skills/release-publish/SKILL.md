@@ -131,6 +131,20 @@ verifying published GitHub/PyPI artifacts. Read
     `CONTRIBUTING.md#studio-exact-byte-publication` using
     `tools/studio_release.py` and the `STUDIO_RELEASE_APPROVAL` Actions
     variable.
+- **Preview, then publish within six hours:**
+  - Dispatch `publish.yml` with `publish=false` on the exact commit, from any
+    branch of `groopcd/oc-box`. Fast-forward and tag that same commit, then
+    dispatch `publish=true`. A merge commit is a new commit and runs everything.
+  - The publish run then skips `source`, `distros` and `codeql`; build,
+    `pip-audit` and the plugin SDK audit still run. Its `prior_validation`
+    summary must link the run it reused. Jobs skipped without that link, outside
+    an already published release, are a release blocker.
+  - Studio publications and `release` events never reuse.
+  - Let the preview finish first: an unfinished run of the commit, or a rerun of
+    the publish run, runs everything.
+  - If `github_release` or `publish` reports an expired reuse, use **Re-run all
+    jobs**, not **Re-run failed jobs**. Rules:
+    `docs/release-security.md#reusing-validation-when-publishing`.
 - **Draft-first immutable upload (mandatory):**
   - GitHub Immutable Releases are enabled on `groopcd/oc-box` and required by
     `tools/studio_release.py` and `.github/workflows/publish.yml`.

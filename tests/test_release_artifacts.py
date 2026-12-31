@@ -1573,11 +1573,22 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
             ),
             2,
         )
-        self.assertIn("needs: [candidate, source, distros, codeql, build]", workflow)
+        self.assertIn(
+            "needs: [candidate, source, distros, codeql, sdk_audit, build]", workflow
+        )
         github_release_job = workflow.split("\n  github_release:\n", 1)[1].split(
             "\n  publish:\n", 1
         )[0]
-        self.assertIn("success() &&", github_release_job)
+        # Skipped validation disables the implicit success(), so every gate is named.
+        for requirement in (
+            "always() &&\n      !cancelled() &&",
+            "needs.candidate.result == 'success' &&",
+            "needs.source.result == 'success' &&",
+            "needs.distros.result == 'success' &&",
+            "needs.codeql.result == 'success'",
+            "needs.build.result == 'success' &&",
+        ):
+            self.assertIn(requirement, github_release_job)
         self.assertIn("needs.candidate.outputs.route == 'legacy'", github_release_job)
         self.assertIn(
             "needs.candidate.outputs.release_draft == 'true'", github_release_job
@@ -1603,7 +1614,7 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
             "\n  linkedin:\n", 1
         )[0]
         self.assertIn(
-            "needs: [candidate, source, distros, codeql, build, github_release]",
+            "needs: [candidate, source, distros, codeql, sdk_audit, build, github_release]",
             publish_job,
         )
         self.assertIn("always() &&", publish_job)

@@ -29,7 +29,11 @@ once the release is public. Changelog refresh does not block the PyPI upload.
 The release workflow runs the full per-branch source and package CI matrix
 (including native smoke tests), the seven distro dependency checks, CodeQL
 (Python, JavaScript/TypeScript and GitHub Actions), and `pip-audit` on the resolved
-Python 3.13 release build and test environment. The audit includes build backend
+Python 3.13 release build and test environment. A publish run may take the
+source, distro and CodeQL results from an earlier run of the same commit; see
+[reusing validation](#reusing-validation-when-publishing).
+
+The `pip-audit` gate includes build backend
 requirements, publishing validation tools and the extras present in that branch's
 `pyproject.toml`. Build uses that environment without resolving a second set of
 build dependencies and exports `SOURCE_DATE_EPOCH` from the pinned candidate
@@ -49,9 +53,10 @@ the ordinary oc-box installation. Workflow top-level permissions stay
 `distros`, `codeql`, and `build`) all run strictly read-only — no third-party
 PyPI installation or `sudo` ever runs with `contents: write`. Because GitHub's
 REST API hides draft releases from `contents: read` tokens, only the stdlib-only
-`candidate` job and the `github_release` job use `contents: write` without PyPI
-OIDC (`id-token: write`); `candidate` passes a minimal, body-stripped
-`draft-release-metadata` artifact to `build`, while `github_release` re-fetches
+`publication_status` job and the `github_release` job use `contents: write`
+without PyPI OIDC (`id-token: write`); `publication_status` passes a minimal,
+body-stripped `draft-release-metadata` artifact to `build`, while
+`github_release` re-fetches
 the live draft, re-verifies PyPI absence and channel-head/pagination eligibility
 before attaching assets or flipping `draft=false`. It refuses draft attachments
 outside the checked bundle, confirms the complete live inventory and every
@@ -96,6 +101,43 @@ read-only job parses the SARIF using the event checkout. The Python audit
 reads the snapshotted manifest without running the other branch's scripts.
 A separate upload job handles the SARIF with `security-events: write`; it uses
 the matching source only for file fingerprints and does not execute it.
+
+## Reusing validation when publishing
+
+The `publish=false` run and the `publish=true` run after it normally cover the
+same commit. The publish run therefore skips `source`, `distros` and `codeql`
+when its `prior_validation` job (`tools/check_prior_validation.py`, `contents`
+and `actions` read only) finds that they already passed. It reads the runs of
+`publish.yml` in `groopcd/oc-box` for exactly the candidate commit, the most
+recently started attempt first, leaving out itself and runs where all three were
+skipped (they reused a result or stopped earlier). The first one left decides,
+and is reused only if:
+
+- it is a `workflow_dispatch` run whose source is this repository, not a fork.
+  Any branch counts, because the commit fixes both the workflow and the source;
+- it completed successfully, all three job groups are there, and every one of
+  their jobs succeeded in its latest attempt;
+- it was created at most six hours ago. Rerunning it does not move that time.
+
+Everything else runs every job: no such run, a run or rerun started later whose
+validation failed, any other unfinished `publish.yml` run of the commit (so let
+the preview finish before publishing), an incomplete listing or any API error.
+`release` events, Studio publications and reruns of the publish run never look
+for one. To validate again, run `publish=false` again. This is the only skipped
+job that does not block publication: the same checks of the same commit passed,
+and the publish run verified it.
+
+The publish run still builds and checks the artifacts and runs the `pip-audit`
+gate. When it reuses, `sdk_audit` also repeats the plugin SDK `npm audit` from
+the skipped source jobs, because advisories appear over time; a new audit in
+`ci.yml`, `distros.yml` or `security-codeql.yml` must be repeated the same way.
+The website's `npm audit` stays in the Pages build.
+
+A reuse expires six hours after the earlier run was created. `github_release` and
+`publish` check this before anything else, since **Re-run failed jobs** keeps the
+earlier decision. After it expires use **Re-run all jobs**, which never reuses
+and runs every job, including for a release already published on GitHub but not
+yet on PyPI.
 
 ## Reading OWASP coverage
 

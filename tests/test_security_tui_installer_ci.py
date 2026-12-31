@@ -1061,6 +1061,7 @@ class L10WorkflowAndEditorialHardeningTests(unittest.TestCase):
                                 "needs.candidate.result": cand_res,
                                 "needs.candidate.outputs.route": route,
                                 "needs.candidate.outputs.already_published": already,
+                                "needs.candidate.outputs.reused": "false",
                             },
                         ),
                         expected,
