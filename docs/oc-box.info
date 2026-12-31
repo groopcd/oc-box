@@ -2487,15 +2487,20 @@ Default purge retains project files and host archive conversations.
 Host archives hold main conversations only, so subagent transcripts are
 deleted with the private volume.  It attempts a final history sync while
 the project and container exist.  If that sync fails, the private volume
-is retained for recovery.  If the project was already deleted, there is
-no final sync; the last host archives remain.  For a **standalone**
-workspace, conversations, configuration, and authentication live only in
-the container's private home volume and are not mirrored to host
-OpenCode: purge skips host history sync and permanently deletes that
-container-local state while retaining host project files (unless ‘--all’
-is given).  Back up a standalone workspace with ‘oc-box backup’ before
-purging it if you want to preserve its conversations, configuration, or
-auth.
+is retained for recovery.  If the container is missing but the private
+volume remains, for example after ‘podman system prune’, plain purge
+refuses and deletes nothing: run ‘oc-box sync’, which recreates the
+container, then purge again.  A workspace whose first setup never
+created a container holds no conversations and is removed as before.  If
+the project was already deleted, or its directory now belongs to another
+workspace, there is no final sync; the last host archives remain and
+purge says so.  For a **standalone** workspace, conversations,
+configuration, and authentication live only in the container's private
+home volume and are not mirrored to host OpenCode: purge skips host
+history sync and permanently deletes that container-local state while
+retaining host project files (unless ‘--all’ is given).  Back up a
+standalone workspace with ‘oc-box backup’ before purging it if you want
+to preserve its conversations, configuration, or auth.
 
 Before removing the active registry, plain purge also retains its
 verified archive JSON files and minimal workspace/project provenance
@@ -7222,20 +7227,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6776
 Node: Commands12756
-Node: Options214312
-Node: Lifecycle and persistence315611
-Node: Distribution images318094
-Node: Sessions and recovery323750
-Node: Devices and host permissions331378
-Node: Resource reports333735
-Node: Configuration and environment336075
-Node: Files355182
-Node: Exit status366092
-Node: Examples367500
-Node: Troubleshooting369668
-Node: Installation and manuals383166
-Node: Authors and license393750
-Node: See also394357
+Node: Options214706
+Node: Lifecycle and persistence316005
+Node: Distribution images318488
+Node: Sessions and recovery324144
+Node: Devices and host permissions331772
+Node: Resource reports334129
+Node: Configuration and environment336469
+Node: Files355576
+Node: Exit status366486
+Node: Examples367894
+Node: Troubleshooting370062
+Node: Installation and manuals383560
+Node: Authors and license394144
+Node: See also394751
 
 End Tag Table
 
