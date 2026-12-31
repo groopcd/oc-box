@@ -112,6 +112,8 @@ REASONS = {
     "large": "A file to be changed is over 256 MiB in your checkout, too large to "
     "compare.",
     "busy": "Another apply is running on this checkout.",
+    "memory": "Git needed more memory on the checkout than Factory allows it.",
+    "time": "Git took longer on the checkout than Factory allows it.",
     "interrupted": "An earlier apply did not finish. Recover it first.",
     "failed": "The changes could not be written. The checkout was left as it was.",
     "kept": "Files changed during apply were kept. Compare them with HEAD.",
@@ -255,7 +257,7 @@ def _digest_of(base, made):
 # ---- the checkout ---------------------------------------------------------------
 def _run_git(project, args, env, allowed, data=None):
     try:
-        done = subprocess.run(
+        done = factory_sandbox.bounded_run(
             [
                 "/usr/bin/git",
                 "--no-pager",
@@ -269,11 +271,11 @@ def _run_git(project, args, env, allowed, data=None):
             ],
             env=env,
             input=data or b"",
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
             timeout=120,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except factory_sandbox.OverLimit as error:
+        raise ApplyError(error.limit) from None
+    except OSError:
         raise ApplyError("repository") from None
     if done.returncode not in allowed:
         raise ApplyError("repository")
@@ -1316,7 +1318,7 @@ for role in ("AUTHOR", "COMMITTER"):
 command = ["git", "-C", clone, "-c", "core.hooksPath=/dev/null",
            "-c", "core.attributesFile=/dev/null", "-c", "core.fsmonitor=false",
            # No background upkeep: the copy is removed right after the step.
-           "-c", "maintenance.auto=false", "-c", "gc.auto=0"]
+           "-c", "maintenance.auto=false", "-c", "gc.auto=0"] + PACKING
 
 
 def run(*a, **options):
@@ -1452,10 +1454,9 @@ if settled_in:  # back where they belong, before anything is compared
         git("update-index", "--add", "--cacheinfo", entry)
         git("update-index", "--force-remove", "--", aside)
     resolved = commit_on(base, text("write-tree"))
-changed = git("diff-tree", "-r", "-z", "--no-renames", "--name-only",
-              tree(marker), tree(resolved)).split(b"\0")
+changed = {path for _, path in differences(tree(marker), tree(resolved))}
 # The resolver may only touch what collided, so it cannot drop other work.
-if not {name(path) for path in changed if path} <= conflicted:
+if not changed <= conflicted:
     done({"error": "conflicts"})
 
 
@@ -1494,11 +1495,10 @@ if not descends(previous, fixed):
 differences(tree(base), tree(fixed))  # bounded, before anything walks them
 if tree(fixed) == tree(previous):
     done({"unchanged": True})
-changed = git("diff-tree", "-r", "-z", "--no-renames", "--name-only",
-              tree(previous), tree(fixed)).split(b"\0")
+changed = [path for _, path in differences(tree(previous), tree(fixed))]
 commit = commit_on(base, tree(fixed))
 git("update-ref", "HEAD", commit)
-done({"head": commit, "changed": [name(path) for path in changed if path]})
+done({"head": commit, "changed": changed})
 """
 )
 
@@ -1616,12 +1616,8 @@ data, diff = frames()
 head = fetch(data, "refs/factory/combined")
 # The copy as the user's checkout is: undo what preparing changed in it.
 git("reset", "-q", "--hard", base)
-tokens = git("diff-tree", "-r", "-z", "--no-renames", "--no-abbrev",
-             tree(base), tree(head)).split(b"\0")
-changes = []
-for index in range(0, len(tokens) - 1, 2):
-    fields = tokens[index].decode("ascii").lstrip(":").split()
-    changes.append((fields[4], name(tokens[index + 1]), fields[1], fields[3]))
+changes = [(fields[4], path, fields[1], fields[3])
+           for fields, path in differences(tree(base), tree(head))]
 
 
 def blob(oid):
@@ -2865,7 +2861,8 @@ def _handler(function):
             return {"error": "sandbox"}
         except factory_agent.AgentError as error:
             limit = {"limit": error.limit} if error.limit else {}
-            return {"error": "artifact" if error.code == "bundle" else "engine", **limit}
+            named = error.code in ("bundle", "limit")
+            return {"error": "artifact" if named else "engine", **limit}
 
     return handle
 

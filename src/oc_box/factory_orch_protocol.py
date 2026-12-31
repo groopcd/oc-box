@@ -310,6 +310,8 @@ RESULT_LIMITS = {
     "objects": "The agents' commits hold more than 400,000 Git objects.",
     "folders": "The changes touch more than 100,000 folders.",
     "history": "The agents' commit history lists more than 400,000 changes.",
+    "memory": "Git needed more than 2 GiB of memory on the agents' work.",
+    "time": "Reading the agents' work took longer than Factory allows.",
 }
 REASON_TEXT = {
     "plan": "The planner did not return a usable plan.",

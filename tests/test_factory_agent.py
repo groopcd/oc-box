@@ -171,6 +171,52 @@ class FlagTests(unittest.TestCase):
                     )
 
 
+class StatusReadingTests(unittest.TestCase):
+    """Collecting reads "git status" as it comes, however long it is."""
+
+    def run_beside(self, status, argv, memory):
+        """Run a collection script where ``git status`` prints ``status``, a
+        program, with at most ``memory`` bytes of data in any process."""
+        folder = Path(tempfile.mkdtemp(prefix="oc-box-status-"))
+        self.addCleanup(shutil.rmtree, folder, True)
+        (folder / "clone").mkdir()
+        git_ = folder / "git"
+        git_.write_text(
+            f"#!{sys.executable} -I\nimport sys\n"
+            f"if 'status' in sys.argv:\n    {status}\n"
+            "elif 'rev-list' in sys.argv:\n    print(0)\n"
+        )
+        git_.chmod(0o755)
+        process = subprocess.Popen(
+            argv,
+            cwd=folder,
+            env={"PATH": f"{folder}:/usr/bin:/bin", "TMPDIR": str(folder)},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        resource.prlimit(process.pid, resource.RLIMIT_DATA, (memory, memory))
+        output, errors = process.communicate(timeout=120)
+        self.assertEqual(process.returncode, 0, errors.decode()[-500:])
+        return output.decode().split()
+
+    def test_the_uncommitted_files_are_counted_as_they_are_listed(self):
+        endless = (
+            "try:\n        while True: sys.stdout.write('?? f\\0' * 10000)\n"
+            "    except BrokenPipeError: pass"
+        )
+        limits = json.dumps({**factory_result.limits(), "objects": 1000})
+        argv = [sys.executable, "-I", "-B", "-c", factory_agent._SIZE_SCRIPT]
+        said = self.run_beside(endless, [*argv, "clone", "", limits], 200 << 20)
+        self.assertEqual(said, ["objects"])
+
+    def test_the_status_script_does_not_hold_the_listing(self):
+        # A hundred megabytes of names.
+        long = "sys.stdout.writelines(f'?? {n:047}\\n' for n in range(2_000_000))"
+        argv = ["/bin/sh", "-c", factory_agent._STATUS_SCRIPT, "sh", "base", "0"]
+        said = self.run_beside(long, argv, 64 << 20)
+        self.assertEqual(said, ["uncommitted", "0"])
+
+
 class TeardownTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(os.path.realpath(tempfile.mkdtemp()))
@@ -745,7 +791,7 @@ class CollectLimitTests(AgentFixture):
         self.assertEqual(status, 0, output)
         return agent
 
-    def refused(self, agent, limit, **options):
+    def refused(self, agent, limit, code="bundle", **options):
         """Collect, expect ``limit``, and return what it ran."""
         ran, real = [], agent._run
 
@@ -757,7 +803,7 @@ class CollectLimitTests(AgentFixture):
             with self.assertRaises(factory_agent.AgentError) as raised:
                 agent.collect(**options)
         error = raised.exception
-        self.assertEqual((error.code, error.limit), ("bundle", limit))
+        self.assertEqual((error.code, error.limit), (code, limit))
         return ran
 
     def test_commits_over_a_limit_are_refused_before_they_are_bundled(self):
@@ -786,6 +832,35 @@ class CollectLimitTests(AgentFixture):
         self.assertNotIn(factory_agent._STATUS_SCRIPT, [a for argv in ran for a in argv])
         status, output = self.work_as(agent, "git status --porcelain")
         self.assertEqual(output, "?? big\n")
+
+    def test_a_helper_over_its_memory_or_time_says_which(self):
+        agent = self.worked("true")
+        hungry = ["/usr/bin/python3", "-I", "-c", "bytearray(3 << 30)"]
+        for limit, argv, options in (
+            ("memory", hungry, {}),
+            ("time", ["sleep", "30"], {"timeout": 1}),
+        ):
+            with self.subTest(limit):
+                with self.assertRaises(factory_agent.AgentError) as raised:
+                    agent.run_step(argv, system=True, **options)
+                self.assertEqual(raised.exception.limit, limit)
+        # The project's own commands are not held to it.
+        self.assertEqual(agent.run_step(hungry).returncode, 0)
+
+    def test_a_status_git_cannot_hold_ends_the_collection_by_name(self):
+        # A committed tree of a million files, which "status" would queue whole.
+        script = (
+            "tree=$(printf '100644 blob %s\\tf\\n' $(echo | git hash-object -w --stdin)"
+            " | git mktree)\n"
+            "for depth in 1 2 3 4 5 6; do\n"
+            "  tree=$(for n in 0 1 2 3 4 5 6 7 8 9; do\n"
+            "    printf '040000 tree %s\\td%s\\n' $tree $n; done | git mktree)\n"
+            "done\n"
+            "git update-ref HEAD $(git commit-tree $tree -p HEAD -m many)\n"
+        )
+        agent = self.worked(script)
+        with unittest.mock.patch.object(factory_sandbox, "MEMORY_LIMIT", 96 << 20):
+            self.refused(agent, "memory", code="limit")
 
     def test_the_review_refuses_by_itself_whatever_the_copy_said(self):
         agent = self.worked(f"{self.ZEROS} && {self.COMMIT}")

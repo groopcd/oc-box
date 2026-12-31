@@ -1917,7 +1917,10 @@ class Engine:
                 "server": "server",
                 "api": "server",
                 "guard": "server",
-            }.get(error.code, "artifact" if error.code == "bundle" else "engine")
+            }.get(
+                error.code,
+                "artifact" if error.code in ("bundle", "limit") else "engine",
+            )
             detail = f"over-{error.limit}" if error.limit else error.code
             reply = _failure(sequence, code, detail)
         except Exception as error:

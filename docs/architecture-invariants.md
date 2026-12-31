@@ -558,6 +558,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     included, as it is read and before anything merges or reads a tree. A new
     step that imports or walks commits goes through these. A bundle is not read over
     `_BUNDLE_LIMIT`, nor a checkout file over twice `MAX_CONTENT`.
+  - Every launch with `_STEP_ENV` gets `factory_sandbox.MEMORY_LIMIT`; Git run
+    outside a sandbox goes through `bounded_run` or `limit_memory`. Both name a
+    refusal. It is the backstop, not the limit: trees of agent commits are walked
+    by `differences` in the scripts, never listed by `diff-tree`, `log --raw` or
+    a captured `status`, because Git queues a listing before it prints.
   - A result can hold `MAX_CONTENT` of new content and as much old. The derive
     script writes it to a file entry by entry and the stages read it that way:
     nothing outside the script holds more than one entry, plus the new content
