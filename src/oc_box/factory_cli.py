@@ -1335,6 +1335,7 @@ def _orchestrate(box, client, path, data, args):
             if detail:
                 print(detail)
             _print_unrestored(protocol, _every_unrestored(ask, run, shown))
+            sys.stdout.flush()  # redirected, the error below would overtake a name
             result = shown["result"]
             if action == "recover":
                 if shown["recoverable"]:

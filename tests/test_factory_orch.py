@@ -3758,6 +3758,31 @@ class UnrestoredTests(OrchestratorCase):
         self.assertIn(self.NAMES[-1], said)
         self.assertIn("git checkout HEAD --", said)
 
+    def test_a_redirected_recoverys_error_comes_after_the_names(self):
+        run_id = self.recovered(factory_checkout.ApplyError("incomplete", self.NAMES))
+        box = SimpleNamespace(
+            state_root=lambda: self.root / "state", BoxError=RuntimeError
+        )
+        args = argparse.Namespace(action="recover", run_id=run_id, json=False)
+        with tempfile.TemporaryFile("w+") as out:  # buffered, as when redirected
+            with contextlib.redirect_stdout(out):
+                with self.assertRaises(RuntimeError) as raised:
+                    factory_cli._orchestrate(
+                        box,
+                        factory_client,
+                        self.registration,
+                        {"id": WORKSPACE},
+                        args,
+                    )
+            # The launcher writes the error to stderr, unbuffered, here the same file.
+            os.write(out.fileno(), f"oc-box: {raised.exception}\n".encode())
+            out.seek(0)
+            lines = out.read().splitlines()
+        self.assertEqual([line for line in lines if "dir/" in line], [
+            f"  {name}" for name in self.NAMES
+        ])
+        self.assertEqual(lines[-1], f"oc-box: {raised.exception}")
+
     def test_long_names_alike_are_kept_apart_and_whole(self):
         alike = "deep/" * 250  # longer than what other lists cut names to
         names = [f"{alike}{number:03d}.txt" for number in range(150)]
