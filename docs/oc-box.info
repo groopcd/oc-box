@@ -2517,11 +2517,12 @@ Sync covers the project folder and, on 2.x, its git repository.  After
 the final sync, plain purge also looks in the workspace for main
 conversations sync did not cover: from any other folder, or left in the
 database of the other OpenCode major after a version change.  If it
-finds some, or cannot look, it deletes nothing and lists them: keep them
-with ‘oc-box backup’, or export what you need with ‘opencode session
-export ID > FILE’ (1.x: ‘opencode export ID > FILE’) into the project
-folder, then purge with ‘--discard-unsynced’.  Empty conversations and
-subagents' do not count.
+finds some, or cannot look, it deletes nothing and lists them.  ‘oc-box
+backup’ keeps all of them.  Those from other folders can also be saved
+as files: with the workspace open, run ‘opencode session export ID >
+FILE’ (1.x: ‘opencode export ID > FILE’) in ‘oc-box terminal’.  Export
+cannot see the other major's database.  Then purge with
+‘--discard-unsynced’.  Empty conversations and subagents' do not count.
 
 A workspace whose first setup never created a container holds no
 conversations and is removed without the option.  So is an unfinished
@@ -7285,20 +7286,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6797
 Node: Commands12777
-Node: Options216732
-Node: Lifecycle and persistence319034
-Node: Distribution images321517
-Node: Sessions and recovery327173
-Node: Devices and host permissions334801
-Node: Resource reports337158
-Node: Configuration and environment339498
-Node: Files358605
-Node: Exit status369515
-Node: Examples370923
-Node: Troubleshooting373091
-Node: Installation and manuals386589
-Node: Authors and license397173
-Node: See also397780
+Node: Options216839
+Node: Lifecycle and persistence319141
+Node: Distribution images321624
+Node: Sessions and recovery327280
+Node: Devices and host permissions334908
+Node: Resource reports337265
+Node: Configuration and environment339605
+Node: Files358712
+Node: Exit status369622
+Node: Examples371030
+Node: Troubleshooting373198
+Node: Installation and manuals386696
+Node: Authors and license397280
+Node: See also397887
 
 End Tag Table
 
