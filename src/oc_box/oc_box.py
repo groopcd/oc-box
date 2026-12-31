@@ -8195,6 +8195,48 @@ def _may_hold_conversations(path, data):
     return _home_volume_exists(data)
 
 
+# Main conversations holding something, read from the workspace's own database.
+# On 2.x, switching the agent, model or folder alone is nothing to lose.
+_MAIN_CONVERSATIONS = """
+import json, sqlite3, sys
+path, major = sys.argv[1:]
+sessions, messages, kinds = "session", "message", ""
+if major == "2":
+    sessions, messages = "session_v2", "session_message"
+    kinds = ("AND m.type NOT IN ('agent-switched', 'model-switched', "
+             "'location-switched', 'idle')")
+db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30)
+rows = db.execute(
+    f"SELECT s.id FROM {sessions} s WHERE s.parent_id IS NULL AND EXISTS "
+    f"(SELECT 1 FROM {messages} m WHERE m.session_id = s.id {kinds})"
+)
+print(json.dumps([row[0] for row in rows]))
+"""
+
+
+def _uncopied_conversations(path, data):
+    """Main conversations in the running container that sync does not cover."""
+    major = opencode_compat.major(data.get("opencode_version", "1.0.0"))
+    name = "oc-box-v2.db" if major == 2 else "opencode.db"
+    database = data["home"] + "/.local/share/opencode/" + name
+    result = run(
+        exec_command(
+            data,
+            ["python3", "-I", "-S", "-c", _MAIN_CONVERSATIONS, database, str(major)],
+        ),
+        capture=True,
+        check=False,
+        timeout=120,
+    )
+    try:
+        found = json.loads(result.stdout) if result.returncode == 0 else None
+    except ValueError:
+        found = None
+    if not isinstance(found, list) or not all(map(valid_session_id, found)):
+        raise BoxError("Could not check which conversations sync covers.")
+    return sorted(set(found) - set(session_state(path).get("sessions", [])))
+
+
 def _why_sync_cannot_rebuild(data, project):
     """What stops 'sync' from recreating a missing container, and the remedy."""
     again = f"'oc-box sync --workspace {data['id']}'"
@@ -8426,6 +8468,7 @@ def purge(path, data, args, *, before_effects=None):
         and not (args.delete_sessions or args.all)
         and not skip_history
     )
+    major_version = opencode_compat.major(data.get("opencode_version", "1.0.0"))
     sync_source = blocked = None
     if sync_expected:
         if not project.is_dir():
@@ -8458,7 +8501,7 @@ def purge(path, data, args, *, before_effects=None):
             sync_source = None
     # Keep default purge history-preserving even if the previous exit was
     # interrupted. A failed sync leaves the volume intact for manual recovery.
-    synced = False
+    synced, left = False, []
     try:
         if sync_source:
             try:
@@ -8478,6 +8521,36 @@ def purge(path, data, args, *, before_effects=None):
                 )
                 if not discard:
                     raise
+        if synced:
+            # Sync covers the project folder and its repository only.
+            try:
+                left = _uncopied_conversations(path, data)
+            except BoxError as exc:
+                if not discard:
+                    raise BoxError(f"{exc} Nothing was deleted. {discard_hint}") from exc
+                startup_output.line(
+                    f"oc-box: {exc} Continuing, as requested.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        if left:
+            export = "opencode export" if major_version == 1 else "opencode session export"
+            found = (
+                f"{len(left)} conversation(s) in this workspace are from folders "
+                f"that sync does not cover and are not on the host: "
+                f"{', '.join(left[:10])}{' and more' if len(left) > 10 else ''}."
+            )
+            if not discard:
+                raise BoxError(
+                    f"{found} Nothing was deleted. Save what you need inside the "
+                    f"workspace with '{export} ID > FILE' into the project folder, "
+                    f"or back it up with 'oc-box backup'. {discard_hint}"
+                )
+            startup_output.line(
+                f"oc-box: {found} Deleting them, as requested.",
+                file=sys.stderr,
+                flush=True,
+            )
     finally:
         stop_container(data)
     if not standalone:
@@ -8507,6 +8580,9 @@ def purge(path, data, args, *, before_effects=None):
             else " The restore never finished, so nothing was synced to the host;"
             " keep the backup you restored from."
             if data.get("restore_incomplete")
+            else " Project files retained. Conversations that sync does not cover"
+            " were deleted; the rest of the history is on the host."
+            if left
             else " Project files and OpenCode history retained."
             if synced
             else " Project files retained. There was no final history sync: only"

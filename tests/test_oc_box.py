@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -1057,7 +1058,7 @@ class WorkspaceTests(unittest.TestCase):
                 self.remove.assert_called_once()
                 self.assertIn("There was no final history sync", output)
 
-    def purge_with_container(self, sync, **options):
+    def purge_with_container(self, sync, *, left=(), **options):
         args = argparse.Namespace(
             yes=True, all=False, delete_sessions=False, discard_unsynced=False
         )
@@ -1069,6 +1070,15 @@ class WorkspaceTests(unittest.TestCase):
                 box, "inspect_owned", return_value={"State": {"Running": True}}
             ),
             patch.object(box, "sync_sessions", side_effect=sync) as synced,
+            patch.object(
+                box,
+                "_uncopied_conversations",
+                **(
+                    {"side_effect": left}
+                    if isinstance(left, BaseException)
+                    else {"return_value": list(left)}
+                ),
+            ),
             patch.object(box, "podman", return_value=self.completed(0)),
             patch.object(box, "stop_container"),
             patch.object(box, "remove_resources") as remove,
@@ -1195,6 +1205,86 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaisesRegex(box.BoxError, "nothing was deleted"):
             self.purge_without_container(volume=0)
         self.remove.assert_not_called()
+
+    def test_purge_keeps_conversations_that_sync_does_not_cover(self):
+        self.record(ready=True)
+        left = ["ses_elsewhere", "ses_other"]
+        with self.assertRaises(box.BoxError) as refused:
+            self.purge_with_container(None, left=left)
+        message = str(refused.exception)
+        for expected in ("2 conversation", *left, "nothing was deleted", "--discard-unsynced"):
+            self.assertIn(expected.lower(), message.lower())
+        self.synced.assert_called_once()
+        self.remove.assert_not_called()
+        output = self.purge_with_container(None, left=left, discard_unsynced=True)
+        self.remove.assert_called_once()
+        self.assertIn("ses_elsewhere", output)
+        self.assertNotIn("history retained", output)
+        self.assertNotIn("no final history sync", output)
+
+    def test_purge_keeps_everything_when_it_cannot_check_what_sync_covered(self):
+        self.record(ready=True)
+        failure = box.BoxError("unreadable")
+        with self.assertRaisesRegex(box.BoxError, "Nothing was deleted"):
+            self.purge_with_container(None, left=failure)
+        self.remove.assert_not_called()
+        self.purge_with_container(None, left=failure, discard_unsynced=True)
+        self.remove.assert_called_once()
+
+    def conversations(self, major, rows):
+        """A container database: (id, parent, message type or None)."""
+        home = self.root / f"home-{major}"
+        name = "oc-box-v2.db" if major == 2 else "opencode.db"
+        database = home / ".local/share/opencode" / name
+        database.parent.mkdir(parents=True)
+        sessions, messages = (
+            ("session_v2", "session_message") if major == 2 else ("session", "message")
+        )
+        with contextlib.closing(sqlite3.connect(database)) as db, db:
+            db.execute(f"CREATE TABLE {sessions} (id TEXT, parent_id TEXT)")
+            db.execute(f"CREATE TABLE {messages} (session_id TEXT, type TEXT)")
+            for ident, parent, kind in rows:
+                db.execute(f"INSERT INTO {sessions} VALUES (?, ?)", (ident, parent))
+                if kind:
+                    db.execute(f"INSERT INTO {messages} VALUES (?, ?)", (ident, kind))
+        self.data.update(home=str(home), opencode_version=f"{major}.9.0")
+
+    def uncopied(self):
+        with patch.object(
+            box,
+            "exec_command",
+            side_effect=lambda data, command: [sys.executable, *command[1:]],
+        ):
+            return box._uncopied_conversations(self.path, self.data)
+
+    def test_uncovered_conversations_are_main_ones_with_something_in_them(self):
+        for major in (1, 2):
+            with self.subTest(major=major):
+                self.conversations(
+                    major,
+                    [
+                        ("ses_copied", None, "user"),
+                        ("ses_elsewhere", None, "user"),
+                        ("ses_shell", None, "shell"),
+                        ("ses_agent", "ses_copied", "user"),
+                        ("ses_empty", None, None),
+                        ("ses_only_settings", None, "model-switched"),
+                    ],
+                )
+                box.atomic_json(
+                    box.session_file(self.path),
+                    {"sessions": ["ses_copied"], "last": None},
+                )
+                expected = ["ses_elsewhere", "ses_shell"]
+                if major == 1:
+                    # 1.x has no bookkeeping messages: any message counts.
+                    expected = ["ses_elsewhere", "ses_only_settings", "ses_shell"]
+                self.assertEqual(self.uncopied(), expected)
+
+    def test_uncovered_conversations_cannot_be_checked_without_a_database(self):
+        self.data.update(home=str(self.root / "nowhere"), opencode_version="2.9.0")
+        with self.assertRaisesRegex(box.BoxError, "Could not check"):
+            self.uncopied()
 
     def test_purge_of_sessions_does_not_need_the_container(self):
         self.record(ready=True)
