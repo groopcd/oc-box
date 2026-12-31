@@ -15,6 +15,172 @@ _OBJECT = re.compile(r"[a-f0-9]{40}|[a-f0-9]{64}")
 _MODE = re.compile(r"[0-7]{6}")
 _HEADER_LIMIT = 1 << 20
 
+# What one result may hold.
+MAX_ENTRIES = 20000
+MAX_CONTENT = 128 * 1024 * 1024  # of the changed files before, and apart from that after
+# Of the commits read together, the versions the agents replaced included.
+UNPACKED_LIMIT = 4 * MAX_CONTENT
+OBJECT_LIMIT = 20 * MAX_ENTRIES
+FOLDER_LIMIT = 5 * MAX_ENTRIES  # changed folders in one listing
+HISTORY_LIMIT = 20 * MAX_ENTRIES  # files, and folders, listed over all commits
+
+
+def limits():
+    """Those in force, as the sandbox scripts name them."""
+    return {
+        "files": MAX_ENTRIES,
+        "content": MAX_CONTENT,
+        "unpacked": UNPACKED_LIMIT,
+        "objects": OBJECT_LIMIT,
+        "folders": FOLDER_LIMIT,
+        "history": HISTORY_LIMIT,
+    }
+
+
+class Over(ValueError):
+    """The agent's commits hold more than a result may; ``limit`` names which."""
+
+    def __init__(self, limit):
+        self.limit = limit
+        super().__init__(limit)
+
+
+# Refuses more than a result may hold before doing the work it would cost. Part of
+# the review script and of the stage scripts, which set ``command`` and ``env`` for
+# Git and fill ``limits``.
+BOUNDS_SCRIPT = r"""
+import json, subprocess, sys, zlib
+
+limits, spent = {}, {"unpacked": 0, "objects": 0}
+
+
+def name(token):
+    return token.decode("utf-8", "surrogateescape")
+
+
+def done(report):
+    json.dump(report, sys.stdout)
+    sys.exit(0)
+
+
+def over(limit):
+    done({"error": "artifact", "limit": limit})
+
+
+def allow(size):
+    # Refuse an object before any more of it is read.
+    if size > limits["content"]:
+        over("content")
+    if spent["unpacked"] + size > limits["unpacked"]:
+        over("unpacked")
+
+
+def made_by(delta):
+    # The size of the object a delta makes: its second number.
+    at = 0
+    for _ in range(2):
+        value, shift, byte = 0, 0, 128
+        while byte & 128:
+            byte = delta[at]
+            at += 1
+            value |= (byte & 127) << shift
+            shift += 7
+    return value
+
+
+def measure(data):
+    try:
+        walk_pack(data)
+    except (IndexError, zlib.error):  # cut short, or not what it says
+        done({"error": "artifact"})
+
+
+def walk_pack(data):
+    # Refuse a bundle before Git unpacks any of it, as a few kilobytes can hold
+    # gigabytes. The pack states each object's size; its data is inflated here in
+    # pieces, only to find where the next one starts.
+    start, view = data.find(b"\n\n") + 2, memoryview(data)
+    if data[start : start + 4] != b"PACK":
+        done({"error": "artifact"})
+    named = 32 if b"\n@object-format=sha256\n" in data[:start] else 20
+    count = int.from_bytes(data[start + 8 : start + 12], "big")
+    spent["objects"] += count
+    if spent["objects"] > limits["objects"]:
+        over("objects")
+    at = start + 12
+    for _ in range(count):
+        byte = data[at]
+        at += 1
+        kind, size, shift = byte >> 4 & 7, byte & 15, 4
+        while byte & 128:
+            byte = data[at]
+            at += 1
+            size |= (byte & 127) << shift
+            shift += 7
+        if kind == 7:  # a delta against a named object
+            at += named
+        elif kind == 6:  # or against one that far back
+            while data[at] & 128:
+                at += 1
+            at += 1
+        allow(size)
+        stream, inflated, first = zlib.decompressobj(), 0, b""
+        piece = view[at : at + min(size + 128, 65536)]
+        at += len(piece)
+        while not stream.eof:
+            if not len(piece):
+                done({"error": "artifact"})
+            out = stream.decompress(piece, 65536)
+            inflated += len(out)
+            if inflated > size:
+                done({"error": "artifact"})
+            if len(first) < 32:
+                first += out[:32]
+            piece = stream.unconsumed_tail
+            if not piece and not stream.eof:
+                piece = view[at : at + 65536]
+                at += len(piece)
+        at -= len(stream.unused_data)
+        if kind in (6, 7):  # what counts is the object it makes
+            size = made_by(first)
+            allow(size)
+        spent["unpacked"] += size
+
+
+def listed(files, folders, *arguments):
+    # What a raw -t -z listing of git arguments names, as (fields, path), read as
+    # it comes: one too long is refused at its first entries, not listed whole.
+    # Folders count too, as a few shared trees can stand for millions. The two
+    # names are those of the limits.
+    listing = subprocess.Popen(command + list(arguments), env=env,
+                               stdout=subprocess.PIPE)
+    found, seen, fields, rest = [], 0, None, b""
+    while chunk := listing.stdout.read(65536):
+        *tokens, rest = (rest + chunk).split(b"\0")
+        for token in tokens:
+            if fields is None:
+                token = token.lstrip(b"\n")
+                if token.startswith(b":"):
+                    fields = token.decode("ascii").lstrip(":").split()
+                continue
+            if set(fields[:2]) <= {"040000", "000000"}:
+                seen += 1
+            else:
+                found.append((fields, name(token)))
+            fields = None
+            if len(found) > limits[files] or seen > limits[folders]:
+                listing.kill()
+                over(files if len(found) > limits[files] else folders)
+    if listing.wait():
+        done({"error": "engine"})
+    return found
+
+
+def differences(old, new):
+    return listed("files", "folders", "diff-tree", "-r", "-t", "-z",
+                  "--no-renames", "--no-abbrev", old, new)
+"""
+
 
 def _names(text):
     return frozenset(text.split())
@@ -196,30 +362,22 @@ def bundle_prerequisites(data):
 
 # Runs with python3 -I inside the throwaway sandbox. The base pack arrives on
 # standard input; the agent's bundle is ./in.bundle.
-REVIEW_SCRIPT = r"""
-import json, os, shutil, subprocess, sys
+REVIEW_SCRIPT = BOUNDS_SCRIPT + r"""
+import os, shutil
 
 base, object_format = sys.argv[1], sys.argv[2]
+limits.update(json.loads(sys.argv[3]))
 command = ["git", "--git-dir=repo.git", "-c", "core.hooksPath=/dev/null"]
+env = None  # the sandbox's own
 
 
 def git(*args):
     return subprocess.run(command + list(args), check=True, stdout=subprocess.PIPE).stdout
 
 
-def raw(*args):
-    tokens = git(*args).split(b"\0")
-    entries, index = set(), 0
-    while index < len(tokens):
-        token = tokens[index].lstrip(b"\n")
-        if token.startswith(b":"):
-            fields = token.decode("ascii").split()
-            path = tokens[index + 1].decode("utf-8", "surrogateescape")
-            entries.add((fields[1], fields[4], path))
-            index += 2
-        else:
-            index += 1
-    return sorted(entries, key=lambda item: item[2])
+def entries(found):
+    kept = {(fields[1], fields[4], path) for fields, path in found}
+    return sorted(kept, key=lambda item: item[2])
 
 
 subprocess.run(
@@ -230,23 +388,25 @@ subprocess.run(command + ["index-pack", "--stdin"], check=True, stdout=subproces
 if os.path.exists("setup/shallow"):
     shutil.copyfile("setup/shallow", "repo.git/shallow")
 git("update-ref", "refs/factory/base", base)
+with open("in.bundle", "rb") as handle:
+    measure(handle.read())  # before Git unpacks any of it
 git(
     "-c", "transfer.fsckObjects=true", "-c", "fetch.fsckObjects=true",
     "fetch", "-q", "--no-tags", "./in.bundle", "HEAD:refs/factory/result",
 )
 head = git("rev-parse", "--verify", "refs/factory/result^{commit}").decode().strip()
+changes = entries(differences(base, head))  # bounded, before history is walked
 linear = subprocess.run(command + ["merge-base", "--is-ancestor", base, head])
 span = base + ".." + head
-log = ("log", "-m", "--raw", "-z", "--no-renames", "--no-abbrev", "--format=", span)
+log = ("log", "-m", "--raw", "-t", "-z", "--no-renames", "--no-abbrev",
+       "--format=", span)
 json.dump(
     {
         "head": head,
         "linear": linear.returncode == 0,
         "commits": int(git("rev-list", "--count", span)),
-        "changes": raw(
-            "diff-tree", "-r", "-z", "--no-renames", "--no-abbrev", base, head
-        ),
-        "history": raw(*log),
+        "changes": changes,
+        "history": entries(listed("history", "history", *log)),
     },
     sys.stdout,
 )
@@ -256,6 +416,8 @@ json.dump(
 def read_review(data, base, bundle, *, uncommitted):
     """Turn the throwaway sandbox's report into a Result, or raise ValueError."""
     report = json.loads(data)
+    if isinstance(report, dict) and isinstance(report.get("limit"), str):
+        raise Over(report["limit"])
 
     def entries(value):
         if not isinstance(value, list):

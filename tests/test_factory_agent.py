@@ -731,6 +731,102 @@ class ServerSetupTests(AgentFixture):
 
 
 @unittest.skipUnless(namespaces_available(), "host cannot run the agent sandbox")
+class CollectLimitTests(AgentFixture):
+    """What ``collect`` refuses before Git reads or unpacks it, by name."""
+
+    ZEROS = "head -c 4194304 /dev/zero > big"
+    COMMIT = "git add -A && git commit -qm work"
+
+    def worked(self, script):
+        self.checkout()
+        agent = self.agent()
+        agent.create()
+        status, output = self.work_as(agent, script)
+        self.assertEqual(status, 0, output)
+        return agent
+
+    def refused(self, agent, limit, **options):
+        """Collect, expect ``limit``, and return what it ran."""
+        ran, real = [], agent._run
+
+        def spied(argv, **kwargs):
+            ran.append(argv)
+            return real(argv, **kwargs)
+
+        with unittest.mock.patch.object(agent, "_run", spied):
+            with self.assertRaises(factory_agent.AgentError) as raised:
+                agent.collect(**options)
+        error = raised.exception
+        self.assertEqual((error.code, error.limit), ("bundle", limit))
+        return ran
+
+    def test_commits_over_a_limit_are_refused_before_they_are_bundled(self):
+        two = "head -c 1048576 /dev/zero | tr '\\0' '\\1' > other"
+        agent = self.worked(
+            f"{self.ZEROS.replace('4194304', '1048576')} && {two} && {self.COMMIT}"
+        )
+        for limit, constant, low in (
+            ("content", "MAX_CONTENT", 1 << 19),
+            ("unpacked", "UNPACKED_LIMIT", 3 << 19),
+            ("objects", "OBJECT_LIMIT", 2),
+            ("bundle", "BUNDLE_LIMIT", 100),
+        ):
+            owner = factory_result if constant != "BUNDLE_LIMIT" else factory_agent
+            name = constant if constant != "BUNDLE_LIMIT" else "_BUNDLE_LIMIT"
+            with self.subTest(limit), unittest.mock.patch.object(owner, name, low):
+                ran = self.refused(agent, limit)
+                bundled = any("bundle" in argv for argv in ran)
+                self.assertEqual(bundled, limit == "bundle")
+        self.assertEqual(agent.collect().commits, 1)
+
+    def test_leftovers_over_a_limit_are_refused_before_git_adds_them(self):
+        agent = self.worked(self.ZEROS)
+        with unittest.mock.patch.object(factory_result, "MAX_CONTENT", 1 << 20):
+            ran = self.refused(agent, "content", commit_leftovers=True)
+        self.assertNotIn(factory_agent._STATUS_SCRIPT, [a for argv in ran for a in argv])
+        status, output = self.work_as(agent, "git status --porcelain")
+        self.assertEqual(output, "?? big\n")
+
+    def test_the_review_refuses_by_itself_whatever_the_copy_said(self):
+        agent = self.worked(f"{self.ZEROS} && {self.COMMIT}")
+        with unittest.mock.patch.object(factory_result, "MAX_CONTENT", 1 << 20), unittest.mock.patch.object(
+            agent, "_sized", lambda *arguments: None
+        ):
+            self.refused(agent, "content")
+        self.assertFalse(Path(agent._results, "result.bundle").exists())
+
+    def test_the_review_bounds_what_it_lists(self):
+        # Ten names for one folder, five deep, from a handful of objects.
+        shared = (
+            "tree=$(%s | git mktree)\n"
+            "for depth in 1 2 3 4 5; do\n"
+            "  tree=$(for n in 0 1 2 3 4 5 6 7 8 9; do\n"
+            "    printf '040000 tree %%s\\td%%s\\n' $tree $n; done | git mktree)\n"
+            "done\n"
+            "top=$( (git ls-tree HEAD; printf '040000 tree %%s\\tmany\\n' $tree)"
+            " | git mktree)\n"
+            "git update-ref HEAD $(git commit-tree $top -p HEAD -m many)\n"
+        )
+        blob = "$(echo | git hash-object -w --stdin)"
+        again = f"echo 1 >> app.py && {self.COMMIT} && " * 3 + "true"
+        for limit, constant, script in (
+            ("files", "MAX_ENTRIES", shared % f"printf '100644 blob %s\\tf\\n' {blob}"),
+            ("folders", "FOLDER_LIMIT", shared % "true"),
+            ("history", "HISTORY_LIMIT", again),  # one file, three times
+        ):
+            with self.subTest(limit):
+                shutil.rmtree(self.project, ignore_errors=True)
+                self.checkout()
+                agent = self.agent(limit)
+                agent.create()
+                status, output = self.work_as(agent, script)
+                self.assertEqual(status, 0, output)
+                low = 2 if limit == "history" else 1000
+                with unittest.mock.patch.object(factory_result, constant, low):
+                    self.refused(agent, limit)
+
+
+@unittest.skipUnless(namespaces_available(), "host cannot run the agent sandbox")
 class StoppingTests(AgentFixture):
     """``stop`` and ``cancel`` from another thread, as a coordinator calls them."""
 
