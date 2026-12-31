@@ -180,7 +180,14 @@ _OPTION_GROUPS = {
     "status": ("Output", ("json", "table")),
     "purge": (
         "Removal options",
-        ("delete_sessions", "all", "yes", "discard_guarded", "cleanup"),
+        (
+            "delete_sessions",
+            "all",
+            "yes",
+            "discard_unsynced",
+            "discard_guarded",
+            "cleanup",
+        ),
     ),
     "credentials": (
         "Credential policy",

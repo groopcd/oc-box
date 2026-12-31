@@ -83,24 +83,28 @@ class StaleWorkspaceTests(unittest.TestCase):
         self.work.write_text("unfinished current work")
         self.args = argparse.Namespace(yes=True, delete_sessions=False, all=False)
 
-    def test_stale_purge_is_not_blocked_by_a_missing_container(self):
-        # The directory belongs to the new workspace, so 'sync' could never
-        # recreate the old container; refusing would leave it unremovable.
-        output = io.StringIO()
+    def test_stale_purge_without_a_container_needs_the_explicit_option(self):
+        # The directory belongs to the new workspace, so 'sync' can never
+        # recreate the old container: only an explicit request removes it.
         with (
             patch.object(box, "inspect_owned", return_value=None),
-            patch.object(box, "podman") as podman,
+            patch.object(
+                box, "podman", return_value=subprocess.CompletedProcess([], 0, "", "")
+            ),
             patch.object(box, "sync_sessions") as sync,
             patch.object(box, "stop_container"),
             patch.object(box, "remove_resources") as remove,
-            contextlib.redirect_stdout(output),
         ):
-            box.purge(self.old_path, self.old, self.args)
+            with self.assertRaisesRegex(box.BoxError, "belongs to another workspace"):
+                box.purge(self.old_path, self.old, self.args)
+            remove.assert_not_called()
+            self.args.discard_unsynced = True
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                box.purge(self.old_path, self.old, self.args)
         sync.assert_not_called()
-        podman.assert_not_called()
         remove.assert_called_once()
         self.assertIn("There was no final history sync", output.getvalue())
-        self.assertFalse(self.old_path.parent.exists())
         self.assertEqual(box.workspace_paths(), [self.new_path])
 
     def test_plain_stale_purge_preserves_live_workspace_and_recoverable_host_archive(
@@ -196,6 +200,8 @@ class StaleWorkspaceTests(unittest.TestCase):
         self.assertTrue(self.work.exists())
 
     def test_failed_provenance_copy_prevents_removing_resources(self):
+        # Also when unsynced conversations were explicitly given up.
+        self.args.discard_unsynced = True
         with (
             patch.object(box, "inspect_owned", return_value=None),
             patch.object(box, "stop_container"),
