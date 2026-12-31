@@ -56,8 +56,8 @@ else:
 
 # Of one result. The content limit counts the changed files before the changes,
 # and apart from that after them.
-MAX_ENTRIES = 20000
-MAX_CONTENT = 128 * 1024 * 1024
+MAX_ENTRIES = factory_result.MAX_ENTRIES
+MAX_CONTENT = factory_result.MAX_CONTENT
 MODES = ("100644", "100755", "120000", "160000")
 _JOURNAL_LIMIT = 64 * 1024 * 1024  # holds MAX_ENTRIES with long paths
 _DEPTH_LIMIT = 64  # folders in one path
@@ -1266,11 +1266,10 @@ def recover(project):
 _BUNDLE_LIMIT = 256 * 1024 * 1024  # all bundles of one step together
 _REPORT_LIMIT = 64 * 1024 * 1024
 _DIFF_LIMIT = 8 * 1024 * 1024
-# What the commits read by one step may hold, refused before Git unpacks any:
-# versions the agents replaced count too. No one object may exceed MAX_CONTENT.
-_UNPACKED_LIMIT = 4 * MAX_CONTENT
-_OBJECT_LIMIT = 20 * MAX_ENTRIES
-_FOLDER_LIMIT = 5 * MAX_ENTRIES  # changed folders in one listing
+# What the commits read by one step may hold, refused before Git unpacks any.
+_UNPACKED_LIMIT = factory_result.UNPACKED_LIMIT
+_OBJECT_LIMIT = factory_result.OBJECT_LIMIT
+_FOLDER_LIMIT = factory_result.FOLDER_LIMIT
 # What the derive script writes to disk: both sides, the hunks and a line each.
 _STREAM_LIMIT = 2 * MAX_CONTENT + _DIFF_LIMIT + 64 * 1024 * 1024
 _FILE_SHOWN = 1024 * 1024
@@ -1297,11 +1296,10 @@ def _settled_in(path):
 
 # Shared start of the scripts below, run with python3 -I. argv: clone, arguments.
 # Bundles arrive on standard input.
-_PRELUDE = r"""
-import base64, json, os, re, subprocess, sys, zlib
+_PRELUDE = factory_result.BOUNDS_SCRIPT + r"""
+import base64, os, re
 
 clone, args = sys.argv[1], sys.argv[2:]
-limits, spent = {}, {"unpacked": 0, "objects": 0}
 env = {
     "PATH": "/usr/bin:/bin",
     "LANG": "C.UTF-8",
@@ -1333,130 +1331,14 @@ def text(*a):
     return git(*a).decode("ascii").strip()
 
 
-def name(token):
-    return token.decode("utf-8", "surrogateescape")
-
-
-def done(report):
-    json.dump(report, sys.stdout)
-    sys.exit(0)
-
-
-def over(limit):
-    done({"error": "artifact", "limit": limit})
-
-
 def frames():
     head = json.loads(sys.stdin.buffer.readline())
     limits.update(head["limits"])
     return [sys.stdin.buffer.read(size) for size in head["sizes"]]
 
 
-def allow(size):
-    # Refuse an object before any more of it is read.
-    if size > limits["content"]:
-        over("content")
-    if spent["unpacked"] + size > limits["unpacked"]:
-        over("unpacked")
-
-
-def made_by(delta):
-    # The size of the object a delta makes: its second number.
-    at = 0
-    for _ in range(2):
-        value, shift, byte = 0, 0, 128
-        while byte & 128:
-            byte = delta[at]
-            at += 1
-            value |= (byte & 127) << shift
-            shift += 7
-    return value
-
-
-def measure(data):
-    # Refuse a bundle before Git unpacks any of it, as a few kilobytes can hold
-    # gigabytes. The pack states each object's size; its data is inflated here in
-    # pieces, only to find where the next one starts.
-    start, view = data.find(b"\n\n") + 2, memoryview(data)
-    if data[start : start + 4] != b"PACK":
-        done({"error": "artifact"})
-    named = 32 if b"\n@object-format=sha256\n" in data[:start] else 20
-    count = int.from_bytes(data[start + 8 : start + 12], "big")
-    spent["objects"] += count
-    if spent["objects"] > limits["objects"]:
-        over("objects")
-    at = start + 12
-    for _ in range(count):
-        byte = data[at]
-        at += 1
-        kind, size, shift = byte >> 4 & 7, byte & 15, 4
-        while byte & 128:
-            byte = data[at]
-            at += 1
-            size |= (byte & 127) << shift
-            shift += 7
-        if kind == 7:  # a delta against a named object
-            at += named
-        elif kind == 6:  # or against one that far back
-            while data[at] & 128:
-                at += 1
-            at += 1
-        allow(size)
-        stream, inflated, first = zlib.decompressobj(), 0, b""
-        piece = view[at : at + min(size + 128, 65536)]
-        at += len(piece)
-        while not stream.eof:
-            if not len(piece):
-                done({"error": "artifact"})
-            out = stream.decompress(piece, 65536)
-            inflated += len(out)
-            if inflated > size:
-                done({"error": "artifact"})
-            if len(first) < 32:
-                first += out[:32]
-            piece = stream.unconsumed_tail
-            if not piece and not stream.eof:
-                piece = view[at : at + 65536]
-                at += len(piece)
-        at -= len(stream.unused_data)
-        if kind in (6, 7):  # what counts is the object it makes
-            size = made_by(first)
-            allow(size)
-        spent["unpacked"] += size
-
-
-def differences(old, new):
-    # The files diff-tree finds between two trees, as (fields, path), read as they
-    # come: a change too large is refused after its first entries, not listed
-    # whole. Folders are counted too, as a few shared trees can stand for millions.
-    listing = subprocess.Popen(
-        command + ["diff-tree", "-r", "-t", "-z", "--no-renames", "--no-abbrev",
-                   old, new], env=env, stdout=subprocess.PIPE)
-    found, folders, fields, rest = [], 0, None, b""
-    while chunk := listing.stdout.read(65536):
-        *tokens, rest = (rest + chunk).split(b"\0")
-        for token in tokens:
-            if fields is None:
-                fields = token.decode("ascii").lstrip(":").split()
-                continue
-            if set(fields[:2]) <= {"040000", "000000"}:
-                folders += 1
-            else:
-                found.append((fields, name(token)))
-            fields = None
-            if len(found) > limits["files"] or folders > limits["folders"]:
-                listing.kill()
-                over("files" if len(found) > limits["files"] else "folders")
-    if listing.wait():
-        done({"error": "engine"})
-    return found
-
-
 def fetch(data, ref):
-    try:
-        measure(data)
-    except (IndexError, zlib.error):
-        done({"error": "artifact"})
+    measure(data)
     path = os.path.join(clone, ".git", "factory-in.bundle")
     with open(path, "wb") as handle:
         handle.write(data)
@@ -2982,7 +2864,8 @@ def _handler(function):
         except factory_sandbox.Refused:
             return {"error": "sandbox"}
         except factory_agent.AgentError as error:
-            return {"error": "artifact" if error.code == "bundle" else "engine"}
+            limit = {"limit": error.limit} if error.limit else {}
+            return {"error": "artifact" if error.code == "bundle" else "engine", **limit}
 
     return handle
 

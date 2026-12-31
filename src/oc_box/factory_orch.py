@@ -1654,6 +1654,8 @@ class Orchestrator:
                     self.available, self.unavailable = False, detail
             elif error.code == "server" and detail == "guard":
                 text = protocol.GUARD_TEXT
+            elif error.code == "artifact" and detail.startswith("over-"):
+                text = protocol.RESULT_LIMITS.get(detail.removeprefix("over-"))
             if text:
                 stage = protocol.STAGES[_STAGE_OF[run.state]]
                 run.details[stage] = protocol.clip(text, protocol.DETAIL_BYTES)
@@ -2325,7 +2327,7 @@ class Orchestrator:
                 return
             if self._over(run, reason):
                 agent.state = "failed"
-                run.failure, run.limit = reason, limit
+                run.failure, run.limit = reason, limit or why
                 self._touch(run)
                 return
             if run.state == "preparing":
@@ -2421,9 +2423,14 @@ class Orchestrator:
                 if ident == "resolver" and self._hold_resolver(run, agent, error):
                     agent = self._retried(run, agent)
                     continue
+                why = ""
+                if getattr(error, "code", "") == "artifact":
+                    why = self._explain(run, error)  # the limit it is over, if one
                 with self.lock:
                     if isinstance(error, _Fail):
                         run.limit = error.limit  # shown if the run ends for it
+                    elif why:
+                        run.limit = why
                     if agent.state not in protocol.FINISHED_AGENT_STATES:
                         agent.state = "failed"
                         self._touch(run)

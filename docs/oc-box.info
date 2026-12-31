@@ -3349,9 +3349,11 @@ these limits, and the run says which:
    • a diff over 8 MiB. Text files up to 1 MiB are shown in full, so a
      large change of ordinary source reaches this first;
    • builders' commits over 256 MiB as Git data;
-   • agents' commits that hold more than 512 MiB unpacked or more than
-     400,000 Git objects, or any version of a file over 128 MiB.
-     Versions they replaced count.
+   • agents' commits that hold more than 512 MiB unpacked, more than
+     400,000 Git objects or more than 400,000 changes across their
+     history, or any version of a file over 128 MiB. Versions they
+     replaced count, and so do files an agent left uncommitted.  A
+     builder over a limit waits for you like any failed one.
 
 Reading back and applying the largest results takes a few minutes and up
 to about 650 MiB of the workspace's memory.
@@ -9230,20 +9232,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7218
 Node: Commands13395
-Node: Options313949
-Node: Lifecycle and persistence423178
-Node: Distribution images426859
-Node: Sessions and recovery432518
-Node: Devices and host permissions440188
-Node: Resource reports442545
-Node: Configuration and environment445525
-Node: Files466716
-Node: Exit status477714
-Node: Examples479122
-Node: Troubleshooting481290
-Node: Installation and manuals496953
-Node: Authors and license507744
-Node: See also508351
+Node: Options314109
+Node: Lifecycle and persistence423338
+Node: Distribution images427019
+Node: Sessions and recovery432678
+Node: Devices and host permissions440348
+Node: Resource reports442705
+Node: Configuration and environment445685
+Node: Files466876
+Node: Exit status477874
+Node: Examples479282
+Node: Troubleshooting481450
+Node: Installation and manuals497113
+Node: Authors and license507904
+Node: See also508511
 
 End Tag Table
 
