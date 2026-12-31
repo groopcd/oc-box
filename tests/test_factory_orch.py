@@ -3763,6 +3763,14 @@ class RemovingRunsTests(OrchestratorCase):
         """Which removals also asked for what an earlier release kept."""
         return [bool(a.get("for_good")) for a in self.engines.called("remove")]
 
+    def test_a_checks_output_ends_its_line_on_the_command_line(self):
+        run_id = self.ready()
+        for kept, shown in (("ok\n", "ok\n"), ("no end", "no end\n"), ("", "")):
+            with self.subTest(kept=kept):
+                self.orchestrator.runs[run_id].outputs["Unit"] = kept
+                got = self.command("output", run_id=run_id, check="Unit")
+                self.assertEqual(got, shown)
+
     def test_only_the_users_removal_is_for_good(self):
         applied = self.apply_run(self.ready(), "applied")
         self.until(lambda: self.asked() == [False])  # apply leaves it, for a rollback

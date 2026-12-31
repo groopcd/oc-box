@@ -3354,6 +3354,9 @@ only while the run's results are in memory, so not after Factory restarts.
 A background coordinator on the host drives the runs, not the window you started
 them from. If you run `oc-box factory serve` yourself and start runs through it,
 that terminal is the coordinator: closing it or pressing Ctrl+C interrupts them.
+`factory serve --detached` is what `goal` and the other commands start by
+themselves: the same coordinator in a session of its own, without a terminal or
+output, which ends as described below. You do not need to run it.
 
 * Closing the terminal window, or losing an SSH connection, does not stop working
   runs. The container keeps running, and you can follow and answer from another

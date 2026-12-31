@@ -372,6 +372,16 @@ test("a plan lists what builders get of the workspace's servers, as plain text",
   assert.ok(!planText(run.plan).includes("MCP servers")) // an older coordinator
 })
 
+test("an unfinished apply gives the command to recover it on the run screen", () => {
+  const unfinished = { ...run, state: "uncertain", recoverable: true }
+  const lines = runLines(unfinished)
+  const at = lines.findIndex((line) => line.text === `  oc-box factory recover ${run.id}`)
+  assert.ok(at > 0)
+  assert.match(lines[at - 1].text, /did not finish cleanly\. Recover it from the project folder/)
+  assert.deepEqual([lines[at - 1].tone, lines[at].tone], ["warn", "warn"])
+  assert.ok(!runLines(run).some((line) => line.text.includes("factory recover")))
+})
+
 test("actions are offered only where the coordinator would take them", () => {
   const agent = { id: "t1", role: "builder", state: "working" }
   const of = (state, extra = {}) => ({ ...run, state, agents: [agent], plan: run.plan, ...extra })

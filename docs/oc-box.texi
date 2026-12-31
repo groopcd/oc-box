@@ -1277,7 +1277,7 @@ Each move and each verification has an allowance of its own, 150 model requests 
 
 @section factory — closing, quitting and stopping
 
-A background coordinator on the host drives the runs, not the window you started them from. If you run @code{oc-box factory serve} yourself and start runs through it, that terminal is the coordinator: closing it or pressing Ctrl+C interrupts them.
+A background coordinator on the host drives the runs, not the window you started them from. If you run @code{oc-box factory serve} yourself and start runs through it, that terminal is the coordinator: closing it or pressing Ctrl+C interrupts them. @code{factory serve --detached} is what @code{goal} and the other commands start by themselves: the same coordinator in a session of its own, without a terminal or output, which ends as described below. You do not need to run it.
 
 @itemize @bullet
 @item

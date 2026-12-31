@@ -1203,7 +1203,7 @@ Only the checks without a result and the reviewers without a readable verdict ru
 Each move and each verification has an allowance of its own, 150 model requests and 4 million tokens, and none starts by itself; a program in the workspace can start one through the \fB/\:factory\fR channel. They count toward the run's six rounds (see \fBfactory — fix rounds\fR). Like fix rounds, they are offered only while the run's results are in memory, so not after Factory restarts.
 .SS factory — closing, quitting and stopping
 .PP
-A background coordinator on the host drives the runs, not the window you started them from. If you run \fBoc\-box factory serve\fR yourself and start runs through it, that terminal is the coordinator: closing it or pressing Ctrl+C interrupts them.
+A background coordinator on the host drives the runs, not the window you started them from. If you run \fBoc\-box factory serve\fR yourself and start runs through it, that terminal is the coordinator: closing it or pressing Ctrl+C interrupts them. \fBfactory serve \-\-detached\fR is what \fBgoal\fR and the other commands start by themselves: the same coordinator in a session of its own, without a terminal or output, which ends as described below. You do not need to run it.
 .IP "\(bu" 2
 Closing the terminal window, or losing an SSH connection, does not stop working runs. The container keeps running, and you can follow and answer from another terminal. That launch's normal exit steps, such as history synchronization, do not happen.
 .IP "\(bu" 2
