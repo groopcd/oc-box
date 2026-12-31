@@ -1165,7 +1165,7 @@ class WorkspaceTests(unittest.TestCase):
                     side_effect=failure,
                     return_value="2.7.0",
                 ):
-                    with self.assertRaises(box.BoxError):
+                    with self.assertRaisesRegex(box.BoxError, "--discard-unsynced"):
                         self.purge_with_container(None)
                     self.remove.assert_not_called()
                     self.purge_with_container(None, discard_unsynced=True)

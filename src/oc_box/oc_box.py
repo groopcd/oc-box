@@ -8564,13 +8564,19 @@ def purge(path, data, args, *, before_effects=None):
     if discard and (args.all or args.delete_sessions):
         raise BoxError("--discard-unsynced applies only to plain 'oc-box purge'.")
     can_sync = True
+    discard_hint = (
+        "To remove the workspace anyway, losing whatever is not on the host: "
+        f"oc-box purge --workspace {data['id']} --discard-unsynced"
+    )
+    # Shown with every refusal of a plain purge that the option would get past.
+    hint = "" if args.all or args.delete_sessions or standalone else f" {discard_hint}"
     if not skip_history or args.all or args.delete_sessions:
         if not standalone:
             try:
                 dependencies.require("history")
             except dependencies.DependencyError as exc:
                 if not discard:
-                    raise BoxError(str(exc)) from exc
+                    raise BoxError(f"{exc}{hint}") from exc
                 can_sync = False
     project = Path(data["project"])
     marker = project / MARKER
@@ -8597,9 +8603,9 @@ def purge(path, data, args, *, before_effects=None):
     if not standalone and (not skip_history or args.all or args.delete_sessions):
         try:
             release = detect_opencode_release()
-        except BoxError:
+        except BoxError as exc:
             if not discard:
-                raise
+                raise BoxError(f"{exc}{hint}") from exc
             release = None
         if release is None or opencode_compat.major(release) != opencode_compat.major(
             data.get("opencode_version", "1.0.0")
@@ -8607,6 +8613,7 @@ def purge(path, data, args, *, before_effects=None):
             if not discard:
                 raise BoxError(
                     "Host/container OpenCode major versions differ. Run a normal launch or 'oc-box sync' with the new host release before purge so history is migrated and verified; no resources were deleted."
+                    + hint
                 )
             can_sync = False
     if not args.yes:
@@ -8643,10 +8650,6 @@ def purge(path, data, args, *, before_effects=None):
             sync_source = inspect_owned(data)
             if sync_source is None:
                 blocked = _why_sync_cannot_rebuild(data, project)
-    discard_hint = (
-        "To remove the workspace anyway, losing whatever is not on the host: "
-        f"oc-box purge --workspace {data['id']} --discard-unsynced"
-    )
     if blocked and not discard and _may_hold_conversations(path, data):
         raise BoxError(
             "Purge cannot copy this workspace's conversations to the host, so "
@@ -8663,7 +8666,7 @@ def purge(path, data, args, *, before_effects=None):
             if not discard:
                 raise BoxError(
                     f"{exc} Run a normal launch or 'oc-box sync' with a patched host "
-                    "release before purge; no resources were deleted."
+                    f"release before purge; no resources were deleted.{hint}"
                 ) from None
             sync_source = None
     # Keep default purge history-preserving even if the previous exit was
