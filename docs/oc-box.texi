@@ -1115,13 +1115,15 @@ Files that could run or instruct later are flagged: for example OpenCode setting
 
 @itemize @bullet
 @item
-more than 20,000 changed files;
+more than 20,000 changed files, or 100,000 changed folders;
 @item
 more than 128 MiB of content in the changed files, counted before the changes and apart from that after them;
 @item
 a diff over 8 MiB. Text files up to 1 MiB are shown in full, so a large change of ordinary source reaches this first;
 @item
-builders' commits over 256 MiB as Git data.
+builders' commits over 256 MiB as Git data;
+@item
+agents' commits that hold more than 512 MiB unpacked or more than 400,000 Git objects, or any version of a file over 128 MiB. Versions they replaced count.
 @end itemize
 
 Reading back and applying the largest results takes a few minutes and up to about 650 MiB of the workspace's memory.
@@ -1141,6 +1143,8 @@ A merge, rebase, cherry-pick or revert is in progress.
 A file it would change has staged or unstaged edits.
 @item
 An untracked or ignored file is in the way.
+@item
+A file it would change is over 256 MiB in your checkout.
 @item
 A file cannot be replaced safely, for example because of its filesystem or access rules.
 @end itemize
