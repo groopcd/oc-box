@@ -2900,8 +2900,10 @@ class LimitTests(CheckoutFixture):
 
         def keep(stage_fd, record):
             real(stage_fd, record)
-            path = self.project / ".git/oc-box-apply/journal"
-            written.append(json.loads(path.read_text()))
+            text = (self.project / ".git/oc-box-apply/journal").read_text()
+            # The host reads no further than these, so they stand first.
+            self.assertRegex(text, r'^\{"state": "\w+", "id": "[0-9a-f]{32}", ')
+            written.append(json.loads(text))
 
         with unittest.mock.patch.object(checkout, "_write_journal", keep):
             self.assertEqual(self.apply(payload)["state"], "applied")
@@ -3012,6 +3014,170 @@ class LimitTests(CheckoutFixture):
         expected = (b"changed\n" + data).replace(b"\n", b"\r\n")
         self.assertEqual((self.project / names[7]).read_bytes(), expected)
         self.assert_no_leftovers()
+
+
+class HostileJournalTests(CheckoutFixture):
+    """The workspace writes the checkout's journal and staging folder."""
+
+    MIB = 1024 * 1024
+    OPENING = '{"state": "applying", "head": null, "filemode": true, '
+    OP = {"path": "a/b", "old": None, "new": None, "crlf": False}
+
+    def hostile(self):
+        """Journals that would cost much to take apart."""
+        path = "a/" * (self.MIB // 2)
+        op = json.dumps({**self.OP, "path": path})
+        refs = ",".join(["1"] * 10000)  # each counting the slashes of the path
+        return {
+            "references": self.OPENING + f'"ops": [{op}], "make_numbers": [{refs}]}}',
+            "objects": self.OPENING + '"ops": [' + "{}," * self.MIB + "{}]}",
+            "nesting": self.OPENING + '"ops": ' + "[" * self.MIB,
+            "no opening": "[" + "{}," * self.MIB + "{}]",
+        }
+
+    def host_cost(self, action):
+        """The most MiB ``action`` had allocated at once. Reading up to a limit
+        sets the limit aside, so the Git state's are lowered."""
+        with unittest.mock.patch.multiple(
+            checkout.gitstate, _INDEX_LIMIT=self.MIB, _PACKED_LIMIT=self.MIB
+        ):
+            tracemalloc.start()
+            try:
+                action()
+                return tracemalloc.get_traced_memory()[1] / self.MIB
+            finally:
+                tracemalloc.stop()
+
+    def test_an_apply_takes_no_more_from_the_checkouts_journal_than_its_opening(self):
+        payload = self.payload(("app.py", b"value = 2\n"))
+        writeset = self.writeset(payload)
+        stage = self.project / ".git/oc-box-apply"
+        stage.mkdir()
+        before = snapshot(self.project)
+        for name, text in self.hostile().items():
+            with self.subTest(name):
+                (stage / "journal").write_text(text)
+                codes = []
+
+                def apply():
+                    with self.assertRaises(checkout.ApplyError) as raised:
+                        checkout.apply(
+                            str(self.project), writeset, journal=self.journal
+                        )
+                    codes.append(raised.exception.code)
+
+                self.assertLess(self.host_cost(apply), 1)
+                unread = name == "no opening"
+                self.assertEqual(codes, ["incomplete" if unread else "interrupted"])
+                self.assertEqual(snapshot(self.project), before)
+                self.assertEqual((stage / "journal").read_text(), text)
+
+    def test_a_recovery_takes_no_more_from_the_checkouts_journal_than_its_opening(self):
+        before = snapshot(self.project)
+        payload = self.everything()
+        done = self.process(payload, "SIGKILL", 4)
+        self.assertEqual(done.returncode, -signal.SIGKILL, done.stderr)
+        stage = self.project / ".git/oc-box-apply"
+        originals = sorted(os.listdir(stage / "old"))
+        self.assertTrue(originals)
+        for name, text in self.hostile().items():
+            if name == "no opening":
+                continue
+            with self.subTest(name):
+                # Not the host's: left for the workspace, which can change nothing
+                # that the host then follows.
+                (stage / "journal").write_text(text)
+                found = []
+                self.assertLess(self.host_cost(lambda: found.append(self.recover())), 1)
+                self.assertEqual(found, [None])
+                self.assertEqual(sorted(os.listdir(stage / "old")), originals)
+        (stage / "journal").write_text(self.hostile()["no opening"])
+        found = []
+        self.assertLess(self.host_cost(lambda: found.append(self.recover())), 1)
+        self.assertEqual(found[0]["state"], "restored")  # by the host's own record
+        self.assertEqual(snapshot(self.project), before)
+        self.assert_no_leftovers()
+
+    def parsed(self, **changes):
+        """The reader of the workspace's writer, which takes a journal apart."""
+        record = {"state": "applying", "head": None, "filemode": True, "id": "x"}
+        record.update(ops=[self.OP], make_numbers=[], remove_numbers=[], folders=[])
+        record.update(changes)
+        record = {k: v for k, v in record.items() if v is not ...}
+        return checkout._valid_journal(json.dumps(record).encode())
+
+    def test_every_count_and_size_in_a_journal_is_bounded(self):
+        oid = "a" * 40
+        plain = {"make_numbers": ..., "remove_numbers": ...}
+        with unittest.mock.patch.multiple(checkout, MAX_ENTRIES=2, _MOST_FOLDERS=3):
+            self.parsed(ops=[self.OP] * 2, make_numbers=[1] * 3)
+            self.parsed(**plain, make=["a"] * 3, remove=[])
+            for changes in (
+                {"ops": [self.OP] * 3},
+                {"ops": {"path": "a"}},
+                {"ops": [{**self.OP, "path": "a" * 3000}]},
+                {"ops": [{**self.OP, "path": "a/" * 64 + "b"}]},
+                {"ops": [{**self.OP, "old": ["100644", oid, "extra"]}]},
+                {"ops": [{**self.OP, "new": ["100644"]}]},
+                {"make_numbers": [1] * 4},
+                {"make_numbers": {"1": 1}},
+                {"remove_numbers": [1] * 4, "folders": [0] * 4},
+                {"remove_numbers": [1], "folders": [1 << 60]},
+                {**plain, "make": ["a"] * 4, "remove": []},
+                {**plain, "make": [], "remove": ["a"] * 4, "folders": [0] * 4},
+                {**plain, "make": "abc", "remove": []},
+            ):
+                with self.subTest(changes=str(changes)[:80]):
+                    with self.assertRaises(checkout.ApplyError) as raised:
+                        self.parsed(**changes)
+                    self.assertEqual(raised.exception.code, "incomplete")
+
+    def test_paths_are_checked_before_any_reference_to_them(self):
+        path = "a/" * (4 * self.MIB)
+        started = time.monotonic()
+        with self.assertRaises(checkout.ApplyError):
+            self.parsed(ops=[{**self.OP, "path": path}], make_numbers=[1] * 3000)
+        self.assertLess(time.monotonic() - started, 5)  # not 3000 scans of 8 MiB
+
+    def test_a_staging_folder_with_more_names_than_an_apply_leaves_is_kept(self):
+        payload = self.payload(("app.py", b"value = 2\n"))
+        stage = self.project / ".git/oc-box-apply"
+        before = snapshot(self.project)
+        for part in ("held", "new", "old", "dirs", ""):
+            with self.subTest(part=part):
+                (stage / part).mkdir(parents=True, exist_ok=True)
+                names = [f"planted{number}" for number in range(9)]
+                for name in names:
+                    if part == "dirs":
+                        (stage / part / name).mkdir()
+                    else:
+                        (stage / part / name).write_bytes(b"mine")
+                with unittest.mock.patch.multiple(
+                    checkout, _MOST_STAGED=8, _MOST_FOLDERS=8
+                ):
+                    self.assert_refused("failed", payload)
+                self.assertEqual(sorted(os.listdir(stage / part)), names)
+                shutil.rmtree(stage)
+        self.assertEqual(snapshot(self.project), before)
+
+    def test_a_recovery_keeps_the_originals_beside_too_many_planted_names(self):
+        before = snapshot(self.project)
+        done = self.process(self.everything(), "SIGKILL", 4)
+        self.assertEqual(done.returncode, -signal.SIGKILL, done.stderr)
+        stage = self.project / ".git/oc-box-apply"
+        originals = sorted(os.listdir(stage / "old"))
+        (stage / "held").mkdir(exist_ok=True)
+        for number in range(30):
+            (stage / f"held/planted{number}").write_bytes(b"mine")
+        with unittest.mock.patch.object(checkout, "_MOST_STAGED", 20):
+            with self.assertRaises(checkout.ApplyError) as raised:
+                self.recover()
+        self.assertEqual(raised.exception.code, "incomplete")
+        self.assertEqual(sorted(os.listdir(stage / "old")), originals)
+        self.assertEqual(len(os.listdir(stage / "held")), 30)
+        shutil.rmtree(stage / "held")
+        self.assertEqual(self.recover()["state"], "restored")
+        self.assertEqual(snapshot(self.project), before)
 
 
 if __name__ == "__main__":

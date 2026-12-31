@@ -3471,11 +3471,13 @@ name; the dashboard and Studio show a first page of them.  Restore each
 with ‘git checkout HEAD -- FILE’, then recover again, and the altered
 copy is saved in ‘oc-box-saved’.  Git does not bring back access rules,
 other attributes or narrower permissions.  Do not delete the
-‘oc-box-apply’ files there by hand.  An apply whose outcome could not be
-confirmed leaves the run ‘uncertain’: check your checkout, then recover.
-‘discard’ removes the results of a finished run or of one waiting to be
-applied; a run that still needs recovery cannot be discarded until it is
-recovered.
+‘oc-box-apply’ files there by hand.  Apply and ‘recover’ also stop,
+removing nothing more, where a folder in ‘oc-box-apply’ holds more files
+than an apply leaves; move out what was added to it and try again.  An
+apply whose outcome could not be confirmed leaves the run ‘uncertain’:
+check your checkout, then recover.  ‘discard’ removes the results of a
+finished run or of one waiting to be applied; a run that still needs
+recovery cannot be discarded until it is recovered.
 
 ‘v2.1.338.dev0’ could discard such a run, which took away its ‘recover’.
 Your original files are still in ‘oc-box-apply’ inside the Git folder:
@@ -9353,20 +9355,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7239
 Node: Commands13416
-Node: Options320604
-Node: Lifecycle and persistence430761
-Node: Distribution images434442
-Node: Sessions and recovery440101
-Node: Devices and host permissions447771
-Node: Resource reports450128
-Node: Configuration and environment453108
-Node: Files474299
-Node: Exit status485297
-Node: Examples486705
-Node: Troubleshooting488873
-Node: Installation and manuals504536
-Node: Authors and license515327
-Node: See also515934
+Node: Options320785
+Node: Lifecycle and persistence430942
+Node: Distribution images434623
+Node: Sessions and recovery440282
+Node: Devices and host permissions447952
+Node: Resource reports450309
+Node: Configuration and environment453289
+Node: Files474480
+Node: Exit status485478
+Node: Examples486886
+Node: Troubleshooting489054
+Node: Installation and manuals504717
+Node: Authors and license515508
+Node: See also516115
 
 End Tag Table
 

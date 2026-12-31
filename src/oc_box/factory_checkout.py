@@ -29,6 +29,7 @@ import hashlib
 import itertools
 import json
 import os
+import re
 import secrets
 import signal
 import stat
@@ -39,6 +40,7 @@ if __package__:
     from . import factory_gitstate as gitstate
     from .factory_writeset import (
         MAX_CONTENT,
+        MAX_ENTRIES,
         MODES,
         OBJECT,
         blocked_reason,
@@ -50,6 +52,7 @@ else:
     import factory_gitstate as gitstate
     from factory_writeset import (
         MAX_CONTENT,
+        MAX_ENTRIES,
         MODES,
         OBJECT,
         blocked_reason,
@@ -64,6 +67,14 @@ else:
 _JOURNAL_LIMIT = 64 * 1024 * 1024
 _PLAIN_LIMIT = 16 * 1024 * 1024  # the largest journal a release from before reads
 _DEPTHS = 64  # more than the parts of any folder above a safe path
+# The workspace can write the journal in the checkout and add to the staging
+# folder. These are all an apply can put there.
+_MOST_FOLDERS = MAX_ENTRIES * (_DEPTHS - 1)  # above its files, in a record
+_MOST_STAGED = 2 * MAX_ENTRIES  # names in a folder: one a file, and as many again
+# How the journal in the checkout begins, as written here and by earlier releases.
+_OPENING = re.compile(
+    rb'\{"state": "(applying|writing|committed)"(?:, "id": "([0-9a-f]{32})")?[,}]'
+)
 _CHUNK = 1 << 20
 # Labels and signatures the kernel makes itself: right to lose with new content.
 # Any other ``security.*`` attribute may be an access rule.
@@ -220,13 +231,23 @@ def _move(source_fd, name, target_fd, new_name, *, exact=True):
         os.rename(name, new_name, src_dir_fd=source_fd, dst_dir_fd=target_fd)
 
 
+def _names(folder_fd, most):
+    """The names in a folder of the staging area. OSError where there are more
+    than ``most``: nothing is then done with it, and what it holds stays."""
+    with os.scandir(folder_fd) as found:
+        names = [entry.name for entry in itertools.islice(found, most + 1)]
+    if len(names) > most:
+        raise OSError(errno.E2BIG, "too many files in the staging folder")
+    return names
+
+
 def _sync_staging(git_fd):
     """The staging folder, what is set aside in it and the folder holding it."""
     with contextlib.suppress(FileNotFoundError), _open(_STAGE, git_fd) as stage_fd:
         for part in ("held", "new", "old", "dirs"):
             with contextlib.suppress(FileNotFoundError), _open(part, stage_fd) as sub:
                 if part == "dirs":  # an emptied folder set aside lost its own too
-                    for name in os.listdir(sub):
+                    for name in _names(sub, _MOST_FOLDERS):
                         with contextlib.suppress(NotADirectoryError):
                             with _open(name, sub) as emptied:
                                 os.fsync(emptied)
@@ -839,7 +860,8 @@ class Journal:
             info = os.fstat(handle.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
                 raise ApplyError("incomplete")
-            data = handle.read(_JOURNAL_LIMIT + 1)
+            # read(n) sets all n bytes aside, so ask for no more than there is.
+            data = handle.read(min(info.st_size, _JOURNAL_LIMIT) + 1)
         return _valid_journal(data)
 
     def write(self, record):
@@ -1019,6 +1041,12 @@ def _for_older(record):
     return {**record, "make": list(record["make"]), "remove": list(record["remove"])}
 
 
+def _headed(record):
+    """The record with its state and ID first: the host reads no further."""
+    first = {key: record[key] for key in ("state", "id") if key in record}
+    return {**first, **record}
+
+
 def _write_journal(stage_fd, journal):
     """The copy in the checkout, which a release from before the host's own
     journal reads."""
@@ -1026,49 +1054,92 @@ def _write_journal(stage_fd, journal):
         os.unlink("journal.tmp", dir_fd=stage_fd)
     descriptor = os.open("journal.tmp", _NEW | os.O_NOFOLLOW, 0o600, dir_fd=stage_fd)
     with os.fdopen(descriptor, "w") as handle:
-        json.dump(_for_older(journal), handle)
+        json.dump(_headed(_for_older(journal)), handle)
         handle.flush()
         os.fsync(handle.fileno())
     os.rename("journal.tmp", "journal", src_dir_fd=stage_fd, dst_dir_fd=stage_fd)
     os.fsync(stage_fd)
 
 
-def _read_journal(git_fd):
-    """The checkout's journal of an unfinished apply, or None."""
+@contextlib.contextmanager
+def _checkout_journal(git_fd):
+    """The journal in the checkout, open, and its size; ``(None, 0)`` where
+    there is none."""
     try:
         with _open(_STAGE, git_fd) as stage_fd:
-            with os.fdopen(os.open("journal", _READ, dir_fd=stage_fd), "rb") as handle:
-                if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-                    raise ApplyError("incomplete")
-                data = handle.read(_JOURNAL_LIMIT + 1)
+            descriptor = os.open("journal", _READ, dir_fd=stage_fd)
     except FileNotFoundError:
-        return None
+        yield None, 0
+        return
+    with os.fdopen(descriptor, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ApplyError("incomplete")
+        yield handle, info.st_size
+
+
+def _glance(git_fd):
+    """``(state, ID)`` of the journal in the checkout, or None where there is
+    none: all the host asks of it. The workspace writes that file, so the host
+    reads how it begins and takes none of the rest apart."""
+    with _checkout_journal(git_fd) as (handle, _):
+        if handle is None:
+            return None
+        found = _OPENING.match(handle.read(128))
+    if found is None:
+        raise ApplyError("incomplete")
+    state, identity = found.groups()
+    return state.decode(), identity and identity.decode()
+
+
+def _read_journal(git_fd):
+    """The journal in the checkout taken apart, or None. For the workspace's own
+    writer, which follows it: never on the host."""
+    with _checkout_journal(git_fd) as (handle, size):
+        if handle is None:
+            return None
+        data = handle.read(min(size, _JOURNAL_LIMIT) + 1)
     return _valid_journal(data)
 
 
+def _bounded(value, most):
+    """``value``, a list of at most ``most``."""
+    if type(value) is not list or len(value) > most:
+        raise ValueError
+    return value
+
+
 def _valid_journal(data):
+    """The record ``data`` holds; ApplyError where it is not one an apply could
+    have written. It may be the workspace's, so every count and size in it is
+    bounded before anything is done with it."""
     try:  # rollback reads nothing that is not checked here
         if len(data) > _JOURNAL_LIMIT:
             raise ValueError
         journal = json.loads(data)
-        paths = [op["path"] for op in journal["ops"]]
+        ops = _bounded(journal["ops"], MAX_ENTRIES)
+        paths = [op["path"] for op in ops]
+        if any(map(unsafe_path, paths)):  # first: what follows goes over them
+            raise ValueError
         if "make_numbers" in journal:  # a folder above a safe path is safe
+            depths = [path.count("/") for path in paths]
             for part in ("make", "remove"):
-                refs = journal.pop(part + "_numbers")
+                refs = _bounded(journal.pop(part + "_numbers"), _MOST_FOLDERS)
                 for ref in refs:
+                    if type(ref) is not int:
+                        raise ValueError
                     number, depth = divmod(ref, _DEPTHS)
-                    if type(ref) is not int or not (
-                        0 <= number < len(paths)
-                        and 0 < depth <= paths[number].count("/")
-                    ):
+                    if not (0 <= number < len(depths) and 0 < depth <= depths[number]):
                         raise ValueError
                 journal[part] = _Folders(paths, refs)
         else:
-            paths = [*paths, *journal["make"], *journal["remove"]]
-        for op in journal["ops"]:
+            for part in ("make", "remove"):
+                if any(map(unsafe_path, _bounded(journal[part], _MOST_FOLDERS))):
+                    raise ValueError
+        for op in ops:
             for side in (op["old"], op["new"]):
                 if side is not None and not (
-                    side[0] in MODES and OBJECT.fullmatch(side[1])
+                    len(side) == 2 and side[0] in MODES and OBJECT.fullmatch(side[1])
                 ):
                     raise ValueError
             if type(op["crlf"]) is not bool:
@@ -1077,11 +1148,14 @@ def _valid_journal(data):
             journal["state"] not in ("applying", "writing", "committed")
             or type(journal["filemode"]) is not bool
             or not (journal["head"] is None or OBJECT.fullmatch(journal["head"]))
-            or any(unsafe_path(path) for path in paths)
             or "id" in journal
             and (
-                len(journal["folders"]) != len(journal["remove"])
-                or any(type(kept) is not int or kept < 0 for kept in journal["folders"])
+                len(_bounded(journal["folders"], _MOST_FOLDERS))
+                != len(journal["remove"])
+                or any(  # a group and a mode, in one number
+                    type(kept) is not int or not 0 <= kept < 1 << 44
+                    for kept in journal["folders"]
+                )
             )
         ):
             raise ValueError
@@ -1121,7 +1195,8 @@ def _discard(git_fd, record=None, made=None, *, exact=True):
         for part in ("held", "new", "old", "dirs"):
             with contextlib.suppress(FileNotFoundError):
                 with _open(part, stage_fd) as folder:
-                    for name in os.listdir(folder):
+                    most = _MOST_FOLDERS if part == "dirs" else _MOST_STAGED
+                    for name in _names(folder, most):
                         if part == "dirs":
                             try:
                                 os.rmdir(name, dir_fd=folder)
@@ -1133,7 +1208,8 @@ def _discard(git_fd, record=None, made=None, *, exact=True):
                             _preserve(git_fd, folder, name, exact=exact)
                 os.rmdir(part, dir_fd=stage_fd)
         # Anything else a killed process left, then the journal.
-        for name in sorted(os.listdir(stage_fd), key=lambda name: name == "journal"):
+        names = _names(stage_fd, _MOST_STAGED)
+        for name in sorted(names, key=lambda name: name == "journal"):
             if name in ("journal", "journal.tmp") or name.startswith("probe-"):
                 os.unlink(name, dir_fd=stage_fd)
             else:
@@ -1218,7 +1294,7 @@ def _rollback(root_fd, git_fd, journal, made, moved, *, exact=True):
             _open("dirs", stage_fd) as dirs_fd,
         ):
             # Left where a rollback was cut short, so perhaps someone else's.
-            for name in os.listdir(held_fd):
+            for name in _names(held_fd, _MOST_STAGED):
                 if not _proven(held_fd, name, "held", journal, made):
                     number = name.partition("-")[0]
                     known = number.isdecimal() and int(number) < len(ops)
@@ -1722,8 +1798,9 @@ def apply(
     base, entries = writeset.base, writeset.entries
     _refuse_blocked(entries)
     with _locked(project, check_root) as (root_fd, git_fd, forbidden):
-        for found in (journal.read(), _read_journal(git_fd)):
-            if found is not None and found["state"] != "committed":
+        ours, copy = journal.read(), _glance(git_fd)
+        for state in (ours and ours["state"], copy and copy[0]):
+            if state not in (None, "committed"):
                 raise ApplyError("interrupted")
         # A finished apply's leftovers; only the host's record shows what they are.
         if not _discard(git_fd, journal.read(), journal.made()):
@@ -2177,13 +2254,11 @@ def _another_apply(git_fd, record):
     """Whether the staging folder is that of another, unfinished apply, as after
     an older release ran one: this record's numbers would name its files."""
     try:
-        found = _read_journal(git_fd)
+        found = _glance(git_fd)
     except (ApplyError, OSError):
         return False  # damaged: the host's record stands
     return (
-        found is not None
-        and found["state"] != "committed"
-        and found.get("id") != record.get("id")
+        found is not None and found[0] != "committed" and found[1] != record.get("id")
     )
 
 

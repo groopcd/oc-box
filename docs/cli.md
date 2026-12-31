@@ -3140,7 +3140,9 @@ Studio show a first page of them.
 Restore each with `git checkout HEAD -- FILE`, then recover again, and the
 altered copy is saved in `oc-box-saved`. Git does not bring back access rules,
 other attributes or narrower permissions. Do not delete the `oc-box-apply` files
-there by hand. An apply whose outcome could not be confirmed leaves the run
+there by hand. Apply and `recover` also stop, removing nothing more, where a
+folder in `oc-box-apply` holds more files than an apply leaves; move out what was
+added to it and try again. An apply whose outcome could not be confirmed leaves the run
 `uncertain`: check your checkout, then recover. `discard` removes the results of
 a finished run or of one waiting to be applied; a run that still needs recovery
 cannot be discarded until it is recovered.

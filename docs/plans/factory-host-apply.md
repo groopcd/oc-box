@@ -217,7 +217,13 @@ says when the checkout did not hold it when it finished.
   MiB it may be. The copy in the project names folders, as earlier releases do,
   while that stays within the 16 MiB they read.
 - The host recovers only from its own journal; the copy in the project is never
-  followed. A set-aside original in `.git/oc-box-apply/old` is put back only if
+  followed. The workspace writes that copy, so the host does not even parse it:
+  it reads how it begins, the state and the ID, which stand first. A copy that
+  does not begin so refuses an apply as incomplete and leaves a recovery to the
+  host's record. In the workspace's own recovery, which follows the copy, every
+  count, size and number is bounded before use. A staging folder with more names
+  than an apply leaves (40,000 files, or 1.26 million emptied folders) is not
+  touched further, so everything in it stays. A set-aside original in `.git/oc-box-apply/old` is put back only if
   it holds the committed content, or if it is the very file the running apply
   moved there (a save made during the apply goes back where it was). It is
   opened first and that open file is linked, never by name, never replacing;

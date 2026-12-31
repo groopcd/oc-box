@@ -1282,6 +1282,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     again.
   - An unfinished journal refuses every later apply until the user runs
     recovery, which is safe to repeat.
+  - The workspace can write the journal copy in the checkout and add to the
+    staging folder. The host reads only how the copy begins (state and ID) and
+    never parses it; the workspace's writer bounds every count, size and number
+    in it before use; a staging folder with more names than an apply leaves is
+    not touched further.
   - Claim no more than this: the workspace keeps write access to the project and
     `.git` before and after an apply, and check results and reviews are its own
     reports.
