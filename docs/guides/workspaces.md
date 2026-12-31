@@ -81,8 +81,10 @@ deletes recorded host archive copies; `--all` includes that action and deletes
 the project directory.** A copy whose last write was not verified, that holds messages
 written on your computer or that has child conversations there is kept. Host archives hold
 main conversations only, so every purge deletes subagent transcripts with the private home.
-If the container is gone, plain purge refuses until `oc-box sync` has recreated it
-([when it cannot sync](../cli.md#purge)).
+Plain purge removes nothing when it cannot copy the history first, for example
+when the container or project folder is missing or the final sync fails. It names
+the remedy; `--discard-unsynced` removes the workspace anyway and permanently
+loses what was not copied ([when it cannot sync](../cli.md#purge)).
 Shared image caches and unrelated resources remain.
 Take an [encrypted backup](backups.md) before destructive work when needed.
 
@@ -158,6 +160,8 @@ then run **plain** `oc-box purge --workspace STALE_ID`, without `--all` or
 `--delete-sessions`. It leaves the current project/marker and host histories
 intact and retains private archive provenance under the state directory's
 `retired/` folder. This is saved recovery data, not a third active workspace.
+If the stale record's container is already gone, it cannot be recreated and purge
+refuses; `--discard-unsynced` removes it, keeping only what is already on the host.
 
 ## Continue an existing host session
 

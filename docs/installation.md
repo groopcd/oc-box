@@ -340,6 +340,12 @@ channel, and the current release accepts your own personal group. `oc-box` still
 refuses when someone else could write to those folders, for example through a
 shared group, and then prints the `chmod` command.
 
+A `pipx` or `uv` installation can be refused by an older release as shared or not
+privately owned. Upgrade it with `pipx upgrade oc-box` or
+`uv tool upgrade oc-box`. For a development build, if that leaves the version
+unchanged, reinstall it with prereleases allowed
+([commands](update-channels.md#bootstrap-and-older-installations)).
+
 Old pre-channel 1.7 launchers need the channel-aware bootstrap, not unsupported
 new flags; exact v1.6.60 needs one plain upgrade first. See
 [bootstrap compatibility](update-channels.md#bootstrap-and-older-installations).

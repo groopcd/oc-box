@@ -195,9 +195,9 @@ what gave no result) each start a paid round only with `--confirm`, so ask the
 user; six rounds per run at most. The earlier result stays unless the round's is
 taken, and rounds are not offered after Factory restarts, as after `oc-box stop`.
 After a round, apply with the command `show` prints, `--round` included.
-A result also lists the plan comments and answers the agents took as the user's,
-which the workspace or Studio over SSH could have sent: have the user check them
-before applying: references/commands/factory-fix-rounds.md and
+A result also lists the plan comments, answers and builder messages the agents
+took as the user's, which the workspace or Studio over SSH could have sent: have
+the user check them before applying: references/commands/factory-fix-rounds.md and
 references/commands/factory-moving-and-verifying-again.md.
 
 **See how a web page looks after a Factory run.** A plan's check that starts
@@ -208,6 +208,11 @@ shell, because full Chromium cannot start there. Save them on the host with
 `oc-box factory screenshots RUN_ID CHECK`. A pass proves nothing about looks or
 safety, and agent code drew the pictures:
 references/commands/factory-screenshot-checks.md.
+
+**A Factory apply did not finish.** `oc-box factory status` lists it with its
+`oc-box factory recover RUN_ID` command, even after the window that started
+Factory is gone. Open the workspace with `oc-box start` first:
+references/commands/factory-checks-reviews-and-apply.md.
 
 **A Factory builder failed.** The run waits, unbounded, for `retry RUN_ID
 AGENT_ID` (at most three attempts per task), `stop-agent RUN_ID AGENT_ID` to drop
@@ -331,9 +336,10 @@ holds a one-use token.
   ownership", a refused `--image-preview` or `restore --include-opencode`,
   `reset --cpus`/`--memory` called unsupported, or a `pipx`/`uv` environment
   called shared or not privately owned. Upgrading fixes it; `pipx` and `uv`
-  users upgrade with `pipx upgrade oc-box` or `uv tool upgrade oc-box`. If it
-  remains, someone else may really be able to write there (a shared group,
-  network accounts or an access list).
+  users upgrade with `pipx upgrade oc-box` or `uv tool upgrade oc-box` (a
+  development build may need reinstalling with prereleases allowed:
+  references/guides/update-channels.md). If it remains, someone else may really
+  be able to write there (a shared group, network accounts or an access list).
 
 **Timing**
 
