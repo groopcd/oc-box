@@ -81,7 +81,7 @@ def _refuse(reason):
 def _private(path):
     value = Path(path).stat()
     return value.st_uid == os.geteuid() and not (
-        host_file_open_policy.writable_by_others(value, path)
+        host_file_open_policy.writable_by_others(value, os.path.realpath(path))
     )
 
 

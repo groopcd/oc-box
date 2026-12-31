@@ -2275,9 +2275,8 @@ def workspace_lock(path):
             ) from exc
         # Older releases left it group-writable under a 002 umask, which the
         # later checks on this file refuse.
-        held = os.fstat(stream.fileno())
-        if held.st_uid == os.getuid() and held.st_mode & 0o022:
-            os.fchmod(stream.fileno(), 0o600)
+        if not path.with_name("lock").is_symlink():
+            workspace_control.tighten_lock(stream.fileno())
         with workspace_service._hold_lifecycle_scope(path, stream):
             yield
 

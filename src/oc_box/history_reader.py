@@ -1923,8 +1923,8 @@ def _writable_by_others(info, target):
         return True
     if not info.st_mode & stat.S_IWGRP:
         return False
-    # Group write is overlooked only on this user's or the system's own files.
-    if info.st_uid not in (0, os.getuid()):
+    # Group write is overlooked only on this user's own files, never a system one.
+    if info.st_uid != os.getuid():
         return True
     return not _group_is_own(info.st_gid) or _has_access_list(target)
 

@@ -1971,6 +1971,7 @@ def _workspace_lock(path, registration):
         except FileExistsError:
             pinned = os.open("lock", flags | os.O_PATH, dir_fd=parent)
             try:
+                workspace_control.tighten_lock(pinned)
                 workspace_control._file_info(pinned, private=False)
                 fd = os.open(f"/proc/self/fd/{pinned}", os.O_RDWR | os.O_CLOEXEC)
             finally:

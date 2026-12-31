@@ -200,12 +200,16 @@ def _lifetime(path):
     # via the pinned registration directory so a substituted symlink is refused.
     with control._workspace_directory(path) as directory:
         try:
-            fd = control._open_file(directory, "lock", write=True, private=False)
+            fd = control._open_file(
+                    directory, "lock", write=True, private=False, tighten=True
+                )
         except FileNotFoundError:
             try:
                 fd = control._open_file(directory, "lock", write=True, create=True)
             except FileExistsError:
-                fd = control._open_file(directory, "lock", write=True, private=False)
+                fd = control._open_file(
+                    directory, "lock", write=True, private=False, tighten=True
+                )
         with os.fdopen(fd, "r+") as stream:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)

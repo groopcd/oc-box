@@ -4,6 +4,7 @@ import fcntl
 import io
 import os
 from pathlib import Path
+import stat
 import tempfile
 import threading
 import unittest
@@ -206,6 +207,16 @@ class StaleCleanupTests(unittest.TestCase):
         self.assertEqual(list(slot.iterdir()), [])
         self.assertFalse(self.archived(path).exists())
         self.assertIn("Managed Studio custody", self.errors.getvalue())
+
+    def test_group_writable_lock_from_an_older_release_does_not_block_cleanup(self):
+        path, data, _ = self.workspace("older", missing=True)
+        self.engine.add(data)
+        lock = path.with_name("lock")
+        lock.touch()
+        lock.chmod(0o664)
+        self.assertEqual(self.run_cleanup(), 0, self.errors.getvalue())
+        kept = self.archived(path) / "lock"
+        self.assertEqual(stat.S_IMODE(kept.stat().st_mode), 0o600)
 
     def test_studio_release_appearing_after_review_refuses_removal(self):
         path, data, _ = self.workspace("late-fence", missing=True)
