@@ -2506,10 +2506,15 @@ deletes nothing and names the remedy when:
      workspace: it cannot be recreated;
    • the final sync fails.
 
-Only conversations that sync covers are protected this way: those of the
-project folder and, on 2.x, of its git repository.  A conversation
-started in an unrelated folder inside the workspace is never copied to
-the host and is deleted with the private volume.
+Sync covers the project folder and, on 2.x, its git repository.  After
+the final sync, plain purge also looks in the workspace for main
+conversations sync did not cover: from any other folder, or left in the
+database of the other OpenCode major after a version change.  If it
+finds some, or cannot look, it deletes nothing and lists them: keep them
+with ‘oc-box backup’, or export what you need with ‘opencode session
+export ID > FILE’ (1.x: ‘opencode export ID > FILE’) into the project
+folder, then purge with ‘--discard-unsynced’.  Empty conversations and
+subagents' do not count.
 
 A workspace whose first setup never created a container holds no
 conversations and is removed without the option.  So is an unfinished
@@ -7260,20 +7265,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6797
 Node: Commands12777
-Node: Options215663
-Node: Lifecycle and persistence317469
-Node: Distribution images319952
-Node: Sessions and recovery325608
-Node: Devices and host permissions333236
-Node: Resource reports335593
-Node: Configuration and environment337933
-Node: Files357040
-Node: Exit status367950
-Node: Examples369358
-Node: Troubleshooting371526
-Node: Installation and manuals385024
-Node: Authors and license395608
-Node: See also396215
+Node: Options216003
+Node: Lifecycle and persistence317809
+Node: Distribution images320292
+Node: Sessions and recovery325948
+Node: Devices and host permissions333576
+Node: Resource reports335933
+Node: Configuration and environment338273
+Node: Files357380
+Node: Exit status368290
+Node: Examples369698
+Node: Troubleshooting371866
+Node: Installation and manuals385364
+Node: Authors and license395948
+Node: See also396555
 
 End Tag Table
 
