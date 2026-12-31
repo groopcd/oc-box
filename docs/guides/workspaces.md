@@ -79,7 +79,9 @@ threads.
 Purge asks for an ID-prefix confirmation. **`--delete-sessions` additionally
 deletes recorded host archive copies; `--all` includes that action and deletes
 the project directory.** Copies whose last write was not verified, and copies sync has held back, are
-kept. Shared image caches and unrelated resources remain.
+kept. If the container is gone, plain purge refuses until `oc-box sync` has
+recreated it ([when it cannot sync](../cli.md#purge)).
+Shared image caches and unrelated resources remain.
 Take an [encrypted backup](backups.md) before destructive work when needed.
 
 ## Open a clean maintenance shell

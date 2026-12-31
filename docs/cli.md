@@ -2228,21 +2228,30 @@ resources are retained; cleanup does not use a global prune.
 
 Default purge retains project files and host archive conversations. Host
 archives hold main conversations only, so subagent transcripts are deleted with
-the private volume. It attempts
-a final history sync while the project and container exist. If that sync fails,
-the private volume is retained for recovery. If the container is missing but the
-private volume remains, for example after `podman system prune`, plain purge
-refuses and deletes nothing: run `oc-box sync`, which recreates the container,
-then purge again. A workspace whose first setup never created a container holds
-no conversations and is removed as before. If the project was already deleted, or its directory now
-belongs to another workspace, there is no final sync; the last host archives
-remain and purge says so. For a **standalone**
-workspace, conversations, configuration, and authentication live only in the
-container's private home volume and are not mirrored to host OpenCode: purge
-skips host history sync and permanently deletes that container-local state
-while retaining host project files (unless `--all` is given). Back up a
-standalone workspace with `oc-box backup` before purging it if you want to
-preserve its conversations, configuration, or auth.
+the private volume. It attempts a final history sync while the project and
+container exist. If that sync fails, the private volume is retained for recovery.
+
+If the container is missing but the private volume remains, for example after
+`podman system prune`, plain purge refuses and deletes nothing: run
+`oc-box sync`, which recreates the container, then purge again. A workspace
+whose first setup never created a container holds no conversations and is
+removed.
+
+There is no final sync if the project directory is not there (deleted, moved or
+on a drive that is not mounted). There is also none if the container is missing
+and `oc-box` no longer recognises the directory as this workspace's: it belongs
+to another workspace, its `.oc-box-id` is gone or unreadable, or its identity
+changed. Purge then deletes the private volume, keeps only the conversations
+already on the host and says so. If the directory is still this workspace's,
+reconnect it with `oc-box repair --project PATH` and run `oc-box sync` before
+purging.
+
+For a **standalone** workspace, conversations, configuration, and authentication
+live only in the container's private home volume and are not mirrored to host
+OpenCode: purge skips host history sync and permanently deletes that
+container-local state while retaining host project files (unless `--all` is
+given). Back up a standalone workspace with `oc-box backup` before purging it if
+you want to preserve its conversations, configuration, or auth.
 
 Before removing the active registry, plain purge also retains its verified
 archive JSON files and minimal workspace/project provenance privately under
