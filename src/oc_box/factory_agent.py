@@ -202,30 +202,30 @@ def _original_pack(project, objects):
     A local clone would also copy staged, stashed and unreachable content.
     """
     options = *factory_result.PACKING, "pack-objects", "--revs", "--stdout", "-q"
-    with tempfile.TemporaryFile() as complaints:
-        pack = subprocess.Popen(
-            _original_command(project, *options),
-            env=_ORIGINAL_ENV,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=complaints,
-        )
-        factory_sandbox.limit_memory(pack.pid)
-        try:
-            with contextlib.suppress(BrokenPipeError):
-                pack.stdin.write("".join(f"{item}\n" for item in objects).encode())
-                pack.stdin.close()
-            yield pack.stdout
-        finally:
-            pack.stdout.close()
-            if pack.poll() is None:
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    pack.wait(30)
-                pack.kill()
-            pack.wait()
-        complaints.seek(max(0, complaints.seek(0, os.SEEK_END) - 8192))
-        if pack.returncode and factory_sandbox.ran_out(complaints.read()):
-            raise AgentError("limit", limit="memory")
+    pack = subprocess.Popen(
+        _original_command(project, *options),
+        env=_ORIGINAL_ENV,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    factory_sandbox.limit_memory(pack.pid)
+    reader, complaints = factory_sandbox.tail_reader(pack.stderr)
+    try:
+        with contextlib.suppress(BrokenPipeError):
+            pack.stdin.write("".join(f"{item}\n" for item in objects).encode())
+            pack.stdin.close()
+        yield pack.stdout
+    finally:
+        pack.stdout.close()
+        if pack.poll() is None:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                pack.wait(30)
+            pack.kill()
+        pack.wait()
+        reader.join(10)
+    if pack.returncode and factory_sandbox.ran_out(complaints):
+        raise AgentError("limit", limit="memory")
 
 
 @dataclass(frozen=True)
@@ -430,23 +430,43 @@ else:
         sys.exit(1)
 """
 
-_STATUS_SCRIPT = r"""set -eu
-cd clone
-g() {
-  git -c core.hooksPath=/dev/null -c core.fsmonitor=false \
-    -c user.name="oc-box agent" -c user.email=agent@agents.invalid "$@"
-}
-# To a file: a shell variable would hold the whole listing.
-listed=$(mktemp)
-trap 'rm -f "$listed"' EXIT
-g status --porcelain >"$listed"
-if [ "$2" = 1 ] && [ -s "$listed" ]; then
-  g add -A
-  g commit -q --no-verify -m "Factory: uncommitted agent work"
-  g status --porcelain >"$listed"
-fi
-[ ! -s "$listed" ] || echo uncommitted
-g rev-list --count "$1..HEAD"
+# The bytes of "git status" read before collection gives up: far more than names
+# the files a result may change.
+_STATUS_BYTES = 64 << 20
+# Commits what is left uncommitted, if asked, and says how many commits there are.
+# Of "status" only whether it lists anything matters: the listing is counted and
+# dropped, neither held nor written out, and one over the cap says "over".
+_STATUS_SCRIPT = r"""
+import subprocess, sys
+
+base, commit, most = sys.argv[1], sys.argv[2] == "1", int(sys.argv[3])
+git = ["git", "-C", "clone", "-c", "core.hooksPath=/dev/null",
+       "-c", "core.fsmonitor=false", "-c", "user.name=oc-box agent",
+       "-c", "user.email=agent@agents.invalid"]
+
+
+def listed():
+    status = subprocess.Popen(git + ["status", "--porcelain"], stdout=subprocess.PIPE)
+    size = 0
+    while chunk := status.stdout.read(65536):
+        size += len(chunk)
+        if size > most:
+            print("over")
+            sys.exit(0)
+    if status.wait():
+        sys.exit(1)
+    return size > 0
+
+
+found = listed()
+if found and commit:
+    subprocess.run(git + ["add", "-A"], check=True)
+    message = "Factory: uncommitted agent work"
+    subprocess.run(git + ["commit", "-q", "--no-verify", "-m", message], check=True)
+    found = listed()
+if found:
+    print("uncommitted", flush=True)
+subprocess.run(git + ["rev-list", "--count", base + "..HEAD"], check=True)
 """
 # A throwaway index, so new files are counted and a running agent's own index is
 # neither read nor locked.
@@ -1886,11 +1906,14 @@ class Agent:
         if commit_leftovers:
             self._sized("", stops)  # before "add" reads them
         status, output, cut = self._run(
-            ["/bin/sh", "-c", _STATUS_SCRIPT, "sh", base, flag],
+            ["/usr/bin/python3", "-I", "-B", "-c", _STATUS_SCRIPT, base, flag]
+            + [str(_STATUS_BYTES)],
             env=_STEP_ENV,
             stops=stops,
         )
         lines = output.decode("ascii", "replace").split()
+        if status == 0 and lines == ["over"]:
+            raise AgentError("bundle", limit="status")
         if status != 0 or cut or not lines or not lines[-1].isdigit():
             raise AgentError("bundle")
         uncommitted = "uncommitted" in lines

@@ -1815,6 +1815,7 @@ class LimitTests(SeamFixture):
         self.assertIn(f"{engine_stages._FOLDER_LIMIT:,} folders", texts["folders"])
         self.assertIn(f"{factory_result.HISTORY_LIMIT:,} changes", texts["history"])
         self.assertIn(f"{factory_sandbox.MEMORY_LIMIT >> 30} GiB", texts["memory"])
+        self.assertIn(f"{factory_agent._STATUS_BYTES >> 20} MiB", texts["status"])
         size = 2 * engine_stages.MAX_CONTENT >> 20
         self.assertIn(f"{size} MiB", engine_stages.REASONS["large"])
         self.assertIn(f"{size} MiB", stages._REFUSALS["large"])

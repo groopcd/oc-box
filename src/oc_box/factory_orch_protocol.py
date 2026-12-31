@@ -312,6 +312,7 @@ RESULT_LIMITS = {
     "history": "The agents' commit history lists more than 400,000 changes.",
     "memory": "Git needed more than 2 GiB of memory on the agents' work.",
     "time": "Reading the agents' work took longer than Factory allows.",
+    "status": "The agents' uncommitted changes list more than 64 MiB of file names.",
 }
 REASON_TEXT = {
     "plan": "The planner did not return a usable plan.",

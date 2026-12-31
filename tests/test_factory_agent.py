@@ -174,9 +174,10 @@ class FlagTests(unittest.TestCase):
 class StatusReadingTests(unittest.TestCase):
     """Collecting reads "git status" as it comes, however long it is."""
 
-    def run_beside(self, status, argv, memory):
+    def run_beside(self, status, argv, memory, file_size=None):
         """Run a collection script where ``git status`` prints ``status``, a
-        program, with at most ``memory`` bytes of data in any process."""
+        program, with at most ``memory`` bytes of data in any process, and no
+        file over ``file_size`` if given."""
         folder = Path(tempfile.mkdtemp(prefix="oc-box-status-"))
         self.addCleanup(shutil.rmtree, folder, True)
         (folder / "clone").mkdir()
@@ -195,6 +196,8 @@ class StatusReadingTests(unittest.TestCase):
             stderr=subprocess.PIPE,
         )
         resource.prlimit(process.pid, resource.RLIMIT_DATA, (memory, memory))
+        if file_size:
+            resource.prlimit(process.pid, resource.RLIMIT_FSIZE, (file_size,) * 2)
         output, errors = process.communicate(timeout=120)
         self.assertEqual(process.returncode, 0, errors.decode()[-500:])
         return output.decode().split()
@@ -209,12 +212,37 @@ class StatusReadingTests(unittest.TestCase):
         said = self.run_beside(endless, [*argv, "clone", "", limits], 200 << 20)
         self.assertEqual(said, ["objects"])
 
-    def test_the_status_script_does_not_hold_the_listing(self):
-        # A hundred megabytes of names.
+    def test_the_status_listing_is_neither_held_nor_written_out(self):
+        # A hundred megabytes of names, with no file over 1 MiB allowed.
         long = "sys.stdout.writelines(f'?? {n:047}\\n' for n in range(2_000_000))"
-        argv = ["/bin/sh", "-c", factory_agent._STATUS_SCRIPT, "sh", "base", "0"]
-        said = self.run_beside(long, argv, 64 << 20)
-        self.assertEqual(said, ["uncommitted", "0"])
+        argv = [sys.executable, "-I", "-B", "-c", factory_agent._STATUS_SCRIPT]
+        for most, expected in (
+            (200 << 20, ["uncommitted", "0"]),
+            (factory_agent._STATUS_BYTES, ["over"]),
+        ):
+            with self.subTest(most=most):
+                said = self.run_beside(
+                    long, [*argv, "base", "0", str(most)], 64 << 20, file_size=1 << 20
+                )
+                self.assertEqual(said, expected)
+
+
+class OriginalPackTests(unittest.TestCase):
+    def test_what_packing_complains_of_is_written_to_no_file(self):
+        program = (
+            "import resource, sys\n"
+            "resource.setrlimit(resource.RLIMIT_FSIZE, (1 << 20,) * 2)\n"
+            "sys.stdin.read()\n"
+            "sys.stderr.write('warning: noise\\n' * 500000)\n"
+            "print('packed')\n"
+        )
+
+        def command(project, *args):
+            return [sys.executable, "-I", "-c", program]
+
+        with unittest.mock.patch.object(factory_agent, "_original_command", command):
+            with factory_agent._original_pack("project", ["a"]) as pack:
+                self.assertEqual(pack.read(), b"packed\n")
 
 
 class TeardownTests(unittest.TestCase):
@@ -861,6 +889,12 @@ class CollectLimitTests(AgentFixture):
         agent = self.worked(script)
         with unittest.mock.patch.object(factory_sandbox, "MEMORY_LIMIT", 96 << 20):
             self.refused(agent, "memory", code="limit")
+
+    def test_a_status_listing_over_its_cap_ends_the_collection_by_name(self):
+        agent = self.worked("for n in $(seq 40); do echo x > file-$n; done")
+        with unittest.mock.patch.object(factory_agent, "_STATUS_BYTES", 100):
+            self.refused(agent, "status")
+        self.assertTrue(agent.collect().uncommitted)
 
     def test_the_review_refuses_by_itself_whatever_the_copy_said(self):
         agent = self.worked(f"{self.ZEROS} && {self.COMMIT}")

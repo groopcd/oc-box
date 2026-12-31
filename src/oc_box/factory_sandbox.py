@@ -202,6 +202,22 @@ def limit_memory(pid):
         resource.prlimit(pid, resource.RLIMIT_DATA, (limit, limit))
 
 
+def tail_reader(stream):
+    """A thread that reads ``stream`` to its end, and what it keeps of it: the
+    last 8 KiB, so that no more is ever held."""
+    kept = bytearray()
+
+    def listen():
+        with stream:
+            for chunk in iter(lambda: stream.read1(65536), b""):
+                kept.extend(chunk)
+                del kept[:-8192]
+
+    reader = threading.Thread(target=listen, daemon=True)
+    reader.start()
+    return reader, kept
+
+
 def bounded_run(argv, *, input, timeout, **options):
     """``subprocess.run`` under ``limit_memory``, keeping the output only. Raises
     ``OverLimit`` when it took too long or failed for want of memory."""
@@ -213,12 +229,16 @@ def bounded_run(argv, *, input, timeout, **options):
         **options,
     ) as process:
         limit_memory(process.pid)
+        # Taken from ``communicate``, which would hold all of it.
+        errors, process.stderr = process.stderr, None
+        reader, complaints = tail_reader(errors)
         try:
-            output, complaints = process.communicate(input, timeout=timeout)
+            output, _ = process.communicate(input, timeout=timeout)
         except subprocess.TimeoutExpired:
             process.kill()
             raise OverLimit("time") from None
-    if process.returncode and ran_out(complaints[-8192:]):
+    reader.join(10)
+    if process.returncode and ran_out(complaints):
         raise OverLimit("memory")
     return subprocess.CompletedProcess(argv, process.returncode, output)
 

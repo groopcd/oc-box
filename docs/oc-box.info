@@ -3353,8 +3353,9 @@ these limits, and the run says which:
    • agents' commits that hold more than 512 MiB unpacked, more than
      400,000 Git objects or more than 400,000 changes across their
      history, or any version of a file over 128 MiB. Versions they
-     replaced count, and so do files an agent left uncommitted.  A
-     builder over a limit waits for you like any failed one.
+     replaced count, and so do files an agent left uncommitted, whose
+     names may take 64 MiB in ‘git status’.  A builder over a limit
+     waits for you like any failed one.
 
 Each Git and helper process that reads what agents wrote, in their
 sandboxes or on your checkout, may also use 2 GiB of memory and as long
@@ -9260,20 +9261,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7239
 Node: Commands13416
-Node: Options314877
-Node: Lifecycle and persistence424613
-Node: Distribution images428294
-Node: Sessions and recovery433953
-Node: Devices and host permissions441623
-Node: Resource reports443980
-Node: Configuration and environment446960
-Node: Files468151
-Node: Exit status479149
-Node: Examples480557
-Node: Troubleshooting482725
-Node: Installation and manuals498388
-Node: Authors and license509179
-Node: See also509786
+Node: Options314931
+Node: Lifecycle and persistence424667
+Node: Distribution images428348
+Node: Sessions and recovery434007
+Node: Devices and host permissions441677
+Node: Resource reports444034
+Node: Configuration and environment447014
+Node: Files468205
+Node: Exit status479203
+Node: Examples480611
+Node: Troubleshooting482779
+Node: Installation and manuals498442
+Node: Authors and license509233
+Node: See also509840
 
 End Tag Table
 
