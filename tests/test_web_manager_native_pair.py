@@ -4,10 +4,8 @@ import base64
 from contextlib import ExitStack
 from contextvars import Context
 from dataclasses import replace
-from hashlib import sha256
 import hmac
 import json
-import os
 from pathlib import Path
 import socket
 import subprocess
@@ -17,7 +15,6 @@ from types import SimpleNamespace
 import unittest
 from time import monotonic
 from unittest.mock import MagicMock, Mock, patch
-from urllib.parse import quote_plus
 
 from oc_box import web_guest_duplex_exec as duplex
 from oc_box import web_manager_access as access
@@ -28,7 +25,6 @@ from oc_box import web_manager_operations as operations
 from oc_box import web_manager_possession as possession
 from oc_box import web_manager_reads as reads
 from oc_box import web_manager_reservations as ports
-from oc_box import web_manager_stock_send as stock_send
 from oc_box import web_native_pair as native
 from oc_box import workspace_control
 from oc_box import workspace_preferences as preferences
@@ -42,29 +38,6 @@ _CODE = "Z" * 22
 _PASSWORD = "a" * 42 + "A"  # Synthetic guest readiness record.
 _BASIC = "Basic " + base64.b64encode(("opencode:" + _PASSWORD).encode()).decode()
 _COOKIE = "r" * 10 + "." + "s" * 43
-_ENTRY = b'<!doctype html><html><script type="module" src="/fixture-module.js"></script></html>'
-_ENTRY_CSP = (
-    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' "
-    "'sha256-DvjbVLSCqgtwL7bnRLffODAPpW63X4inV+gVnQBZwBw='; "
-    "style-src 'self' 'unsafe-inline'; img-src 'self' data: https: blob:; "
-    "font-src 'self' data:; media-src 'self' data: blob:; connect-src * data: blob:; "
-    "worker-src 'self' blob:; frame-src 'self' blob:; object-src 'self' blob:"
-)
-_CHUNKED_ENTRY_CSP = _ENTRY_CSP.replace(
-    "media-src 'self' data: blob:", "media-src 'self' data:"
-)
-
-
-def _entry_reply(body):
-    return (
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
-        "Cache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\n"
-        f"Content-Security-Policy: {_ENTRY_CSP}\r\n"
-        f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
-    ).encode("ascii") + body
-
-
-_ENTRY_REPLY = _entry_reply(_ENTRY)
 _CONNECTED = b'data: {"id":"evt_synthetic","type":"server.connected","data":{}}\n\n'
 _EVENT_REPLY = (
     b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
@@ -86,96 +59,34 @@ class NativeCacheHeaderTests(unittest.TestCase):
             + f"Content-Length: {len(body)}\r\nConnection: close\r\n".encode("ascii")
         )
         exposed = b"Access-Control-Expose-Headers: etag,vary\r\n"
-        vary = b"Vary: Accept-Encoding, Authorization, X-OpenCode-Directory, Origin\r\n"
-        digest = base64.urlsafe_b64encode(sha256(body).digest()).rstrip(b"=")
-        cache = vary + b'Cache-Control: no-cache\r\nETag: W/"' + digest + b'"\r\n'
-        detail = b"/api/session/ses_synthetic"
-        catalog = b"/api/model?location%5Bdirectory%5D=%2Fwork"
         cases = (
-            ("legacy detail", detail, b"", True),
-            ("native detail", detail, exposed, True),
-            ("native catalog", catalog, exposed + cache, True),
-            ("ETag outside catalog", detail, exposed + cache, False),
-            (
-                "ETag from a different body",
-                catalog,
-                exposed + cache.replace(digest, b"A" * 43),
-                False,
-            ),
-            (
-                "incomplete cache scope",
-                catalog,
-                exposed + cache.replace(vary, b"Vary: Origin\r\n"),
-                False,
-            ),
-            (
-                "public cache",
-                catalog,
-                exposed + cache.replace(b"no-cache", b"public"),
-                False,
-            ),
-            (
-                "unexpected exposure",
-                detail,
-                b"Access-Control-Expose-Headers: *\r\n",
-                False,
-            ),
-            ("duplicate exposure", detail, exposed * 2, False),
+            ("legacy detail", b"", True),
+            ("native detail", exposed, True),
+            ("uncompressed vary", b"Vary: Origin, Accept-Encoding\r\n", True),
+            ("validator", exposed + b'ETag: W/"x"\r\n', False),
+            ("public cache", b"Cache-Control: public\r\n", False),
+            ("foreign origin", b"Access-Control-Allow-Origin: *\r\n", False),
+            ("cookie", b"Set-Cookie: a=b\r\n", False),
+            ("unexpected exposure", b"Access-Control-Expose-Headers: *\r\n", False),
+            ("duplicate exposure", exposed * 2, False),
         )
-        for label, path, headers, accepted in cases:
+        for label, headers, accepted in cases:
             with self.subTest(case=label):
                 raw = envelope + headers + b"\r\n" + body
                 if accepted:
-                    self.assertFalse(
-                        pair_transport._checked_stock_reply(
-                            raw,
-                            site,
-                            html=False,
-                            request_path=path,
-                        )
-                    )
+                    pair_transport._checked_detail_reply(raw, site, len(body))
                 else:
                     with self.assertRaises(native.NativePairError):
-                        pair_transport._checked_stock_reply(
-                            raw,
-                            site,
-                            html=False,
-                            request_path=path,
-                        )
-
-    def test_native_html_requires_the_entry_policy_chunked_or_not(self):
-        site = SimpleNamespace(origin="http://127.0.0.1:39141")
-        self.assertTrue(
-            pair_transport._checked_stock_reply(_ENTRY_REPLY, site, html=True)
-        )
-        policy = f"Content-Security-Policy: {_ENTRY_CSP}\r\n".encode()
-        bare = _ENTRY_REPLY.replace(policy, b"")
-        head, _, body = bare.partition(b"\r\n\r\n")
-        chunked = (
-            head.replace(
-                f"Content-Length: {len(body)}".encode(), b"Transfer-Encoding: chunked"
+                        pair_transport._checked_detail_reply(raw, site, len(body))
+        plain = envelope.replace(b"application/json", b"text/html") + b"\r\n" + body
+        with self.assertRaises(native.NativePairError):
+            pair_transport._checked_detail_reply(plain, site, len(body))
+        with self.assertRaises(native.NativePairError):
+            pair_transport._checked_detail_reply(
+                envelope + b"\r\n" + body, site, len(body) - 1
             )
-            + f"\r\n\r\n{len(body):x}\r\n".encode()
-            + body
-            + b"\r\n0\r\n\r\n"
-        )
-        plain = (
-            b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n"
-            + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
-            + body
-        )
-        for label, raw in (
-            ("unchunked", bare),
-            ("chunked", chunked),
-            ("no hardening headers", plain),
-            (
-                "weak policy",
-                _ENTRY_REPLY.replace(policy, b"Content-Security-Policy: x\r\n"),
-            ),
-        ):
-            with self.subTest(case=label), self.assertRaises(native.NativePairError):
-                pair_transport._checked_stock_reply(raw, site, html=True)
 
+    def test_native_event_head_admits_only_the_reviewed_headers(self):
         origin = "http://127.0.0.1:39141"
         head = _EVENT_REPLY.partition(b"\r\n\r\n")[0]
         current = head + (
@@ -542,7 +453,9 @@ class AttachedChatSendTests(unittest.TestCase):
         ):
             with self.subTest(sent=sent):
                 self.assertTrue(pair_transport._carries_credential(sent, hidden))
-        self.assertFalse(pair_transport._carries_credential("synthetic password", hidden))
+        self.assertFalse(
+            pair_transport._carries_credential("synthetic password", hidden)
+        )
 
     def test_ordinary_text_about_passwords_is_still_sent(self):
         text = "Reset my password; where is the auth token cookie kept?"
@@ -656,16 +569,7 @@ def json_reply(value):
 
 
 class FixtureBackend:
-    def __init__(
-        self,
-        stack,
-        *,
-        directory,
-        wrong_pid=False,
-        entry=_ENTRY_REPLY,
-        assets=None,
-        selected=None,
-    ):
+    def __init__(self, stack, *, directory, wrong_pid=False, selected=None):
         self.socket = stack.enter_context(socket.socket())
         self.socket.bind(("127.0.0.1", 0))
         self.socket.listen(4)
@@ -674,20 +578,12 @@ class FixtureBackend:
         self.endpoint = f"http://127.0.0.1:{self.port}"
         self.directory = directory
         self.stopped = Event()
-        self.event_closed = Event()
         self.requests = []
         self.raw = None
-        self.last_reply = None
         self.error = None
         self.wrong_pid = wrong_pid
-        self.entry = entry
-        self.assets = {} if assets is None else assets
         self.selected = selected
         self.session_replies = {}
-        self.prompt_handler = None
-        self.choice_handlers = {}
-        self.concurrent_events = False
-        self.event_thread = None
         self.thread = Thread(target=self.serve, daemon=True)
         self.thread.start()
         stack.callback(self.close)
@@ -695,21 +591,6 @@ class FixtureBackend:
     def close(self):
         self.stopped.set()
         self.thread.join(3)
-        if self.event_thread is not None:
-            self.event_thread.join(3)
-
-    def wait_event_close(self, stream, timeout):
-        with stream:
-            stream.settimeout(timeout)
-            if stream.recv(1):
-                raise ValueError("Browser input reached the event peer.")
-            self.event_closed.set()
-
-    def watch_event_close(self, stream):
-        try:
-            self.wait_event_close(stream, 12)
-        except Exception as error:
-            self.error = error
 
     def serve(self):
         try:
@@ -726,48 +607,11 @@ class FixtureBackend:
                         if not chunk:
                             return
                         head.extend(chunk)
-                    prefix, _, body = bytes(head).partition(b"\r\n\r\n")
+                    prefix = bytes(head).partition(b"\r\n\r\n")[0]
                     start, *fields = prefix.decode("ascii").split("\r\n")
                     headers = dict(line.split(": ", 1) for line in fields)
                     self.requests.append((start, headers))
-                    mutation = (
-                        self.prompt_handler
-                        if start.startswith("POST ")
-                        and start.endswith("/prompt HTTP/1.1")
-                        else self.choice_handlers.get(start)
-                    )
-                    if mutation is not None:
-                        length = int(headers["Content-Length"])
-                        while len(body) < length:
-                            chunk = stream.recv(length - len(body))
-                            if not chunk:
-                                raise ValueError("Incomplete synthetic prompt.")
-                            body += chunk
-                        stream.sendall(mutation(start, headers, body))
-                        continue
-                    if start == "GET /api/event HTTP/1.1":
-                        if (
-                            headers.get("Authorization") is not None
-                            or headers.get("Cookie")
-                            != native._cookie_name(headers["Host"]) + "=" + _COOKIE
-                            or headers.get("Accept") != "text/event-stream"
-                        ):
-                            raise ValueError("Unexpected event credentials.")
-                        stream.sendall(_EVENT_REPLY)
-                        # Do not finish native output until the registered
-                        # browser worker disconnects and OGD closes this peer.
-                        if self.concurrent_events:
-                            self.event_thread = Thread(
-                                target=self.watch_event_close,
-                                args=(stream.dup(),),
-                                daemon=True,
-                            )
-                            self.event_thread.start()
-                        else:
-                            self.wait_event_close(stream, 2)
-                        continue
-                    self.last_reply = self.reply(start, headers)
-                    stream.sendall(self.last_reply)
+                    stream.sendall(self.reply(start, headers))
         except Exception as error:
             self.error = error
 
@@ -797,46 +641,12 @@ class FixtureBackend:
         if (
             auth is None
             and cookie == native._cookie_name(headers["Host"]) + "=" + _COOKIE
+            and start in self.session_replies
         ):
-            if start in self.session_replies:
-                accept, response = self.session_replies[start]
-                if headers.get("Accept") != accept:
-                    raise ValueError("Unexpected session read headers.")
-                return response
-            if start == "GET /api/location HTTP/1.1":
-                return json_reply(
-                    {
-                        "directory": self.directory,
-                        "project": {"id": "global", "directory": "/", "canonical": "/"},
-                    }
-                )
-            if start == "GET /api/project HTTP/1.1":
-                return json_reply(
-                    [
-                        {
-                            "id": "global",
-                            "canonical": "/",
-                            "sandboxes": [],
-                            "time": {"created": 1, "updated": 1, "active": 1},
-                        }
-                    ]
-                )
-        if (
-            start == "GET / HTTP/1.1"
-            and auth is None
-            and cookie == native._cookie_name(headers["Host"]) + "=" + _COOKIE
-            and headers.get("Accept") == "text/html"
-        ):
-            return self.entry
-        asset = self.assets.get(start)
-        if asset is not None:
-            accept, response = asset
-            if (
-                auth is None
-                and cookie == native._cookie_name(headers["Host"]) + "=" + _COOKIE
-                and headers.get("Accept") == accept
-            ):
-                return response
+            accept, response = self.session_replies[start]
+            if headers.get("Accept") != accept:
+                raise ValueError("Unexpected session read headers.")
+            return response
         if start == "GET /api/info HTTP/1.1":
             if (
                 auth == _BASIC
@@ -876,22 +686,11 @@ class FixtureBackend:
 
 
 class OriginalPairTransportTests(GuestOwnerFixture, unittest.TestCase):
-    def pair(
-        self,
-        stack,
-        *,
-        nonzero=None,
-        wrong_pid=False,
-        entry=_ENTRY_REPLY,
-        assets=None,
-        selected=None,
-    ):
+    def pair(self, stack, *, nonzero=None, wrong_pid=False, selected=None):
         backend = FixtureBackend(
             stack,
             directory=self.owner.box.container_project(self.data),
             wrong_pid=wrong_pid,
-            entry=entry,
-            assets=assets,
             selected=selected,
         )
         proof = self.seal(stack, endpoint=backend.endpoint)
@@ -981,200 +780,6 @@ class OriginalPairTransportTests(GuestOwnerFixture, unittest.TestCase):
             with peer.makefile("rb") as stream:
                 return stream.read(limit)
 
-    def test_fixed_browser_pair_releases_only_foreground_approved_panels(self):
-        binary = os.environ.get("OC_BOX_MANAGER_PAIR_CHROMIUM")
-        if not binary:
-            self.skipTest("Requires an explicitly selected private lab Chromium.")
-        self.assertEqual([name for _, name in socket.if_nameindex()], ["lo"])
-        from smoke_web_manager_bootstrap_browser import chromium
-        from smoke_web_manager_same_tab_native import frame_context, frame_eval
-        from smoke_web_manager_terminal_window import click
-
-        with ExitStack() as stack:
-            entry = (
-                b'<!doctype html><html><p id="stock-entry">Synthetic entry</p></html>'
-            )
-            backend, transport, pair, _, _ = self.pair(stack, entry=_entry_reply(entry))
-            state = transport.bind(
-                before_mount=True,
-                stock_mount=True,
-                manager_workspace_reads=True,
-                manager_page=True,
-            )
-            stack.callback(state.coordinator.drain_review)
-            stack.callback(state.close)
-            invitation = (
-                base64.urlsafe_b64encode(state.take_invitation()).rstrip(b"=").decode()
-            )
-            self.assertTrue(state.coordinator.start())
-            browser = stack.enter_context(
-                chromium(
-                    Path(binary),
-                    loopback_names=(pair.manager.hostname, pair.native.hostname),
-                )
-            )
-            context = browser.call("Target.createBrowserContext")["browserContextId"]
-            _, session = browser.target(context)
-            browser.call("Page.enable", session=session)
-            browser.call(
-                "Page.navigate",
-                {"url": pair.manager.origin + "/studio#" + invitation},
-                session=session,
-            )
-            try:
-                browser.until(
-                    lambda: browser.evaluate(
-                        session,
-                        """
-                      document.getElementById("studio-launch")?.textContent ===
-                        "Manager document verified. Type APPROVE in the launcher terminal, then select Show approved panels here."
-                    """,
-                    ),
-                    "The fixed browser pairing did not verify the manager document.",
-                )
-            except RuntimeError:
-                frame_count = browser.evaluate(
-                    session, 'document.querySelectorAll("iframe").length'
-                )
-                self.fail(
-                    f"Browser pairing stopped in {state._snapshot.phase.value}; "
-                    f"frame={state._frame_offered}, script={state._frame_script_offered}, "
-                    f"mount={state._mount_offered}, native requests={len(backend.requests)}, "
-                    f"page/frame count={frame_count}."
-                )
-            self.assertTrue(
-                browser.evaluate(
-                    session,
-                    """
-              !location.hash && document.querySelectorAll("iframe").length === 1 &&
-              document.getElementById("studio-status").hidden
-            """,
-                )
-            )
-            frame = frame_context(browser, session, pair.native.origin + "/")
-            self.assertIsNotNone(frame)
-            self.assertTrue(
-                frame_eval(
-                    browser,
-                    session,
-                    frame,
-                    'document.getElementById("stock-entry")?.textContent === "Synthetic entry"',
-                )
-            )
-            self.assertIsNotNone(state._mount_receipt)
-            self.assertIsNotNone(state._document)
-            self.assertIs(state._mount_receipt.response, state._document.response)
-            self.assertIs(state._mount_receipt.pairing, state._document.pairing)
-            self.assertIsNone(state._reads._grant)
-            self.assertEqual(
-                self.send(pair.manager, ingress.READ_CHALLENGE_PREFIX + b"status"), b""
-            )
-            click(browser, session, "#studio-approval-check")
-            browser.until(
-                lambda: browser.evaluate(
-                    session,
-                    """
-                  !document.getElementById("studio-approval-check").disabled &&
-                  document.getElementById("studio-status").hidden &&
-                  document.getElementById("studio-approved-panels").hidden
-                """,
-                ),
-                "The browser displayed a panel before foreground approval.",
-            )
-            approved = frozenset(
-                {
-                    access.Capability.STATUS,
-                    access.Capability.SESSIONS,
-                    access.Capability.STORAGE,
-                }
-            )
-
-            def confirm(review, *, deadline, cancelled):
-                self.assertIs(review.scope.service, state._owner._identity)
-                self.assertEqual(review.capabilities, approved)
-                self.assertEqual(review.project, self.data["project"])
-                self.assertIn("not the native iframe", review.subject)
-                self.assertFalse(cancelled())
-                return review
-
-            self.assertIsNotNone(
-                state.approve_manager_reads(approved, confirm_local=confirm)
-            )
-            self.assertEqual(
-                self.send(pair.manager, ingress.READ_CHALLENGE_PREFIX + b"status"), b""
-            )
-            stats = self.status_probes(stack, state)
-            click(browser, session, "#studio-approval-check")
-            browser.until(
-                lambda: browser.evaluate(
-                    session,
-                    """
-                  !document.getElementById("studio-status").hidden &&
-                  Array.from(document.querySelectorAll("#studio-approved-panels button"),
-                    node => node.textContent).join(",") === "Status,Sessions,Storage"
-                """,
-                ),
-                "The manager did not display exactly the approved panels.",
-            )
-            click(browser, session, "#studio-status .workspace-manager-toolbar button")
-            browser.until(
-                lambda: browser.evaluate(
-                    session,
-                    """
-                  document.getElementById("studio-status").textContent.includes("7.25%")
-                """,
-                ),
-                "The approved Status proof did not return the scoped fixture reading.",
-            )
-            self.assertEqual(len(stats), 1)
-            click(browser, session, "#studio-approved-panels button:nth-child(2)")
-            self.assertTrue(
-                browser.evaluate(
-                    session,
-                    """
-              document.querySelector("#studio-status h2")?.textContent === "Sessions"
-            """,
-                )
-            )
-            click(browser, session, "#studio-approved-panels button:nth-child(3)")
-            self.assertTrue(
-                browser.evaluate(
-                    session,
-                    """
-              document.querySelector("#studio-status h2")?.textContent === "Storage" &&
-              !document.getElementById("studio-status").textContent.includes("Measure usage")
-            """,
-                )
-            )
-            self.assertEqual(
-                self.send(pair.manager, ingress.READ_CHALLENGE_PREFIX + b"approval"),
-                b"",
-            )
-            self.assertTrue(
-                frame_eval(
-                    browser,
-                    session,
-                    frame,
-                    'document.getElementById("stock-entry")?.textContent === "Synthetic entry"',
-                )
-            )
-            self.assertEqual(
-                [line for line, _ in backend.requests],
-                [
-                    "GET /api/info HTTP/1.1",
-                    "GET /api/info HTTP/1.1",
-                    "POST /api/pair HTTP/1.1",
-                    f"GET /auth/connect/{_CODE} HTTP/1.1",
-                    "GET /api/info HTTP/1.1",
-                    "GET /api/info HTTP/1.1",
-                    "GET / HTTP/1.1",
-                ],
-            )
-            self.assertIsNone(backend.error)
-            self.assertIs(
-                state.coordinator.drain_review().verdict, DrainReview.VERIFIED
-            )
-
     def test_fixed_manager_page_serves_only_its_original_enrollment_exchange(self):
         with ExitStack() as stack:
             backend, transport, pair, _, _ = self.pair(stack)
@@ -1182,7 +787,6 @@ class OriginalPairTransportTests(GuestOwnerFixture, unittest.TestCase):
             state = transport.bind(
                 frame=frame,
                 before_mount=True,
-                stock_mount=True,
                 manager_status=True,
                 manager_page=True,
             )
@@ -1289,11 +893,7 @@ class OriginalPairTransportTests(GuestOwnerFixture, unittest.TestCase):
         document=None,
         native_return=False,
         before_mount=False,
-        stock_mount=False,
-        stock_events=False,
         stock_session=None,
-        stock_send=False,
-        stock_composer=False,
         manager_read=None,
         manager_status=False,
         manager_settings=False,
@@ -1321,11 +921,7 @@ class OriginalPairTransportTests(GuestOwnerFixture, unittest.TestCase):
             document=document,
             native_return=native_return,
             before_mount=before_mount,
-            stock_mount=stock_mount,
-            stock_events=stock_events,
             stock_session=stock_session,
-            stock_send=stock_send,
-            stock_composer=stock_composer,
             manager_read=manager_read,
             manager_status=manager_status,
             manager_settings=manager_settings,
@@ -1371,11 +967,7 @@ class OriginalPairTransportTests(GuestOwnerFixture, unittest.TestCase):
         wrong_pid=False,
         native_return=False,
         before_mount=False,
-        stock_mount=False,
-        stock_events=False,
         stock_session=None,
-        stock_send=False,
-        stock_composer=False,
         manager_read=None,
         manager_status=False,
         manager_settings=False,
@@ -1399,11 +991,7 @@ class OriginalPairTransportTests(GuestOwnerFixture, unittest.TestCase):
             document=document,
             native_return=native_return,
             before_mount=before_mount,
-            stock_mount=stock_mount,
-            stock_events=stock_events,
             stock_session=stock_session,
-            stock_send=stock_send,
-            stock_composer=stock_composer,
             manager_read=manager_read,
             manager_status=manager_status,
             manager_settings=manager_settings,
@@ -1427,9 +1015,7 @@ class OriginalPairTransportTests(GuestOwnerFixture, unittest.TestCase):
         self.assertEqual(len(body), 43)
         return base64.urlsafe_b64decode(body + b"=")
 
-    def mount_confirm(
-        self, pair, cookie, nonce, opening=b"o" * 32, *, path=ingress.MOUNT_CONFIRM_PATH
-    ):
+    def mount_confirm(self, pair, cookie, nonce, opening=b"o" * 32):
         # This is the exact lab wire transcript, spelled independently.
         proof = hmac.digest(
             opening,
@@ -1438,584 +1024,11 @@ class OriginalPairTransportTests(GuestOwnerFixture, unittest.TestCase):
         )
         return self.send(
             pair.native,
-            path,
+            ingress.MOUNT_CONFIRM_PATH,
             (b"challenge", nonce),
             (b"proof", proof),
             cookie=cookie,
         )
-
-    def test_stock_event_stream_delivers_before_eof_and_retires_on_browser_close(self):
-        with ExitStack() as stack:
-            state, _, pair, _ = self.postpair(
-                stack, before_mount=True, stock_mount=True, stock_events=True
-            )
-            backend = self.postpair_backend
-            cookie = native._cookie_name(pair.native.authority) + "=" + _COOKIE
-            headers = (b"Cookie: " + cookie.encode("ascii"), b"Accept: */*")
-            nonce = self.mount_challenge(pair, cookie)
-            self.assertEqual(
-                self.mount_confirm(pair, cookie, nonce, path=b"/"), _ENTRY_REPLY
-            )
-            before = len(backend.requests)
-            self.assertEqual(
-                self.read_reply(
-                    pair.native,
-                    wire(
-                        pair.native,
-                        b"GET",
-                        b"/api/event?types=server.connected",
-                        headers=headers,
-                    ),
-                ),
-                b"",
-            )
-            self.assertEqual(len(backend.requests), before)
-            with socket.create_connection(pair.native.address, timeout=5) as peer:
-                peer.sendall(wire(pair.native, b"GET", b"/api/event", headers=headers))
-                with peer.makefile("rb") as stream:
-                    self.assertEqual(stream.read(len(_EVENT_REPLY)), _EVENT_REPLY)
-                    self.assertFalse(backend.event_closed.is_set())
-            self.assertTrue(backend.event_closed.wait(3))
-            self.assertEqual(
-                [path for path, _ in backend.requests[before:]],
-                ["GET /api/info HTTP/1.1", "GET /api/event HTTP/1.1"],
-            )
-            self.assertIsNone(backend.error)
-            self.assertIs(
-                state.coordinator.drain_review().verdict, DrainReview.VERIFIED
-            )
-
-    def test_stock_selected_session_reads_on_original_worker_after_connected(self):
-        session = b"ses_synthetic_root"
-        detail = b"/api/session/" + session
-        location_query = b"?location%5Bdirectory%5D="
-        children = b"/api/session?limit=200&order=desc&parentID=" + session
-        message = detail + b"/message?limit=40&order=desc"
-        inbox = detail + b"/inbox"
-        active, project, info = b"/api/session/active", b"/api/project", b"/api/info"
-
-        def line(path):
-            return f"GET {path.decode('ascii')} HTTP/1.1"
-
-        with ExitStack() as stack:
-            entry = _ENTRY.ljust(9401, b" ")
-            entry_reply = (
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n"
-                b"Transfer-Encoding: chunked\r\nVary: Origin, Accept-Encoding\r\n"
-                b"Connection: close\r\nCache-Control: no-cache\r\n"
-                b"X-Content-Type-Options: nosniff\r\nContent-Security-Policy: "
-                + _CHUNKED_ENTRY_CSP.encode("ascii")
-                + b"\r\n\r\n24b9\r\n"
-                + entry
-                + b"\r\n0\r\n\r\n"
-            )
-            state, _, pair, _ = self.postpair(
-                stack,
-                before_mount=True,
-                stock_mount=True,
-                stock_events=True,
-                stock_session=session.decode("ascii"),
-            )
-            backend = self.postpair_backend
-            for refused_entry in (
-                entry_reply.replace(
-                    b"Transfer-Encoding: chunked\r\n",
-                    b"Transfer-Encoding: chunked\r\nContent-Length: 9401\r\n",
-                ),
-                entry_reply[:-2] + b"Trailer: x\r\n\r\n",
-                entry_reply.replace(b"24b9\r\n", b"24b9;ext=1\r\n"),
-                entry_reply.replace(
-                    b"media-src 'self' data:;", b"media-src 'self' https:;"
-                ),
-            ):
-                with self.assertRaises(native.NativePairError):
-                    pair_transport._checked_stock_reply(
-                        refused_entry,
-                        pair.native,
-                        html=True,
-                        selected=state._selected_session,
-                    )
-            backend.concurrent_events = True
-            cookie = native._cookie_name(pair.native.authority) + "=" + _COOKIE
-            cookie_header = b"Cookie: " + cookie.encode("ascii")
-            server_key = base64.urlsafe_b64encode(pair.native.origin.encode()).rstrip(
-                b"="
-            )
-            mount = b"/server/" + server_key + b"/session/" + session
-            loc = {"directory": backend.directory}
-            location_query += quote_plus(backend.directory).encode("ascii")
-            location, vcs = (
-                b"/api/location" + location_query,
-                b"/api/vcs" + location_query,
-            )
-            root = {
-                "id": session.decode("ascii"),
-                "projectID": "global",
-                "location": loc,
-                "time": {"created": 1, "updated": 2},
-            }
-            bodies = {
-                active: {"data": {}},
-                project: [
-                    {
-                        "id": "global",
-                        "canonical": "/",
-                        "sandboxes": [],
-                        "time": {"created": 1, "updated": 2, "active": 2},
-                    }
-                ],
-                location: {
-                    **loc,
-                    "project": {"id": "global", "directory": "/", "canonical": "/"},
-                },
-                vcs: {"location": loc, "data": {"branch": {"current": "fixture"}}},
-                detail: {"data": root},
-                children: {
-                    "data": [{**root, "id": "ses_child", "parentID": root["id"]}],
-                    "cursor": {},
-                },
-                message: {
-                    "data": [
-                        {
-                            "id": "msg_fixture",
-                            "time": {"created": 2},
-                            "type": "user",
-                            "text": "synthetic" * 1200,
-                        }
-                    ],
-                    "cursor": {"next": "fixture-page", "previous": None},
-                },
-                inbox: {
-                    "data": [
-                        {
-                            "id": "msg_inbox",
-                            "sessionID": root["id"],
-                            "time": {"created": 2},
-                            "type": "user",
-                            "payload": {"text": "synthetic"},
-                            "delivery": "pending",
-                        }
-                    ],
-                },
-            }
-            replies = {path: json_reply(body) for path, body in bodies.items()}
-            backend.session_replies.update(
-                {line(path): ("application/json", raw) for path, raw in replies.items()}
-            )
-            backend.session_replies[line(mount)] = ("text/html", entry_reply)
-
-            def read(
-                path, *, site=pair.native, method=b"GET", headers=(cookie_header,)
-            ):
-                return self.read_reply(site, wire(site, method, path, headers=headers))
-
-            before = len(backend.requests)
-            nonce = self.mount_challenge(pair, cookie)
-            self.assertEqual(self.mount_confirm(pair, cookie, nonce, path=b"/"), b"")
-            self.assertEqual(
-                self.mount_confirm(
-                    pair, cookie, nonce, path=mount.replace(session, b"ses_other")
-                ),
-                b"",
-            )
-            self.assertEqual(
-                self.mount_confirm(pair, cookie, nonce, path=mount), entry_reply
-            )
-            self.assertEqual(read(project), replies[project])  # Pre-SSE bootstrap read.
-            self.assertEqual(read(detail), b"")
-            self.assertEqual(
-                [start for start, _ in backend.requests[before:]],
-                list(map(line, (info, detail, mount, info, project))),
-            )
-
-            with socket.create_connection(pair.native.address, timeout=5) as peer:
-                peer.sendall(
-                    wire(pair.native, b"GET", b"/api/event", headers=(cookie_header,))
-                )
-                with peer.makefile("rb") as event:
-                    self.assertEqual(event.read(len(_EVENT_REPLY)), _EVENT_REPLY)
-                    start = len(backend.requests)
-                    self.assertEqual(read(detail, site=pair.manager), b"")
-                    self.assertEqual(
-                        read(detail, headers=(cookie_header[:-1] + b"z",)), b""
-                    )
-                    self.assertEqual(read(detail, method=b"POST"), b"")
-                    self.assertEqual(read(mount), b"")
-                    self.assertEqual(read(detail.replace(session, b"ses_child")), b"")
-                    self.assertEqual(read(message + b"&cursor=fixture-page"), b"")
-                    self.assertEqual(read(location + b"%2Foutside"), b"")
-                    self.assertEqual(
-                        read(
-                            location,
-                            headers=(cookie_header, b"X-OpenCode-Directory: /outside"),
-                        ),
-                        b"",
-                    )
-                    self.assertEqual(
-                        read(message.replace(b"limit=40", b"limit=20")), b""
-                    )
-                    self.assertEqual(len(backend.requests), start)
-
-                    batch = (
-                        active,
-                        project,
-                        location,
-                        vcs,
-                        detail,
-                        children,
-                        message,
-                        inbox,
-                    )
-                    for target in batch:
-                        with self.subTest(path=target):
-                            self.assertEqual(read(target), replies[target])
-
-                    backend.session_replies[line(location)] = (
-                        "application/json",
-                        json_reply({**bodies[location], "directory": "/outside"}),
-                    )
-                    self.assertEqual(read(location), b"")  # Cross-directory response.
-                    self.assertEqual(read(location), b"")  # Second use was consumed.
-                    self.assertEqual(read(message), b"")
-                    self.assertFalse(backend.event_closed.is_set())
-                    verified = []
-                    for path in (*batch, location):
-                        verified.extend(
-                            (info, detail, path, detail)
-                            if path in (active, children, message, inbox)
-                            else (info, path)
-                        )
-                    self.assertEqual(
-                        [start for start, _ in backend.requests[start:]],
-                        list(map(line, verified)),
-                    )
-            self.assertTrue(backend.event_closed.wait(3))
-            for _, sent in backend.requests[before:]:
-                self.assertEqual(sent["Cookie"], cookie)
-                self.assertEqual(sent["Host"], pair.native.authority)
-                self.assertEqual(sent["Origin"], pair.native.origin)
-                self.assertNotIn("Authorization", sent)
-            self.assertIsNone(backend.error)
-            self.assertIs(
-                state.coordinator.drain_review().verdict, DrainReview.VERIFIED
-            )
-
-    def test_stock_text_send_counts_original_route_and_never_replays(self):
-        session = "ses_synthetic_root"
-        detail = b"/api/session/" + session.encode("ascii")
-        target = detail + b"/prompt"
-        with ExitStack() as stack:
-            entry = _ENTRY.ljust(9401, b" ")
-            entry_reply = (
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
-                b"Content-Length: 9401\r\nConnection: close\r\nCache-Control: no-cache\r\n"
-                b"X-Content-Type-Options: nosniff\r\nContent-Security-Policy: "
-                + _ENTRY_CSP.encode("ascii")
-                + b"\r\n\r\n"
-                + entry
-            )
-            state, _, pair, _ = self.postpair(
-                stack,
-                before_mount=True,
-                stock_mount=True,
-                stock_events=True,
-                stock_session=session,
-                stock_send=True,
-            )
-            backend = self.postpair_backend
-            backend.concurrent_events = True
-            cookie = native._cookie_name(pair.native.authority) + "=" + _COOKIE
-            cookie_header = b"Cookie: " + cookie.encode("ascii")
-            server_key = base64.urlsafe_b64encode(pair.native.origin.encode()).rstrip(
-                b"="
-            )
-            mount = b"/server/" + server_key + b"/session/" + session.encode("ascii")
-            root = {
-                "id": session,
-                "projectID": "global",
-                "location": {"directory": backend.directory},
-                "time": {"created": 1, "updated": 2},
-                "agent": "build",
-                "model": {
-                    "id": "fixture/model",
-                    "providerID": "fixture",
-                    "variant": "high",
-                },
-            }
-            detail_line = f"GET {detail.decode('ascii')} HTTP/1.1"
-            backend.session_replies[detail_line] = (
-                "application/json",
-                json_reply({"data": root}),
-            )
-            backend.session_replies[f"GET {mount.decode('ascii')} HTTP/1.1"] = (
-                "text/html",
-                entry_reply,
-            )
-
-            def body(number, *, delivery="steer"):
-                return {
-                    "id": f"msg_019abc00000{number}Abcdef12345678",
-                    "text": "synthetic \u03bb\ntext",
-                    "files": [],
-                    "agents": [],
-                    "skills": [],
-                    "metadata": {
-                        "displayText": "synthetic \u03bb\ntext",
-                        "comments": [],
-                        "attachments": [],
-                        "agent": "build",
-                        "model": {
-                            "modelID": "fixture/model",
-                            "providerID": "fixture",
-                            "variant": "high",
-                        },
-                    },
-                    "delivery": delivery,
-                }
-
-            def encode(value):
-                return json.dumps(
-                    value, ensure_ascii=False, separators=(",", ":")
-                ).encode()
-
-            def post(
-                value,
-                *,
-                site=pair.native,
-                path=target,
-                origin=True,
-                cookie=cookie_header,
-                extra=(),
-                suffix=b"",
-            ):
-                raw = value if type(value) is bytes else encode(value)
-                return self.read_reply(
-                    site,
-                    wire(
-                        site,
-                        b"POST",
-                        path,
-                        origin=site.origin if origin else None,
-                        headers=(
-                            cookie,
-                            b"Content-Type: application/json",
-                            f"Content-Length: {len(raw)}".encode("ascii"),
-                            *extra,
-                        ),
-                    )
-                    + raw
-                    + suffix,
-                )
-
-            def ack(value, session_id=session):
-                return json_reply(
-                    {
-                        "data": {
-                            "id": value["id"],
-                            "sessionID": session_id,
-                            "type": "user",
-                            "time": {"created": 9},
-                            "payload": {
-                                "text": value["text"],
-                                "metadata": value["metadata"],
-                            },
-                            "delivery": value["delivery"],
-                        }
-                    }
-                )
-
-            dispatched = []
-
-            def prompt_handler(start, headers, raw):
-                if (
-                    start != f"POST {target.decode('ascii')} HTTP/1.1"
-                    or headers.get("Authorization") is not None
-                    or headers.get("Origin") != pair.native.origin
-                    or headers.get("Host") != pair.native.authority
-                    or headers.get("Cookie") != cookie
-                    or headers.get("Accept") != "application/json"
-                ):
-                    raise ValueError("Unexpected synthetic prompt route or authority.")
-                dispatched.append(raw)
-                return ack(
-                    json.loads(raw), session if len(dispatched) < 3 else "ses_wrong"
-                )
-
-            backend.prompt_handler = prompt_handler
-            self.assertEqual(post(body(1)), b"")
-            nonce = self.mount_challenge(pair, cookie)
-            self.assertEqual(
-                self.mount_confirm(pair, cookie, nonce, path=mount), entry_reply
-            )
-            self.assertEqual(
-                post(body(1)), b""
-            )  # Must first see the checked connected event.
-            with socket.create_connection(pair.native.address, timeout=5) as peer:
-                peer.sendall(
-                    wire(pair.native, b"GET", b"/api/event", headers=(cookie_header,))
-                )
-                with peer.makefile("rb") as event:
-                    self.assertEqual(event.read(len(_EVENT_REPLY)), _EVENT_REPLY)
-                    initial = len(backend.requests)
-                    for value, kwargs in (
-                        (body(1), {"site": pair.manager}),
-                        (body(1), {"path": target + b"?resume=true"}),
-                        (
-                            body(1),
-                            {
-                                "path": target.replace(
-                                    b"ses_synthetic_root", b"ses_other"
-                                )
-                            },
-                        ),
-                        (body(1), {"origin": False}),
-                        (body(1), {"cookie": cookie_header[:-1] + b"Y"}),
-                        (body(1), {"extra": (b"X-OpenCode-Directory: /other",)}),
-                        (body(1), {"suffix": b"x"}),
-                        ({**body(1), "files": [{"uri": "file:///synthetic"}]}, {}),
-                        ({**body(1), "resume": True}, {}),
-                        ({**body(1), "metadata": {"sessionID": "ses_other"}}, {}),
-                        (
-                            encode(body(1)).replace(
-                                b'"files":[]', b'"files":[],"files":[]'
-                            ),
-                            {},
-                        ),
-                    ):
-                        self.assertEqual(post(value, **kwargs), b"")
-                    self.assertEqual(len(backend.requests), initial)
-                    leaked = body(9)
-                    for part in (leaked, leaked["metadata"]):
-                        key = "text" if "text" in part else "displayText"
-                        part[key] = "my password is " + _PASSWORD
-                    refusal = post(leaked)
-                    self.assertIn(b"did not forward this Send", refusal)
-                    self.assertIn(b"password, token or sign-in cookie", refusal)
-                    self.assertNotIn(_PASSWORD.encode(), refusal)
-                    self.assertEqual(len(backend.requests), initial)
-                    first, queued = body(1), body(2, delivery="queue")
-                    self.assertEqual(post(first), ack(first))
-                    self.assertEqual(post(first), stock_send.USED)
-                    self.assertEqual(post(queued), ack(queued))
-                    self.assertEqual(dispatched, [encode(first), encode(queued)])
-
-                    reverted = {"data": {**root, "revert": {"messageID": first["id"]}}}
-                    backend.session_replies[detail_line] = (
-                        "application/json",
-                        json_reply(reverted),
-                    )
-                    self.assertEqual(post(body(3)), stock_send.REFUSED)
-                    backend.session_replies[detail_line] = (
-                        "application/json",
-                        json_reply({"data": root}),
-                    )
-                    self.assertEqual(post(body(3)), stock_send.USED)
-                    self.assertEqual(post(body(4)), stock_send.UNCONFIRMED)
-                    self.assertEqual(
-                        post(body(4)), stock_send.UNCONFIRMED
-                    )  # Stock retry.
-                    self.assertEqual(
-                        post(body(5)), stock_send.UNCONFIRMED
-                    )  # New ID cannot bypass.
-                    self.assertEqual(
-                        dispatched, [encode(first), encode(queued), encode(body(4))]
-                    )
-                    self.assertEqual(
-                        [start for start, _ in backend.requests[initial:]],
-                        [
-                            line
-                            for writes in (True, True, False, True)
-                            for line in (
-                                "GET /api/info HTTP/1.1",
-                                detail_line,
-                                *(
-                                    (f"POST {target.decode('ascii')} HTTP/1.1",)
-                                    if writes
-                                    else ()
-                                ),
-                            )
-                        ],
-                    )
-            self.assertTrue(backend.event_closed.wait(3))
-            self.assertIsNone(backend.error)
-            self.assertIs(
-                state.coordinator.drain_review().verdict, DrainReview.VERIFIED
-            )
-
-    def test_stock_mount_admits_exact_startup_reads_without_query_expansion(self):
-        with ExitStack() as stack:
-            state, _, pair, _ = self.postpair(
-                stack, before_mount=True, stock_mount=True
-            )
-            backend = self.postpair_backend
-            cookie = native._cookie_name(pair.native.authority) + "=" + _COOKIE
-            original_response = state._response
-            cookie_header = (b"Cookie: " + cookie.encode("ascii"),)
-            before = len(backend.requests)
-            nonce = self.mount_challenge(pair, cookie)
-            self.assertEqual(
-                self.mount_confirm(pair, cookie, nonce), b""
-            )  # Not the old 204 path.
-            self.assertEqual(
-                self.read_reply(
-                    pair.native, wire(pair.native, b"GET", b"/", headers=cookie_header)
-                ),
-                b"",
-            )
-            self.assertEqual(len(backend.requests), before)
-            self.assertEqual(
-                self.mount_confirm(pair, cookie, nonce, path=b"/"), _ENTRY_REPLY
-            )
-            entry = state.take_before_mount()
-            self.assertIs(type(entry), possession.BeforeMountAssociation)
-            self.assertIs(entry.response, original_response)
-            queried = wire(
-                pair.native,
-                b"GET",
-                b"/api/location?location%5Bdirectory%5D=%2F",
-                headers=cookie_header,
-            )
-            self.assertEqual(self.read_reply(pair.native, queried), b"")
-            for path in (b"/api/info", b"/api/location", b"/api/project"):
-                request = wire(pair.native, b"GET", path, headers=cookie_header)
-                received = self.read_reply(pair.native, request)
-                self.assertTrue(received.startswith(b"HTTP/1.1 200 OK\r\n"))
-                self.assertEqual(received, backend.last_reply)
-                self.assertEqual(self.read_reply(pair.native, request), b"")
-            self.assertEqual(
-                self.read_reply(
-                    pair.native,
-                    wire(
-                        pair.native,
-                        b"GET",
-                        b"/fixture-module.js",
-                        headers=cookie_header,
-                    ),
-                ),
-                b"",
-            )
-            self.assertEqual(self.mount_confirm(pair, cookie, nonce, path=b"/"), b"")
-            self.assertEqual(
-                [start for start, _ in backend.requests[before:]],
-                [
-                    "GET /api/info HTTP/1.1",
-                    "GET / HTTP/1.1",
-                    "GET /api/info HTTP/1.1",
-                    "GET /api/info HTTP/1.1",
-                    "GET /api/location HTTP/1.1",
-                    "GET /api/info HTTP/1.1",
-                    "GET /api/project HTTP/1.1",
-                ],
-            )
-            for _, headers in backend.requests[before:]:
-                self.assertEqual(headers["Host"], pair.native.authority)
-                self.assertEqual(headers["Origin"], pair.native.origin)
-                self.assertEqual(headers["Cookie"], cookie)
-                self.assertNotIn("Authorization", headers)
-            self.assertIsNone(state.take_document())
-            self.assertIs(
-                state.coordinator.drain_review().verdict, DrainReview.VERIFIED
-            )
 
     def test_before_mount_confirms_original_cookie_and_opening_on_counted_worker(self):
         with ExitStack() as stack:
@@ -2051,9 +1064,9 @@ class OriginalPairTransportTests(GuestOwnerFixture, unittest.TestCase):
             self.assertEqual(headers["Host"], pair.native.authority)
             self.assertEqual(headers["Origin"], pair.native.origin)
             self.assertNotIn("Authorization", headers)
-            # The successful 204 must not open a stock GET. A navigation
-            # from the bootstrap and a copied-cookie client can send exactly
-            # these same bytes on separate sockets; neither reaches native.
+            # The native origin serves no app. A navigation from the
+            # bootstrap and a copied-cookie client can send exactly these
+            # same bytes on separate sockets; neither reaches native.
             root = self.native_return_wire(pair, cookie=cookie)
             self.send_return(pair.native, root)
             self.send_return(pair.native, root)
@@ -2091,26 +1104,19 @@ class OriginalPairTransportTests(GuestOwnerFixture, unittest.TestCase):
         stack,
         handler=None,
         *,
-        stock_mount=False,
         manager_status=False,
         manager_settings=False,
     ):
         state, _, pair, seen = self.postpair(
             stack,
             before_mount=True,
-            stock_mount=stock_mount,
             manager_read=handler,
             manager_status=manager_status,
             manager_settings=manager_settings,
         )
         cookie = native._cookie_name(pair.native.authority) + "=" + _COOKIE
         nonce = self.mount_challenge(pair, cookie)
-        if stock_mount:
-            self.assertEqual(
-                self.mount_confirm(pair, cookie, nonce, path=b"/"), _ENTRY_REPLY
-            )
-        else:
-            self.assertIn(b"204 No Content", self.mount_confirm(pair, cookie, nonce))
+        self.assertIn(b"204 No Content", self.mount_confirm(pair, cookie, nonce))
         challenge = self.challenge(pair, seen)
         self.proof(pair, challenge)
         return state, pair, cookie
@@ -2120,8 +1126,10 @@ class OriginalPairTransportTests(GuestOwnerFixture, unittest.TestCase):
     ):
         with ExitStack() as stack:
             state, pair, _ = self.manager_read_launch(
-                stack, stock_mount=True, manager_status=True, manager_settings=True
+                stack, manager_status=True, manager_settings=True
             )
+            # As with the served manager page, keep the browser role after review.
+            state._manager_page = True
             grant = state.approve_manager_reads(
                 frozenset({access.Capability.STATUS}),
                 confirm_local=lambda review, **_: review,
@@ -2336,9 +1344,7 @@ class OriginalPairTransportTests(GuestOwnerFixture, unittest.TestCase):
 
     def test_manager_status_returns_only_the_original_projected_read(self):
         with ExitStack() as stack:
-            state, pair, cookie = self.manager_read_launch(
-                stack, stock_mount=True, manager_status=True
-            )
+            state, pair, cookie = self.manager_read_launch(stack, manager_status=True)
             backend_calls = self.status_probes(stack, state)
             native_count = len(self.postpair_backend.requests)
             registry = stack.enter_context(
@@ -2430,9 +1436,7 @@ class OriginalPairTransportTests(GuestOwnerFixture, unittest.TestCase):
 
     def test_manager_status_rechecks_owner_after_projection_before_release(self):
         with ExitStack() as stack:
-            state, pair, _ = self.manager_read_launch(
-                stack, stock_mount=True, manager_status=True
-            )
+            state, pair, _ = self.manager_read_launch(stack, manager_status=True)
             backend_calls = self.status_probes(stack, state)
             self.assertIsNotNone(
                 state.approve_manager_reads(
@@ -2467,9 +1471,7 @@ class OriginalPairTransportTests(GuestOwnerFixture, unittest.TestCase):
 
         capabilities = frozenset({access.Capability.STATUS})
         with ExitStack() as stack:
-            state, pair, cookie = self.manager_read_launch(
-                stack, handler, stock_mount=True
-            )
+            state, pair, cookie = self.manager_read_launch(stack, handler)
             before = len(self.postpair_backend.requests)
             path = ingress.READ_CHALLENGE_PREFIX + b"status"
             self.assertEqual(self.send(pair.manager, path), b"")
@@ -2513,11 +1515,7 @@ class OriginalPairTransportTests(GuestOwnerFixture, unittest.TestCase):
                 b"/api/info",
                 headers=(b"Cookie: " + cookie.encode("ascii"),),
             )
-            self.assertTrue(
-                self.read_reply(pair.native, native_info).startswith(
-                    b"HTTP/1.1 200 OK\r\n"
-                )
-            )
+            # The issued native cookie opens no native API route.
             self.assertEqual(self.read_reply(pair.native, native_info), b"")
             self.assertEqual(
                 self.send(pair.manager, ingress.READ_CHALLENGE_PREFIX + b"storage"), b""
@@ -2532,7 +1530,7 @@ class OriginalPairTransportTests(GuestOwnerFixture, unittest.TestCase):
             self.assertLessEqual(deadline, grant.expires_at)
             self.assertFalse(expired_guard())  # Cannot reuse the retired worker.
             self.assertNotEqual(self.manager_read_challenge(pair, b"status"), nonce)
-            self.assertEqual(len(self.postpair_backend.requests), before + 1)
+            self.assertEqual(len(self.postpair_backend.requests), before)
             self.assertIs(
                 state.coordinator.drain_review().verdict, DrainReview.VERIFIED
             )

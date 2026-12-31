@@ -7,7 +7,6 @@ import tempfile
 import unittest
 
 from oc_box import (
-    web_manager_ingress as ingress,
     web_manager_native_events as events,
     web_manager_native_pair as pair,
     web_native_pair as native_pair,
@@ -143,21 +142,6 @@ class StudioCompatTests(unittest.TestCase):
                 unsafe, allow_inline_script_hash=True, entry_body=html
             )
         )
-
-    def test_dynamic_stock_reply_and_asset_spec_across_2x(self):
-        for version in ("2.2.6", "2.4.1", "2.5.0"):
-            spec = ingress._stock_asset_spec(
-                b"/_assets/index-NewHash250.js", None, version=version
-            )
-            self.assertEqual(spec, (compat.MAX_DYNAMIC_ASSET_BYTES, None))
-            self.assertIsNone(
-                ingress._stock_asset_spec(
-                    b"/_assets/../etc/passwd.js", None, version=version
-                )
-            )
-            self.assertIsNone(
-                ingress._stock_asset_spec(b"/sw.js", None, version=version)
-            )
 
 
 if __name__ == "__main__":

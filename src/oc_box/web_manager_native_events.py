@@ -1,7 +1,6 @@
-"""Receive-only stock 2.4.1 SSE, on an already-counted native worker."""
+"""Checked receive-only native event stream framing, for queue outcomes."""
 
 import re
-from time import monotonic
 
 if __package__:
     from . import (
@@ -180,57 +179,3 @@ class _Response:
         result = bytes(self.prefix)
         self.prefix = None
         return result
-
-
-def pump(
-    peer,
-    request,
-    origin,
-    *,
-    setup_deadline,
-    deadline,
-    alive,
-    current,
-    write,
-):
-    """Pump only the fixed event request and its checked chunked response.
-
-    The counted caller alone owns cancellation, strict EOF and exact reap.
-    No input arrives from the browser here.
-    """
-    response = _Response(origin)
-    if not current(setup_deadline):
-        return
-    peer.open()
-    while not peer.ready:
-        if not alive(setup_deadline):
-            return
-        peer.advance(
-            milliseconds=min(25, int(native._remaining(setup_deadline) * 1000))
-        )
-    if not current(setup_deadline) or not peer.send(request):
-        native._refuse()
-
-    checked_until = 0.0
-    while True:
-        limit = setup_deadline if response.prefix is not None else deadline
-        if not alive(limit):
-            return
-        if monotonic() >= checked_until:
-            if not current(limit):
-                return
-            checked_until = monotonic() + 1
-        frame = peer.receive()
-        if frame is not None:
-            if peer._queued_data is not None:
-                native._refuse()
-            output = response.feed(frame)
-            if output and not write(output, limit):
-                return
-            # Only credit a complete socket write or a bounded prefix copy.
-            peer.consumed()
-        elif peer.ended:
-            if response.prefix is not None or not response.chunks.ended:
-                native._refuse()
-            return
-        peer.advance(milliseconds=min(25, int(native._remaining(limit) * 1000)))

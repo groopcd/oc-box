@@ -9,16 +9,14 @@ from hashlib import sha256
 import socket
 from threading import Event
 from time import monotonic, sleep
-from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from oc_box import web_manager_ingress as ingress
 from oc_box import web_manager_possession as possession
 from oc_box import web_manager_reservations as ports
 from oc_box import workspace_control, workspace_service as service
 from oc_box.web_guest_worker_drain import DrainReview
-from oc_box.web_manager_stock_session import selected_session
 from test_web_manager_ingress import wire
 from guest_owner_fixture import GuestOwnerFixture
 
@@ -48,86 +46,6 @@ def reply(attempt):
 
 
 class PossessionTests(GuestOwnerFixture, unittest.TestCase):
-    def test_send_only_model_prelude_reserves_only_the_exact_approved_choice(self):
-        state = object.__new__(possession._Possession)
-        state._read_only_chat = False
-        state._chat_requires_read_grant = True
-        state._session_ready = True
-        state._session_project = "fixture"
-        state._stock_entry = object()
-        state._response = object()
-        state._pairing = object()
-        state._pairing_current = lambda: True
-        state._chat_send_blocked = False
-        state._chat_active = None
-        state._composer_gate = possession.composer.Gate()
-        state._send_gate = possession.stock_send.Gate()
-        origin = "http://native." + "a" * 32 + ".localhost:13457"
-        profile = state._selected_session = selected_session(
-            origin, "ses_fixture", "/synthetic/project"
-        )
-        cookie = "fixture-cookie"
-        mount, document = object(), object()
-        proof = possession._ChatProof(object(), profile, state._session_project, cookie)
-        state._chat = possession._ChatAdmission(document, mount, proof, _FIRST)
-        approval = Mock(return_value=True)
-        state._reads = SimpleNamespace(_approved_browser_document=approval)
-        choice = possession.composer.choice(
-            b'{"model":{"id":"fixture","providerID":"test"}}', "model"
-        )
-        request = ingress.Request(
-            ingress.Operation.STOCK_CHOICE,
-            ports.Role.NATIVE,
-            origin,
-            (),
-            _exchange=SimpleNamespace(identity=object()),
-            _native_cookie=cookie,
-            stock_path=possession.composer.target(profile, "model", mutation=True),
-            _stock_choice=choice,
-        )
-        approval.return_value = False
-        self.assertIsNone(state._apply_composer(request))
-        approval.assert_called_once_with(mount, document)
-        approval.return_value = True
-        for altered in (
-            replace(request, _native_cookie="unrelated-cookie"),
-            replace(request, stock_path=b"/api/session/ses_foreign/model"),
-            replace(
-                request,
-                _stock_choice=possession.composer.choice(
-                    b'{"model":{"id":"fixture","providerID":"test","variant":"high"}}',
-                    "model",
-                ),
-            ),
-            replace(
-                request,
-                stock_path=possession.composer.target(profile, "agent", mutation=True),
-                _stock_choice=possession.composer.choice(b'{"agent":"plan"}', "agent"),
-            ),
-        ):
-            with self.subTest(path=altered.stock_path):
-                self.assertIsNone(state._apply_composer(altered))
-                self.assertIsNone(state._composer_gate.choosing)
-        active_chat = possession._ChatAttempt(state._chat, object(), "already sending")
-        for owner, name, value in (
-            (state, "_read_only_chat", True),
-            (state, "_chat_active", active_chat),
-            (state, "_chat_send_blocked", True),
-            (state._send_gate, "active", object()),
-            (state._send_gate, "unconfirmed", True),
-        ):
-            with self.subTest(field=name), patch.object(owner, name, value):
-                self.assertIsNone(state._apply_composer(request))
-                self.assertIsNone(state._composer_gate.choosing)
-
-        attempt = state._apply_composer(request)
-        self.assertIs(type(attempt), possession._StockComposerAttempt)
-        self.assertIs(attempt.choice, choice)
-        self.assertIs(attempt.profile, profile)
-        self.assertIs(attempt.entry, state._stock_entry)
-        self.assertIs(attempt, state._composer_gate.choosing)
-        self.assertIsNone(state._apply_composer(request))
-
     def launch(self, stack, transport=None):
         proof = self.seal(stack)
         allocation = ports.DualReservations()

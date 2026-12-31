@@ -29,8 +29,6 @@ from oc_box import (
     web_manager_page as page,
     web_manager_possession as possession,
     web_manager_reservations as ports,
-    web_manager_stock_composer as composer,
-    web_manager_stock_send as stock_send,
     web_manager_terminal_browser as terminal_wire,
     web_ssh,
     web_ssl,
@@ -384,7 +382,6 @@ class ChatAuthorizationAndSendGateTests(unittest.TestCase):
         state._expires = monotonic() + 60
         state._mount_deadline = None
         state._document_deadline = None
-        state._stock_entry = None
         state._owner = object()
         state.coordinator = SimpleNamespace(
             _fenced=threading.Event(),
@@ -402,8 +399,6 @@ class ChatAuthorizationAndSendGateTests(unittest.TestCase):
         state._chat_selection_epoch = 0
         state._chat_selection_pending = False
         state._chat_send_blocked = False
-        state._send_gate = stock_send.Gate()
-        state._composer_gate = composer.Gate()
         state._response = object()
         state._pairing = object()
         state._pairing_current = lambda: True
@@ -668,32 +663,16 @@ class ChatAuthorizationAndSendGateTests(unittest.TestCase):
     def test_kind_11_obeys_and_latches_fail_closed_send_gate(self):
         body11 = b'{"text":"hi","files":[{"name":"a.txt","mime":"text/plain","data":"YQ=="}]}'
 
-        # (a) Blocked when _chat_send_blocked / send_gate / composer_gate are uncertain
-        for setup_label, mutator in (
-            ("chat_send_blocked", lambda s: setattr(s, "_chat_send_blocked", True)),
-            ("send_active", lambda s: setattr(s._send_gate, "active", object())),
-            ("send_unconfirmed", lambda s: setattr(s._send_gate, "unconfirmed", True)),
-            (
-                "composer_choosing",
-                lambda s: setattr(s._composer_gate, "choosing", object()),
-            ),
-            (
-                "composer_uncertain",
-                lambda s: setattr(s._composer_gate, "uncertain", True),
-            ),
-        ):
-            with self.subTest(blocked_by=setup_label):
-                state, key = self._make_possession()
-                mutator(state)
-                relay = Mock(
-                    side_effect=AssertionError("blocked kind=11 must never call relay")
-                )
-                with patch.object(possession.owners, "_is_attached", return_value=True):
-                    replies = self._dispatch(
-                        state, _sign_chat(key, 1, 11, body11), relay
-                    )
-                self.assertEqual(replies, [{"status": "refused"}])
-                relay.assert_not_called()
+        # (a) Blocked once a send is uncertain
+        state, key = self._make_possession()
+        state._chat_send_blocked = True
+        relay = Mock(
+            side_effect=AssertionError("blocked kind=11 must never call relay")
+        )
+        with patch.object(possession.owners, "_is_attached", return_value=True):
+            replies = self._dispatch(state, _sign_chat(key, 1, 11, body11), relay)
+        self.assertEqual(replies, [{"status": "refused"}])
+        relay.assert_not_called()
 
         # (b) kind=11 returning {"status": "unconfirmed"} latches _chat_send_blocked=True
         state, key = self._make_possession()
@@ -701,13 +680,13 @@ class ChatAuthorizationAndSendGateTests(unittest.TestCase):
             seen_write_active = []
 
             def relay_unconfirmed(_attempt, **_kw):
-                seen_write_active.append(state._chat_write_active())
+                seen_write_active.append(state._chat_active.live_action[0])
                 return {"status": "unconfirmed"}
 
             replies1 = self._dispatch(
                 state, _sign_chat(key, 1, 11, body11), relay_unconfirmed
             )
-            self.assertEqual(seen_write_active, [True])
+            self.assertEqual(seen_write_active, [11])  # It holds the write slot.
             self.assertEqual(replies1, [{"status": "unconfirmed"}])
             self.assertTrue(state._chat_send_blocked)
 
@@ -1125,11 +1104,6 @@ class PreHmacChatDoSTests(unittest.TestCase):
             listening,
             ingress.Phase.MANAGER_READS,
             before_mount=True,
-            stock_mount=True,
-            stock_events=True,
-            selected_session=selected,
-            session_ready=True,
-            chat=True,
         )
         large_lock = threading.Lock()
         coordinator_box = []

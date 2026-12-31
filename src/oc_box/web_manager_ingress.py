@@ -9,30 +9,21 @@ import socket
 import ssl
 from threading import Lock
 from time import monotonic
-from types import MappingProxyType
 from typing import Callable
 
 if __package__:
     from . import web_manager_owner as owners, web_manager_reservations as ports
     from . import web_manager_page as page
-    from . import web_manager_stock_composer as composer
-    from . import web_manager_stock_send as stock_send
     from . import web_manager_terminal_browser as terminal_wire
     from .web_manager_reads import ReadKind, ReadQuery
-    from .web_manager_stock_session import SelectedSession
     from . import web_native_pair as native
-    from . import web_studio_compat as compat
 else:
     import web_manager_owner as owners
     import web_manager_page as page
     import web_manager_reservations as ports
-    import web_manager_stock_composer as composer
-    import web_manager_stock_send as stock_send
     import web_manager_terminal_browser as terminal_wire
     import web_native_pair as native
-    import web_studio_compat as compat
     from web_manager_reads import ReadKind, ReadQuery
-    from web_manager_stock_session import SelectedSession
 
 
 MANAGER_PATH = b"/studio"
@@ -63,17 +54,6 @@ SETTINGS_STATUS_PATH = b"/oc-box/studio/settings/status"
 SESSION_ACTION_PROPOSE_PATH = b"/oc-box/studio/session-archive/propose"
 SESSION_ACTION_STATUS_PATH = b"/oc-box/studio/session-archive/status"
 SESSION_TREE_INSPECT_PATH = b"/oc-box/studio/session-tree/inspect"
-_STOCK_ENTRY_SIZE = 9401
-_STOCK_ENTRY_CHUNK = (f"{_STOCK_ENTRY_SIZE:x}\r\n".encode("ascii"), b"\r\n0\r\n\r\n")
-_STOCK_ENTRY_WIRE_SIZE = _STOCK_ENTRY_SIZE + sum(map(len, _STOCK_ENTRY_CHUNK))
-# Exact unqueried GETs from the pinned health detector and global bootstrap.
-STOCK_STARTUP_READS = MappingProxyType(
-    {
-        b"/api/info": 8192,
-        b"/api/location": 4096,
-        b"/api/project": 8192,
-    }
-)
 _FORM = b"application/x-www-form-urlencoded"
 _HEAD_LIMIT = 8192  # Includes the request line and CRLF terminator.
 _STATUS_LIMIT = 2048
@@ -86,8 +66,9 @@ _READ_RESULT_LIMITS = {
     ReadKind.MEASURE: 2048,
 }
 _REQUEST_SECONDS = 5.0
-_STOCK_REQUEST_SECONDS = 20.0
-_STOCK_ASSET_SECONDS = 15.0
+# The native handshake of a selected conversation reads it through Podman.
+_SELECTED_NATIVE_SECONDS = 20.0
+_CHAT_SECONDS = 15.0
 _TREE_REVIEW_SECONDS = 30.0
 _HEAD_END = b"\r\n\r\n"
 _NAME = re.compile(rb"[A-Za-z0-9-]{1,64}")
@@ -140,9 +121,6 @@ class Operation(Enum):
     CHAT_TRANSCRIPT_STYLE = "chat-transcript-style"
     CHAT_COMPOSER_STYLE = "chat-composer-style"
     CHAT = "native-chat"
-    ORIGINAL_DOCUMENT = "original-document"
-    ORIGINAL_BOOTSTRAP = "original-bootstrap"
-    ORIGINAL_MOUNT = "original-mount"
     ENROLL = "enroll"
     PIN = "pin"
     NATIVE_DOCUMENT = "native-document"
@@ -153,14 +131,6 @@ class Operation(Enum):
     NATIVE_RETURN = "native-return"
     MOUNT_CHALLENGE = "mount-challenge"
     MOUNT_CONFIRM = "mount-confirm"
-    STOCK_MOUNT = "stock-mount"
-    STOCK_READ = "stock-read"
-    STOCK_ASSET = "stock-asset"
-    STOCK_EVENTS = "stock-events"
-    STOCK_SESSION = "stock-session"
-    STOCK_SEND = "stock-send"
-    STOCK_COMPOSER = "stock-composer"
-    STOCK_CHOICE = "stock-choice"
     READ_CHALLENGE = "read-challenge"
     READ_PROOF = "read-proof"
     APPROVAL_CHALLENGE = "approval-challenge"
@@ -188,21 +158,7 @@ class _SettingsStatusReply:
     tag: bytes
 
 
-_MOUNT_OPERATIONS = (
-    Operation.MOUNT_CHALLENGE,
-    Operation.MOUNT_CONFIRM,
-    Operation.STOCK_MOUNT,
-)
-_STOCK_OPERATIONS = (
-    Operation.STOCK_MOUNT,
-    Operation.ORIGINAL_MOUNT,
-    Operation.STOCK_READ,
-    Operation.STOCK_ASSET,
-    Operation.STOCK_SESSION,
-    Operation.STOCK_SEND,
-    Operation.STOCK_COMPOSER,
-    Operation.STOCK_CHOICE,
-)
+_MOUNT_OPERATIONS = (Operation.MOUNT_CHALLENGE, Operation.MOUNT_CONFIRM)
 _APPROVAL_OPERATIONS = (Operation.APPROVAL_CHALLENGE, Operation.APPROVAL_PROOF)
 _READ_OPERATIONS = (
     Operation.READ_CHALLENGE,
@@ -318,42 +274,6 @@ class PhaseSnapshot:
     phase: Phase
     native_return: bool = False
     before_mount: bool = False
-    stock_mount: bool = False
-    stock_assets: bool = False
-    stock_events: bool = False
-    selected_session: SelectedSession | None = None
-    session_ready: bool = False
-    stock_send: bool = False
-    stock_composer: bool = False
-    chat: bool = False
-    stock_version: str = compat.PINNED_241_VERSION
-
-
-def _same_stock_phase(before, now, operation):
-    if now is before:
-        return True
-    # An in-flight read-only stock asset/read request remains valid when
-    # GET /api/event latches session_ready False -> True on the exact same
-    # listening pair and phase without altering any other permission.
-    return (
-        type(before) is PhaseSnapshot
-        and type(now) is PhaseSnapshot
-        and operation in (Operation.STOCK_ASSET, Operation.STOCK_READ)
-        and before.session_ready is False
-        and now.session_ready is True
-        and now.listening is before.listening
-        and now.phase is before.phase
-        and now.native_return is before.native_return
-        and now.before_mount is before.before_mount
-        and now.stock_mount is before.stock_mount
-        and now.stock_assets is before.stock_assets
-        and now.stock_events is before.stock_events
-        and now.selected_session is before.selected_session
-        and now.stock_send is before.stock_send
-        and now.stock_composer is before.stock_composer
-        and now.chat is before.chat
-        and now.stock_version == before.stock_version
-    )
 
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
@@ -366,10 +286,6 @@ class _RequestExchange:
     current_after_phase: Callable
     _write_pair_reply: Callable
     _write_mount_reply: Callable
-    _write_stock_reply: Callable
-    _event_alive: Callable
-    _event_current: Callable
-    _write_event: Callable
     _write_read_nonce: Callable
     _write_read_result: Callable
     _write_bootstrap: Callable
@@ -392,9 +308,7 @@ class Request:
     _exchange: _RequestExchange | None = None
     _native_cookie: str | None = None
     read_query: ReadQuery | None = None
-    stock_path: bytes | None = None
-    _stock_prompt: stock_send.Prompt | None = None
-    _stock_choice: composer.Choice | None = None
+    asset_path: bytes | None = None
     _chat: bytes | memoryview | None = None
 
 
@@ -473,22 +387,6 @@ _RULES = (
         (b"challenge", b"proof"),
     ),
     (
-        ports.Role.NATIVE,
-        b"GET",
-        b"/api/event",
-        Operation.STOCK_EVENTS,
-        (Phase.DOCUMENT_READY, Phase.DOCUMENT_CHALLENGE, Phase.DOCUMENT_PROVED),
-        (),
-    ),
-    (
-        ports.Role.NATIVE,
-        b"POST",
-        b"/",
-        Operation.STOCK_MOUNT,
-        (Phase.MOUNT_CHALLENGE,),
-        (b"challenge", b"proof"),
-    ),
-    (
         ports.Role.MANAGER,
         b"POST",
         DOCUMENT_PATH,
@@ -512,16 +410,6 @@ _RULES = (
         (Phase.DOCUMENT_READY, Phase.DOCUMENT_CHALLENGE, Phase.DOCUMENT_PROVED),
         (),
     ),
-) + tuple(
-    (
-        ports.Role.NATIVE,
-        b"GET",
-        path,
-        Operation.STOCK_READ,
-        (Phase.DOCUMENT_READY, Phase.DOCUMENT_CHALLENGE, Phase.DOCUMENT_PROVED),
-        (),
-    )
-    for path in STOCK_STARTUP_READS
 )
 _PAGE_RULES = (
     tuple(
@@ -548,44 +436,8 @@ _PAGE_RULES = (
             (Phase.REGISTERED,),
             (),
         ),
-        (
-            ports.Role.NATIVE,
-            b"GET",
-            page.ORIGINAL_PATH,
-            Operation.ORIGINAL_DOCUMENT,
-            (Phase.DOCUMENT_PROVED,),
-            (),
-        ),
-        (
-            ports.Role.NATIVE,
-            b"GET",
-            page.ORIGINAL_SCRIPT_PATH,
-            Operation.ORIGINAL_BOOTSTRAP,
-            (Phase.DOCUMENT_PROVED,),
-            (),
-        ),
     )
 )
-_ORIGINAL_OPERATIONS = (
-    Operation.ORIGINAL_DOCUMENT,
-    Operation.ORIGINAL_BOOTSTRAP,
-    Operation.ORIGINAL_MOUNT,
-)
-
-
-def _stock_asset_spec(path, selected, *, version=compat.PINNED_241_VERSION):
-    if compat.is_supported_studio_version(
-        version
-    ) and compat.is_canonical_stock_asset_path(
-        path, rune=native._prefers_json_pair(version)
-    ):
-        cap = (
-            compat.MAX_DYNAMIC_WASM_ASSET_BYTES
-            if path.split(b"?", 1)[0] == b"/app_bg.wasm"
-            else compat.MAX_DYNAMIC_ASSET_BYTES
-        )
-        return (cap, None)
-    return None
 
 
 _LOCALE_COOKIE = re.compile(r"[A-Za-z0-9_-]{2,16}")
@@ -625,18 +477,12 @@ def _head(
     *,
     manager_reads=False,
     manager_settings=False,
-    selected=None,
-    session_ready=False,
-    send_enabled=False,
-    composer_enabled=False,
     chat=False,
     read_only_chat=False,
     send_only_chat=False,
     live_attach_chat=False,
     workspace_only=False,
     terminal_enabled=False,
-    deferred_mount=False,
-    stock_version=compat.PINNED_241_VERSION,
 ):
     start, *lines = head.split(b"\r\n")
     if not 1 <= len(lines) <= 32:
@@ -748,109 +594,7 @@ def _head(
             ) == str(size).encode("ascii"):
                 return operation, phases, names, size, origin, None, query, None
         raise IngressError()
-    selected_rules = ()
-    if type(selected) is SelectedSession and site.role is ports.Role.NATIVE:
-        if (
-            composer_enabled
-            and (matched := composer.match(start, selected)) is not None
-        ):
-            path, kind, mutation = matched
-            if mutation and (read_only_chat or (send_only_chat and kind != "model")):
-                raise IngressError()
-            try:
-                size = composer.framing(fields, origin, expected, mutation=mutation)
-            except native.NativePairError:
-                raise IngressError() from None
-            return (
-                Operation.STOCK_CHOICE if mutation else Operation.STOCK_COMPOSER,
-                (Phase.DOCUMENT_PROVED,)
-                if mutation and send_only_chat
-                else (
-                    Phase.DOCUMENT_READY,
-                    Phase.DOCUMENT_CHALLENGE,
-                    Phase.DOCUMENT_PROVED,
-                ),
-                (),
-                size,
-                origin,
-                _issued_cookie(site, fields.get(b"cookie")),
-                None,
-                path,
-            )
-        if (
-            send_enabled
-            and not read_only_chat
-            and start == b"POST " + stock_send.target(selected) + b" HTTP/1.1"
-        ):
-            try:
-                size = stock_send.content_length(fields, origin, expected)
-            except native.NativePairError:
-                raise IngressError() from None
-            return (
-                Operation.STOCK_SEND,
-                (Phase.DOCUMENT_READY, Phase.DOCUMENT_CHALLENGE, Phase.DOCUMENT_PROVED),
-                (),
-                size,
-                origin,
-                _issued_cookie(site, fields.get(b"cookie")),
-                None,
-                stock_send.target(selected),
-            )
-        if start == b"POST / HTTP/1.1":
-            raise IngressError()  # No alternative mount for a selected session.
-        original_mount = deferred_mount or reviewed_views
-        selected_rules = (
-            (
-                ports.Role.NATIVE,
-                b"POST",
-                selected.mount,
-                Operation.ORIGINAL_MOUNT if original_mount else Operation.STOCK_MOUNT,
-                (Phase.DOCUMENT_PROVED,)
-                if original_mount
-                else (Phase.MOUNT_CHALLENGE,),
-                (b"challenge", b"proof"),
-            ),
-        ) + tuple(
-            (
-                ports.Role.NATIVE,
-                b"GET",
-                path,
-                Operation.STOCK_SESSION,
-                (
-                    Phase.DOCUMENT_READY,
-                    Phase.DOCUMENT_CHALLENGE,
-                    Phase.DOCUMENT_PROVED,
-                ),
-                (),
-            )
-            for path in selected.reads
-            if path != b"/api/project" or session_ready
-        )
-    if (
-        site.role is ports.Role.NATIVE
-        and compat.is_supported_studio_version(stock_version)
-        and start.startswith(b"GET ")
-        and start.endswith(b" HTTP/1.1")
-    ):
-        dyn_path = start[4:-9]
-        if _stock_asset_spec(dyn_path, selected, version=stock_version) is not None:
-            selected_rules += (
-                (
-                    ports.Role.NATIVE,
-                    b"GET",
-                    dyn_path,
-                    Operation.STOCK_ASSET,
-                    (
-                        Phase.DOCUMENT_READY,
-                        Phase.DOCUMENT_CHALLENGE,
-                        Phase.DOCUMENT_PROVED,
-                    ),
-                    (),
-                ),
-            )
-    for role, method, path, operation, phases, names in (
-        selected_rules + _RULES + _PAGE_RULES
-    ):
+    for role, method, path, operation, phases, names in _RULES + _PAGE_RULES:
         if role is not site.role or start != b" ".join((method, path, b"HTTP/1.1")):
             continue
         if (read_only_chat and operation is Operation.CHAT_COMPOSER) or (
@@ -865,34 +609,7 @@ def _head(
             raise IngressError()
         cookie = fields.get(b"cookie")
         observed_cookie = None
-        if (
-            operation
-            in (
-                Operation.NATIVE_RETURN,
-                Operation.STOCK_READ,
-                Operation.STOCK_ASSET,
-                Operation.STOCK_EVENTS,
-                Operation.STOCK_SESSION,
-            )
-            or operation in _MOUNT_OPERATIONS
-            or operation in _ORIGINAL_OPERATIONS
-        ):
-            if operation is Operation.STOCK_EVENTS and (
-                fields.get(b"accept", b"*/*") not in (b"*/*", b"text/event-stream")
-                or fields.keys() & {b"last-event-id", b"range"}
-            ):
-                raise IngressError()
-            if operation is Operation.STOCK_SESSION and fields.keys() & {
-                b"range",
-                b"x-opencode-directory",
-                b"x-opencode-workspace",
-            }:
-                raise IngressError()
-            if operation is Operation.STOCK_ASSET and fields.keys() & {
-                b"range",
-                b"if-range",
-            }:
-                raise IngressError()
+        if operation is Operation.NATIVE_RETURN or operation in _MOUNT_OPERATIONS:
             observed_cookie = _issued_cookie(site, cookie)
         elif cookie is not None:
             raise IngressError()
@@ -901,16 +618,8 @@ def _head(
                 fields.get(b"content-length", b"0") == b"0"
                 and b"content-type" not in fields
             ):
-                stock_path = (
-                    path
-                    if operation
-                    in (
-                        Operation.STOCK_ASSET,
-                        Operation.STOCK_READ,
-                        Operation.STOCK_SESSION,
-                        Operation.MANAGER_TERMINAL_ASSET,
-                    )
-                    else None
+                asset_path = (
+                    path if operation is Operation.MANAGER_TERMINAL_ASSET else None
                 )
                 return (
                     operation,
@@ -920,7 +629,7 @@ def _head(
                     origin,
                     observed_cookie,
                     None,
-                    stock_path,
+                    asset_path,
                 )
         else:
             # One exact length per canonical form; never parse decimal input.
@@ -1035,7 +744,7 @@ def _exchange(
     manager_reads=False,
     manager_settings=False,
     manager_page=None,
-    stock_session=False,
+    selected_session=False,
     terminal_broker=None,
     read_only_chat=False,
     send_only_chat=False,
@@ -1043,8 +752,8 @@ def _exchange(
     large_chat_lock=None,
 ):
     deadline = monotonic() + (
-        _STOCK_REQUEST_SECONDS
-        if stock_session and site.role is ports.Role.NATIVE
+        _SELECTED_NATIVE_SECONDS
+        if selected_session and site.role is ports.Role.NATIVE
         else _REQUEST_SECONDS
     )
 
@@ -1101,8 +810,6 @@ def _exchange(
             written
             or operation
             not in (
-                Operation.STOCK_SEND,
-                Operation.STOCK_CHOICE,
                 Operation.CHAT,
                 Operation.SESSION_ACTION_PROPOSE,
                 Operation.SESSION_TREE_INSPECT,
@@ -1242,17 +949,6 @@ def _exchange(
         if broker is not None and phase() is snapshot and no_surplus(allow_eof=False):
             broker.serve(use, upgrade, deadline=deadline)
         return
-    selected = None
-    selected_snapshot = None
-    if stock_session and site.role is ports.Role.NATIVE:
-        selected_snapshot = phase()
-        if (
-            type(selected_snapshot) is not PhaseSnapshot
-            or selected_snapshot.listening is not listening
-            or type(selected_snapshot.selected_session) is not SelectedSession
-        ):
-            raise IngressError()
-        selected = selected_snapshot.selected_session
     read_only_chat = bool(
         read_only_chat or (manager_page is not None and manager_page.read_only_chat)
     )
@@ -1262,46 +958,20 @@ def _exchange(
     live_attach_chat = bool(
         manager_page is not None and manager_page.live_panels is not None
     )
-    operation, phases, names, size, origin, cookie, query, stock_path = _head(
+    operation, phases, names, size, origin, cookie, query, asset_path = _head(
         head,
         site,
         manager_reads=manager_reads,
         manager_settings=manager_settings,
-        selected=selected,
-        session_ready=selected_snapshot is not None and selected_snapshot.session_ready,
-        send_enabled=selected_snapshot is not None and selected_snapshot.stock_send,
-        composer_enabled=selected_snapshot is not None
-        and selected_snapshot.stock_composer,
         chat=manager_page is not None and manager_page.chat_transcript is not None,
         read_only_chat=read_only_chat,
         send_only_chat=send_only_chat,
         live_attach_chat=live_attach_chat,
         workspace_only=manager_page is not None and manager_page.workspace_only,
         terminal_enabled=terminal_enabled,
-        deferred_mount=(
-            selected_snapshot is not None
-            and selected_snapshot.chat
-            and selected_snapshot.phase is Phase.DOCUMENT_PROVED
-        ),
-        stock_version=(
-            selected_snapshot.stock_version
-            if selected_snapshot is not None
-            else compat.PINNED_241_VERSION
-        ),
     )
-    if operation in (
-        Operation.CHAT,
-        Operation.STOCK_ASSET,
-        Operation.STOCK_READ,
-        Operation.STOCK_SESSION,
-        Operation.STOCK_COMPOSER,
-        Operation.STOCK_EVENTS,
-        Operation.STOCK_SEND,
-        Operation.STOCK_CHOICE,
-        Operation.ORIGINAL_MOUNT,
-        Operation.STOCK_MOUNT,
-    ):
-        deadline = max(deadline, monotonic() + _STOCK_ASSET_SECONDS)
+    if operation is Operation.CHAT:
+        deadline = max(deadline, monotonic() + _CHAT_SECONDS)
     elif (
         operation is Operation.READ_PROOF
         and manager_page is not None
@@ -1328,7 +998,7 @@ def _exchange(
         manager_page is None or manager_page.slash_panel is None
     ):
         raise IngressError()
-    snapshot = phase() if selected_snapshot is None else selected_snapshot
+    snapshot = phase()
     if (
         type(snapshot) is not PhaseSnapshot
         or snapshot.listening is not listening
@@ -1336,36 +1006,6 @@ def _exchange(
         or snapshot.phase not in phases
         or (operation is Operation.NATIVE_RETURN and snapshot.native_return is not True)
         or (operation in _MOUNT_OPERATIONS and snapshot.before_mount is not True)
-        or (operation in _STOCK_OPERATIONS and snapshot.stock_mount is not True)
-        or (
-            operation in _ORIGINAL_OPERATIONS
-            and (
-                snapshot.stock_mount is not True
-                or live_attach_chat
-                or not snapshot.chat
-                or manager_page is None
-                or manager_page.chat_transcript is None
-            )
-        )
-        or (operation is Operation.STOCK_ASSET and snapshot.stock_assets is not True)
-        or (operation is Operation.STOCK_EVENTS and snapshot.stock_events is not True)
-        or (operation is Operation.STOCK_SESSION and snapshot.session_ready is not True)
-        or (
-            operation is Operation.STOCK_SEND
-            and (snapshot.stock_send is not True or snapshot.session_ready is not True)
-        )
-        or (
-            operation in (Operation.STOCK_COMPOSER, Operation.STOCK_CHOICE)
-            and (
-                snapshot.stock_composer is not True
-                or snapshot.session_ready is not True
-            )
-        )
-        or (
-            operation is Operation.MOUNT_CONFIRM
-            and snapshot.stock_mount is True
-            and not snapshot.chat
-        )
     ):
         raise IngressError()
     body = buffer[end + len(_HEAD_END) :]
@@ -1457,34 +1097,14 @@ def _exchange(
         except BaseException:
             body.clear()
             raise
-        prompt = None
-        choice = None
-        if operation is Operation.STOCK_SEND:
-            try:
-                prompt = stock_send.parse(bytes(body))
-            except native.NativePairError:
-                raise IngressError() from None
-        if operation is Operation.STOCK_CHOICE:
-            try:
-                choice = composer.choice(bytes(body), composer.kind_at(stock_path))
-            except native.NativePairError:
-                raise IngressError() from None
 
         def current():
-            if (
-                not live()
-                or not _same_stock_phase(snapshot, phase(), operation)
-                or not live()
-            ):
+            if not live() or phase() is not snapshot or not live():
                 return False
             if not coordinator._scope_current(deadline=deadline):
                 coordinator.fence()
                 return False
-            return (
-                _same_stock_phase(snapshot, phase(), operation)
-                and no_surplus()
-                and live()
-            )
+            return phase() is snapshot and no_surplus() and live()
 
         if operation is Operation.TERMINAL_CHALLENGE:
             broker = terminal_broker()
@@ -1557,78 +1177,6 @@ def _exchange(
             else:
                 return False
             return write(candidate, raw, effect_deadline)
-
-        def write_stock_reply(candidate, raw, effect_deadline):
-            version = snapshot.stock_version
-            body_limit = (
-                (_stock_asset_spec(stock_path, selected, version=version)[0] + 4096)
-                if operation is Operation.STOCK_ASSET
-                else STOCK_STARTUP_READS[stock_path]
-                if operation is Operation.STOCK_READ
-                else selected.reads[stock_path].max_body
-                if operation is Operation.STOCK_SESSION
-                else stock_send.MAX_REPLY
-                if operation is Operation.STOCK_SEND
-                else composer.LIMITS[composer.kind_at(stock_path)]
-                if operation is Operation.STOCK_COMPOSER
-                else composer.MAX_REPLY
-                if operation is Operation.STOCK_CHOICE
-                else compat.MAX_DYNAMIC_ENTRY_WIRE_BYTES
-                if operation in (Operation.STOCK_MOUNT, Operation.ORIGINAL_MOUNT)
-                else native._MAX_BODY
-            )
-            return (
-                snapshot.stock_mount is True
-                and operation in _STOCK_OPERATIONS
-                and type(raw) is bytes
-                and 0 < len(raw) <= native._MAX_HEAD + 4 + body_limit
-                and write(candidate, raw, effect_deadline)
-            )
-
-        def event_alive(candidate, effect_deadline):
-            if (
-                pair_reply is not True
-                or operation is not Operation.STOCK_EVENTS
-                or snapshot.stock_events is not True
-                or candidate is None
-                or candidate is not request
-                or monotonic() >= effect_deadline
-                or not coordinator._worker_current(site, use)
-            ):
-                return False
-            # A receive-only stream has no next request. EOF also stops it,
-            # even while the native service is quiet.
-            try:
-                return _probe_stream() == "idle"
-            except OSError:
-                return False
-
-        def event_current(candidate, effect_deadline):
-            if not event_alive(candidate, effect_deadline):
-                return False
-            if not coordinator._scope_current(deadline=effect_deadline):
-                coordinator.fence()
-                return False
-            return event_alive(candidate, effect_deadline)
-
-        def write_event(candidate, raw, effect_deadline):
-            nonlocal written
-            if (
-                not written
-                and monotonic() >= deadline
-                or type(raw) is not bytes
-                or not 0 < len(raw) <= _HEAD_LIMIT + 32768
-                or not event_alive(candidate, effect_deadline)
-            ):
-                return False
-            remaining = effect_deadline - monotonic()
-            if remaining <= 0:
-                return False
-            # Retain this frame's OGD credit until the complete bounded write.
-            stream.settimeout(min(1.0, remaining))
-            stream.sendall(raw)
-            written = True
-            return event_alive(candidate, effect_deadline)
 
         def write_read_nonce(candidate, nonce, effect_deadline):
             if (
@@ -1843,10 +1391,6 @@ def _exchange(
                     raw = manager_page.frame(word)
                 elif operation is Operation.NATIVE_BOOTSTRAP and word is None:
                     raw = manager_page.frame_script
-                elif operation is Operation.ORIGINAL_DOCUMENT and fixed_word:
-                    raw = manager_page.original(word)
-                elif operation is Operation.ORIGINAL_BOOTSTRAP and word is None:
-                    raw = manager_page.frame_script
                 else:
                     return False
             elif site.role is not ports.Role.MANAGER:
@@ -1894,7 +1438,7 @@ def _exchange(
             elif operation is Operation.CHAT_COMPOSER_STYLE:
                 raw = manager_page.chat_composer_style
             elif operation is Operation.MANAGER_TERMINAL_ASSET:
-                raw = manager_page.terminal_assets.get(stock_path)
+                raw = manager_page.terminal_assets.get(asset_path)
             else:
                 return False
             return type(raw) is bytes and write(candidate, raw, effect_deadline)
@@ -1908,10 +1452,6 @@ def _exchange(
             current_after_phase,
             write_pair_reply,
             write_mount_reply,
-            write_stock_reply,
-            event_alive,
-            event_current,
-            write_event,
             write_read_nonce,
             write_read_result,
             write_bootstrap,
@@ -1937,9 +1477,7 @@ def _exchange(
             exchange,
             cookie,
             query,
-            stock_path,
-            prompt,
-            choice,
+            asset_path,
             chat_payload,
         )
         if current():
@@ -1974,7 +1512,7 @@ def bind_ingress(
     _manager_reads=False,
     _manager_settings=False,
     _manager_page=None,
-    _stock_session=False,
+    _selected_session=False,
     _terminal_broker=None,
     _tls=None,
     _read_only_chat=False,
@@ -2010,8 +1548,8 @@ def bind_ingress(
                     options["manager_settings"] = True
                 if _manager_page is not None:
                     options["manager_page"] = _manager_page
-                if _stock_session is True:
-                    options["stock_session"] = True
+                if _selected_session is True:
+                    options["selected_session"] = True
                 if _terminal_broker is not None:
                     options["terminal_broker"] = _terminal_broker
                 if _read_only_chat is True:

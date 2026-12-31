@@ -1,4 +1,4 @@
-"""Restricted Studio serves nothing of the native web app.
+"""Studio serves nothing of the native web app, in any mode.
 
 Each case binds the real Studio server with exactly the arguments the launcher
 passes in that mode, links a browser over its real sockets and then asks for
@@ -86,7 +86,7 @@ def _launch_arguments(*, session, **mode):
     return seen
 
 
-class RestrictedStudioRouteTests(unittest.TestCase):
+class StudioNativeRouteTests(unittest.TestCase):
     exchange = fixture.OriginalPairTransportTests.read_reply
 
     def serve(self, stack, session, *, bind=None, **mode):
@@ -387,12 +387,14 @@ class RestrictedStudioRouteTests(unittest.TestCase):
                 [],
             )
 
-    def test_restricted_modes_serve_no_native_app_and_keep_chat(self):
-        for mode, send in (("read_only", False), ("send_only", True)):
+    def test_every_mode_serves_no_native_app_and_keeps_chat(self):
+        for mode, send in (
+            ({}, True),
+            ({"read_only": True}, False),
+            ({"send_only": True}, True),
+        ):
             with self.subTest(mode=mode), ExitStack() as stack:
-                backend, pair, state, invite = self.serve(
-                    stack, _SESSION, **{mode: True}
-                )
+                backend, pair, state, invite = self.serve(stack, _SESSION, **mode)
                 slot, cookie, mount_proof = self.link(pair, invite)
                 self.assert_refused(backend, pair, cookie, _SESSION, mount_proof)
                 self.prove_and_approve(pair, state, slot, cookie, mount_proof)
@@ -404,20 +406,10 @@ class RestrictedStudioRouteTests(unittest.TestCase):
                     {"status": "queued"} if send else None,
                 )
 
-    def test_restricted_chat_cannot_be_bound_with_the_native_app_mounted(self):
-        for mode in ("read_only", "send_only"):
+    def test_every_mode_without_a_conversation_serves_no_native_home(self):
+        for mode in ({}, {"read_only": True}, {"send_only": True}):
             with self.subTest(mode=mode), ExitStack() as stack:
-                with self.assertRaises(
-                    (ingress.IngressError, native.NativePairError)
-                ):
-                    self.serve(
-                        stack, _SESSION, bind={"stock_mount": True}, **{mode: True}
-                    )
-
-    def test_restricted_modes_without_a_conversation_serve_no_native_home(self):
-        for mode in ("read_only", "send_only"):
-            with self.subTest(mode=mode), ExitStack() as stack:
-                backend, pair, state, invite = self.serve(stack, None, **{mode: True})
+                backend, pair, state, invite = self.serve(stack, None, **mode)
                 slot, cookie, mount_proof = self.link(pair, invite)
                 self.assert_refused(backend, pair, cookie, None, mount_proof)
                 self.prove_and_approve(pair, state, slot, cookie, mount_proof)

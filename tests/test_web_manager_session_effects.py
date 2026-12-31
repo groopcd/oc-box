@@ -364,10 +364,6 @@ class SessionPanelProposalTests(unittest.TestCase):
             None,
             None,
             None,
-            None,
-            None,
-            None,
-            None,
             _write_session_action=lambda _, body, __: replies.append(body) is None,
         )
         coord._active.exchange = exchange

@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from hashlib import sha256
 import hmac
 import json
-import re
 import secrets
 import ssl
 from threading import Event, current_thread
@@ -15,12 +14,9 @@ from time import monotonic
 if __package__:
     from . import web_guest_duplex_exec as duplex, web_manager_owner as owners
     from . import (
-        web_manager_ingress as ingress,
         web_manager_native_events as events,
         web_manager_possession as possession,
         web_manager_reservations as ports,
-        web_manager_stock_composer as composer,
-        web_manager_stock_send as send,
         web_manager_stock_session as session_view,
     )
     from . import web_native_pair as native, web_studio_guest_owner as guest
@@ -34,12 +30,9 @@ if __package__:
 else:
     import web_guest_duplex_exec as duplex
     import web_manager_owner as owners
-    import web_manager_ingress as ingress
     import web_manager_native_events as events
     import web_manager_possession as possession
     import web_manager_reservations as ports
-    import web_manager_stock_composer as composer
-    import web_manager_stock_send as send
     import web_manager_stock_session as session_view
     import web_native_pair as native
     import web_studio_compat as compat
@@ -51,34 +44,6 @@ else:
 
 
 _REPLY_LIMIT = native._MAX_HEAD + 4 + native._MAX_BODY
-_ASSET_MIME = {
-    b"js": ("text/javascript", "application/javascript"),
-    b"css": ("text/css",),
-    b"ico": ("image/x-icon", "image/vnd.microsoft.icon"),
-    b"png": ("image/png",),
-    b"ttf": ("font/ttf",),
-    b"otf": ("font/otf",),
-    b"woff": ("font/woff",),
-    b"woff2": ("font/woff2",),
-    b"wasm": ("application/wasm",),
-    b"json": ("application/json",),
-    b"wav": ("audio/wav", "audio/x-wav"),
-    b"webmanifest": ("application/manifest+json",),
-}
-_STOCK_ASSET_CHUNK_OVERHEAD = 4096
-_CATALOG_ETAG_PATHS = frozenset(
-    (
-        b"/api/config",
-        b"/api/config/shell",
-        b"/api/model",
-        b"/api/provider",
-        b"/api/agent",
-        b"/api/skill",
-        b"/api/project",
-        b"/api/location",
-    )
-)
-_CATALOG_VARY = "accept-encoding, authorization, x-opencode-directory, origin"
 _CREDENTIAL_SEND = (
     "Not sent: your text or an attached file contains this workspace's OpenCode "
     "password, token or sign-in cookie. Remove it and try again."
@@ -173,13 +138,16 @@ def _carries_credential(sent, hidden):
     return False
 
 
-def _wire(site, method, path, *, auth=None, cookie=None, accept=None, keep_alive=False):
-    if accept is None:
-        accept = (
-            "text/html"
-            if path == "/" or path.startswith("/auth/")
-            else "application/json"
-        )
+def _wire(
+    site,
+    method,
+    path,
+    *,
+    auth=None,
+    cookie=None,
+    accept="application/json",
+    keep_alive=False,
+):
     fields = [
         f"{method} {path} HTTP/1.1",
         f"Host: {site.authority}",
@@ -213,288 +181,44 @@ def _identity(raw, scope):
         native._refuse()
 
 
-def _project_options(value, fields, limit):
-    return (
-        type(value) is dict
-        and value.keys() <= fields
-        and all(
-            type(text) is str and len(text.encode("utf-8")) <= limit
-            for text in value.values()
-        )
-    )
-
-
-def _checked_stock_reply(
-    raw,
-    site,
-    *,
-    html,
-    asset=None,
-    selected=None,
-    request_path=b"",
-    session_limit=None,
-    version=compat.PINNED_241_VERSION,
-):
-    manifest_size = None
-    if asset is not None:
-        spec = ingress._stock_asset_spec(asset, selected, version=version)
-        if spec is None:
-            native._refuse()
-        manifest_size, _ = spec
-    limit = (
-        compat.MAX_DYNAMIC_ENTRY_WIRE_BYTES
-        if html
-        else (manifest_size + _STOCK_ASSET_CHUNK_OVERHEAD)
-        if asset is not None
-        else session_limit
-        if session_limit is not None
-        else ingress.STOCK_STARTUP_READS.get(request_path, native._MAX_BODY)
-    )
+def _checked_detail_reply(raw, site, limit):
+    """Admit one bounded JSON reply for the selected conversation."""
     status, headers, body = native._reply(raw, max_body=limit)
-    chunked = (html or asset is not None) and headers.get("transfer-encoding") == [
-        "chunked"
-    ]
-    if chunked:
-        if "content-length" in headers:
-            native._refuse()
-        decoded = compat.decode_chunked_body(
-            body,
-            max_body=(
-                manifest_size if asset is not None else compat.MAX_DYNAMIC_ENTRY_BYTES
-            ),
-        )
-        if decoded is None:
-            native._refuse()
-        body = decoded
-    stock_entry = (
-        html
-        and 0 < len(body) <= compat.MAX_DYNAMIC_ENTRY_BYTES
-        and "content-security-policy" in headers
-    )
-    extra_headers = (
-        {"content-security-policy", "x-content-type-options"}
-        if (stock_entry or asset is not None)
-        else set()
-    )
-    rune = native._prefers_json_pair(version)
-    if rune and extra_headers:
-        extra_headers.add("etag")
-    catalog_etag = (
-        not html
-        and asset is None
-        and request_path.partition(b"?")[0] in _CATALOG_ETAG_PATHS
-        and "etag" in headers
-    )
-    if catalog_etag:
-        extra_headers.add("etag")
-    if chunked:
-        if html and not stock_entry:
-            native._refuse()
-        extra_headers.add("transfer-encoding")
-    cache = headers.get("cache-control", ["no-store"])
     if (
         status != 200
         or not raw.startswith(b"HTTP/1.1 200 OK\r\n")
         or not body
-        or (not chunked and headers.get("content-length") != [str(len(body))])
+        or headers.get("content-length") != [str(len(body))]
         or headers.keys()
-        - (
-            {
-                "content-length",
-                "content-type",
-                "connection",
-                "date",
-                "vary",
-                "cache-control",
-                "access-control-allow-origin",
-                "access-control-allow-credentials",
-                compat.CACHE_EXPOSE_HEADER,
-            }
-            | extra_headers
-        )
+        - {
+            "content-length",
+            "content-type",
+            "connection",
+            "date",
+            "vary",
+            "cache-control",
+            "access-control-allow-origin",
+            "access-control-allow-credentials",
+            compat.CACHE_EXPOSE_HEADER,
+        }
         or any(len(values) != 1 for values in headers.values())
         or headers.get("connection", ["close"]) != ["close"]
         or headers.get("access-control-allow-origin", [site.origin]) != [site.origin]
         or headers.get("access-control-allow-credentials", ["true"]) != ["true"]
         or not compat.valid_cache_exposure(headers)
+        or headers.get("content-type", [""])[0].lower() != "application/json"
+        or headers.get("vary", ["Origin"])
+        not in (["Origin"], ["Origin, Accept-Encoding"])
+        or headers.get("cache-control", ["no-store"])
+        not in (["no-store"], ["no-cache"])
     ):
         native._refuse()
-    mime = headers.get("content-type", [""])[0].lower()
-    vary = headers.get("vary", ["Origin"])[0].lower()
-    if asset is not None:
-        suffix = compat.stock_asset_suffix(asset)
-        mimes = _ASSET_MIME[suffix]
-        if suffix in (b"js", b"css", b"webmanifest", b"json"):
-            mimes += tuple(
-                base + charset
-                for base in mimes
-                for charset in ("; charset=utf-8", ";charset=utf-8")
-            )
-        csp_values = headers.get("content-security-policy")
-        csp_ok = (
-            isinstance(csp_values, list)
-            and len(csp_values) == 1
-            and compat.validate_stock_csp(csp_values[0], allow_inline_script_hash=False)
-        )
-        body_ok = 0 < len(body) <= manifest_size
-        if (
-            mime not in mimes
-            or not body_ok
-            or (
-                cache != ["public, max-age=31536000, immutable"]
-                and not (rune and cache == ["no-cache"])
-            )
-            or vary
-            not in (
-                "accept-encoding",
-                "origin, accept-encoding",
-                "accept-encoding, origin",
-            )
-            or not csp_ok
-            or headers.get("x-content-type-options") != ["nosniff"]
-        ):
-            native._refuse()
-        return False
-    if catalog_etag:
-        # Native hashes the exact uncompressed JSON. Do not forward arbitrary
-        # validators or accept a conditional/empty response from this GET.
-        digest = base64.urlsafe_b64encode(sha256(body).digest()).rstrip(b"=")
-        if (
-            headers["etag"] != [f'W/"{digest.decode("ascii")}"']
-            or vary != _CATALOG_VARY
-            or cache != ["no-cache"]
-        ):
-            native._refuse()
-    elif headers.get("vary", ["Origin"]) not in (
-        ["Origin"],
-        ["Origin, Accept-Encoding"],
-    ) or cache not in (
-        ["no-store"],
-        ["no-cache"],
-    ):
-        native._refuse()
-    if html:
-        csp_values = headers.get("content-security-policy")
-        entry_csp_ok = (
-            isinstance(csp_values, list)
-            and len(csp_values) == 1
-            and compat.validate_stock_csp(
-                csp_values[0], allow_inline_script_hash=True, entry_body=body
-            )
-        )
-        if (
-            mime
-            not in ("text/html", "text/html; charset=utf-8", "text/html;charset=utf-8")
-            or not body.lstrip().lower().startswith((b"<!doctype html", b"<html"))
-            or not stock_entry
-            or not entry_csp_ok
-            or headers.get("x-content-type-options") != ["nosniff"]
-            or cache != ["no-cache"]
-        ):
-            native._refuse()
-    elif mime != "application/json":
-        native._refuse()
-    return stock_entry
-
-
-_PROJECT_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
-_VCS = re.compile(r"[a-z][a-z0-9._-]{0,31}")
-
-
-def _project_path(value, project_id, directory):
-    # Native's global-project sentinel is metadata, not authority to browse /.
-    return type(value) is str and (
-        value == directory or (project_id == "global" and value == "/")
-    )
-
-
-def _checked_startup_metadata(raw, scope, path, *, max_body=None):
-    if path == b"/api/info":
-        _identity(raw, scope)
-        return
-    owner = scope.owner
-    directory = owner.owner.box.container_project(owner.pinned_data())
-    limit = max_body if max_body is not None else ingress.STOCK_STARTUP_READS[path]
-    # The common stock envelope already checks status, length and MIME.
-    _, _, body = native._reply(raw, max_body=limit)
-    value = native.named_native_json(body)
-    if path == b"/api/location":
-        if (
-            type(value) is not dict
-            or value.keys() != {"directory", "project"}
-            or value["directory"] != directory
-            or type(project := value["project"]) is not dict
-            or project.keys() != {"directory", "canonical", "id"}
-            or type(ident := project["id"]) is not str
-            or _PROJECT_ID.fullmatch(ident) is None
-            or not _project_path(project["directory"], ident, directory)
-            or not _project_path(project["canonical"], ident, directory)
-        ):
-            native._refuse()
-        return
-    if owners._is_attached(owner) and path == b"/api/project":
-        if type(value) is not list or len(value) > 256:
-            native._refuse()
-        for row in value:
-            if (
-                type(row) is not dict
-                or type(ident := row.get("id")) is not str
-                or _PROJECT_ID.fullmatch(ident) is None
-            ):
-                native._refuse()
-        return
-    if path != b"/api/project" or type(value) is not list or len(value) > 16:
-        native._refuse()
-    seen = set()
-    required = {"id", "canonical", "sandboxes", "time"}
-    for row in value:
-        if (
-            type(row) is not dict
-            or not required
-            <= row.keys()
-            <= required | {"name", "vcs", "icon", "commands"}
-            or type(ident := row["id"]) is not str
-            or _PROJECT_ID.fullmatch(ident) is None
-            or ident in seen
-            or not _project_path(row["canonical"], ident, directory)
-            or row["sandboxes"] != []
-            or type(times := row["time"]) is not dict
-            or not {"created", "updated", "active"} <= times.keys()
-            or times.keys() - {"created", "updated", "active", "archived"}
-            or any(
-                type(t) is not int or not 0 <= t <= 2**53 - 1 for t in times.values()
-            )
-            or (
-                "name" in row
-                and (
-                    type(row["name"]) is not str
-                    or len(row["name"]) > 256
-                    or not row["name"].isprintable()
-                )
-            )
-            or (
-                "vcs" in row
-                and (type(row["vcs"]) is not str or _VCS.fullmatch(row["vcs"]) is None)
-            )
-            or (
-                "icon" in row
-                and not _project_options(
-                    row["icon"], {"url", "override", "color"}, 4096
-                )
-            )
-            or (
-                "commands" in row
-                and not _project_options(row["commands"], {"start"}, 4096)
-            )
-        ):
-            native._refuse()
-        seen.add(ident)
 
 
 def _checked_selected(fetch, site, profile, project=None):
     limit = profile.reads[profile.detail].max_body
     raw = fetch(profile.detail.decode("ascii"), max_body=limit)
-    _checked_stock_reply(raw, site, html=False, session_limit=limit)
+    _checked_detail_reply(raw, site, limit)
     return session_view.check_detail(raw, profile, project)
 
 
@@ -530,11 +254,7 @@ class OriginalPairTransport:
         self._before_mount_enabled = False
         self._return_cookie_digest = None
         self._native_token = None
-        self._stock_mount = False
-        self._stock_events = False
         self._selected = self._selected_project = None
-        self._stock_cookie_digest = None
-        self._asset_cookie_digest = None
         self._reserve_ttl = 30
 
     @property
@@ -570,11 +290,7 @@ class OriginalPairTransport:
         document=None,
         native_return=False,
         before_mount=False,
-        stock_mount=False,
-        stock_events=False,
         stock_session=None,
-        stock_send=False,
-        stock_composer=False,
         manager_read=None,
         manager_status=False,
         manager_workspace_reads=False,
@@ -598,17 +314,14 @@ class OriginalPairTransport:
         only an approved read grant and its exact typed query, never native
         credentials or frame evidence. It must honor the worker-local guard
         and deadline before any read and before releasing any result.
-        For the internal stock-entry composition, ``manager_status`` binds the
-        built-in Status-only responder; ``manager_workspace_reads`` admits the
-        separately approvable Status, Logs, Storage and Measure capabilities.
+        ``manager_status`` binds the built-in Status-only responder;
+        ``manager_workspace_reads`` admits the separately approvable Status,
+        Logs, Storage and Measure capabilities.
         ``stock_session`` is an explicit foreground-selected root ID, not an
         input sourced from the browser, a recent-session row, or native events.
-        ``stock_send`` explicitly enables the bounded stock text prompt on it.
-        ``stock_composer`` enables its projected catalogs and two checked setters.
-        ``read_only_chat`` requires the host-reviewed document for transcripts,
-        without setters. ``send_only_chat`` requires an attached owner and adds
-        Chat's text Send. Studio passes neither with ``stock_mount``, so those
-        modes serve no native page, asset or API route.
+        ``read_only_chat`` requires the host-reviewed document for transcripts.
+        ``send_only_chat`` requires an attached owner and adds Chat's text Send.
+        The native role serves the linking page only, no native OpenCode route.
         ``workspace_only`` combines that lane with separate manager proposals.
         No option starts the listeners.
         ``manager_page`` selects the fixed manager and pre-native documents and
@@ -623,17 +336,10 @@ class OriginalPairTransport:
             or (document is not None and not callable(document))
             or type(native_return) is not bool
             or type(before_mount) is not bool
-            or type(stock_mount) is not bool
-            or type(stock_events) is not bool
-            or (stock_events and not stock_mount)
             or (
                 stock_session is not None
-                and (
-                    not (stock_events or (chat and (auto_panels or not stock_mount)))
-                    or not session_view.valid_session(stock_session)
-                )
+                and (not chat or not session_view.valid_session(stock_session))
             )
-            or type(stock_send) is not bool
             or type(chat) is not bool
             or type(read_only_chat) is not bool
             or type(send_only_chat) is not bool
@@ -641,7 +347,7 @@ class OriginalPairTransport:
             or type(manager_terminal) is not bool
             or type(auto_panels) is not bool
             or type(single_lifetime_terminal) is not bool
-            or (auto_panels and (not attached or not before_mount or stock_mount))
+            or (auto_panels and (not attached or not before_mount))
             or (not single_lifetime_terminal and not attached)
             or (grant_seconds is not None and not attached)
             or (
@@ -685,9 +391,7 @@ class OriginalPairTransport:
                     or read_only_chat
                     or auto_panels
                     or not chat
-                    or stock_send is not stock_mount
                     or not manager_workspace_reads
-                    or stock_composer
                     or manager_settings
                 )
             )
@@ -697,8 +401,6 @@ class OriginalPairTransport:
                     not chat
                     or auto_panels
                     or not manager_workspace_reads
-                    or stock_send
-                    or stock_composer
                     or manager_settings
                 )
             )
@@ -708,20 +410,16 @@ class OriginalPairTransport:
                     attached
                     and manager_page
                     and before_mount
-                    and (stock_mount or auto_panels or read_only_chat or send_only_chat)
+                    and (auto_panels or read_only_chat or send_only_chat)
                     and stock_session is not None
                 )
             )
-            or (stock_send and stock_session is None)
-            or type(stock_composer) is not bool
-            or (stock_composer and stock_session is None)
             or type(manager_status) is not bool
             or type(manager_workspace_reads) is not bool
             or (manager_status and manager_workspace_reads)
             or type(manager_page) is not bool
             or type(manager_settings) is not bool
             or (manager_settings and not (manager_status or manager_workspace_reads))
-            or (stock_mount and not before_mount)
             or (
                 (manager_status or manager_workspace_reads)
                 and (not before_mount or manager_read is not None)
@@ -750,8 +448,6 @@ class OriginalPairTransport:
         self._document_enabled = document is not None or manager_page
         self._return_enabled = native_return
         self._before_mount_enabled = before_mount
-        self._stock_mount = stock_mount
-        self._stock_events = stock_events
         if stock_session is not None:
             self._selected = session_view.selected_session(
                 self._pair.native.origin,
@@ -777,12 +473,8 @@ class OriginalPairTransport:
             _observe_return=(
                 self._observe_native_return if native_return or before_mount else None
             ),
-            _observe_events=self._stream_stock_events if stock_events else None,
             _match_mount_cookie=self._matches_issued_cookie if before_mount else None,
-            _stock_mount=stock_mount,
             _stock_session=self._selected,
-            _stock_send=stock_send,
-            _stock_composer=stock_composer,
             _manager_read=manager_read,
             _manager_status=manager_status,
             _manager_workspace_reads=manager_workspace_reads,
@@ -1009,26 +701,16 @@ class OriginalPairTransport:
 
     def _observe_native_return(self, attempt, cookie, *, deadline, current):
         """Check the presented credential on the exact native request worker."""
-        if type(attempt) is possession._StockComposerAttempt:
-            return self._composer_stock(
-                attempt, cookie, deadline=deadline, current=current
-            )
-        if type(attempt) is possession._StockSendAttempt:
-            return self._send_stock(attempt, cookie, deadline=deadline, current=current)
         state = self._state
         expected_type = (
             possession._BeforeMountAttempt
             if self._before_mount_enabled
             else possession._NativeReturn
         )
-        asset_read = type(attempt) is possession._StockAssetAttempt
-        startup_read = type(attempt) is possession._StockReadAttempt
-        session_read = type(attempt) is possession._StockSessionAttempt
-        stock_read = self._stock_mount and (asset_read or startup_read or session_read)
         if (
             state is None
             or not (self._return_enabled or self._before_mount_enabled)
-            or (type(attempt) is not expected_type and not stock_read)
+            or type(attempt) is not expected_type
             or type(cookie) is not str
             or not cookie.isascii()
         ):
@@ -1041,93 +723,27 @@ class OriginalPairTransport:
         with state._lock:
             if (
                 not state._live()
-                or not state._return_current(attempt)
+                or state._native_return is not attempt
                 or self._paired_for(attempt.response) is not attempt.pairing
                 or not cheap()
             ):
                 native._refuse()
-            if stock_read:
-                if asset_read:
-                    if (
-                        ingress._stock_asset_spec(
-                            attempt.path,
-                            attempt.profile,
-                            version=self._owner.identity.version,
-                        )
-                        is None
-                        or state._assets_used.get(attempt.path, 0)
-                        >= possession._ASSET_USES
-                    ):
-                        native._refuse()
-                    digest = self._asset_cookie_digest
-                elif session_read:
-                    rule = attempt.profile.reads.get(attempt.path)
-                    if (
-                        rule is None
-                        or state._session_reads_used.get(attempt.path, 0) >= rule.uses
-                    ):
-                        native._refuse()
-                    digest = self._stock_cookie_digest
-                else:
-                    if (
-                        attempt.path not in ingress.STOCK_STARTUP_READS
-                        or attempt.path in state._stock_reads_used
-                    ):
-                        native._refuse()
-                    digest = self._stock_cookie_digest
-                matches = (
-                    state._stock_entry is attempt.entry
-                    and digest is not None
-                    and hmac.compare_digest(
-                        digest, sha256(cookie.encode("ascii")).digest()
-                    )
-                )
-            elif (
-                type(attempt) is possession._BeforeMountAttempt
-                and attempt.original is not None
-            ):
-                # The lazy stock mount belongs to the already proved Chat
-                # document. It presents the same original native cookie,
-                # not another redemption or before-mount grant.
-                matches = (
-                    state._chat is attempt.original
-                    and attempt.original.proof.profile is self._selected
-                    and attempt.original.proof.project == self._selected_project
-                    and hmac.compare_digest(attempt.original.proof.cookie, cookie)
-                )
-            else:
-                matches = self._matches_issued_cookie(
-                    attempt.response, attempt.pairing, cookie
-                )
-                self._return_cookie_digest = None
+            matches = self._matches_issued_cookie(
+                attempt.response, attempt.pairing, cookie
+            )
+            self._return_cookie_digest = None
             if not matches:
                 native._refuse()
-            if asset_read:
-                state._assets_used[attempt.path] = (
-                    state._assets_used.get(attempt.path, 0) + 1
-                )
-            elif session_read:
-                state._session_reads_used[attempt.path] = (
-                    state._session_reads_used.get(attempt.path, 0) + 1
-                )
-            elif startup_read:
-                state._stock_reads_used.add(attempt.path)
 
         def checked(limit):
             return monotonic() < limit and cheap() and current() is True and cheap()
 
         scope = self._relay_scope(self._listening._scope)
 
-        def fetch(path, *, max_body=native._MAX_BODY, accept=None):
+        def fetch(path, *, max_body=native._MAX_BODY):
             return self._exchange(
                 scope,
-                _wire(
-                    site,
-                    "GET",
-                    path,
-                    **_upstream_cred(self, cookie),
-                    accept=accept,
-                ),
+                _wire(site, "GET", path, **_upstream_cred(self, cookie)),
                 deadline,
                 cheap,
                 checked,
@@ -1136,74 +752,7 @@ class OriginalPairTransport:
                 reply_limit=native._MAX_HEAD + 4 + max_body,
             )
 
-        def checked_output(raw, *, assets_linked=False, session_project=None):
-            if any(
-                value.encode("ascii") in raw
-                for value in _hidden_credentials(self, cookie)
-            ):
-                native._refuse()
-            return possession._StockReply(
-                attempt,
-                raw,
-                assets_linked=assets_linked,
-                session_project=session_project,
-            )
-
-        if asset_read:
-            path = attempt.path
-            ver = scope.identity.version
-            size, _ = ingress._stock_asset_spec(path, attempt.profile, version=ver)
-            raw = fetch(
-                path.decode("ascii"),
-                max_body=size + _STOCK_ASSET_CHUNK_OVERHEAD,
-                accept=_ASSET_MIME[compat.stock_asset_suffix(path)][0],
-            )
-            try:
-                _checked_stock_reply(
-                    raw,
-                    site,
-                    html=False,
-                    asset=path,
-                    selected=attempt.profile,
-                    version=ver,
-                )
-            except Exception:
-                with state._lock:
-                    state._assets_used[path] = possession._ASSET_USES
-                raise
-            return checked_output(raw)
-
-        if startup_read:
-            path = attempt.path
-            if path != b"/api/info":
-                _identity(fetch("/api/info"), scope)
-            raw = fetch(
-                path.decode("ascii"), max_body=ingress.STOCK_STARTUP_READS[path]
-            )
-            _checked_stock_reply(raw, site, html=False, request_path=path)
-            _checked_startup_metadata(raw, scope, path)
-            return checked_output(raw)
-        if session_read:
-            profile, path = attempt.profile, attempt.path
-            rule = profile.reads[path]
-
-            check_root = rule.kind in {"active", "children", "messages", "inbox"}
-            _identity(fetch("/api/info"), scope)
-            if check_root:
-                _checked_selected(fetch, site, profile, attempt.project)
-            raw = fetch(path.decode("ascii"), max_body=rule.max_body)
-            _checked_stock_reply(
-                raw, site, html=False, request_path=path, session_limit=rule.max_body
-            )
-            if rule.kind == "project":
-                _checked_startup_metadata(raw, scope, path, max_body=rule.max_body)
-            else:
-                session_view.check_read(raw, profile, path, attempt.project)
-            if check_root:
-                _checked_selected(fetch, site, profile, attempt.project)
-            return checked_output(raw)
-        raw = fetch("/api/info")
-        _identity(raw, scope)
+        _identity(fetch("/api/info"), scope)
         if type(attempt) is possession._BeforeMountAttempt and attempt.chat:
             profile = state._selected_session
             if (
@@ -1215,31 +764,6 @@ class OriginalPairTransport:
                 native._refuse()
             project = _checked_selected(fetch, site, profile, self._selected_project)
             return possession._ChatProof(attempt, profile, project, cookie)
-        if self._stock_mount:
-            profile = state._selected_session
-            project = None
-            if profile is not None:
-                if profile is not self._selected or self._selected_project is None:
-                    native._refuse()
-                project = _checked_selected(
-                    fetch, site, profile, self._selected_project
-                )
-            mount = "/" if profile is None else profile.mount.decode("ascii")
-            ver = scope.identity.version
-            limit = compat.MAX_DYNAMIC_ENTRY_WIRE_BYTES
-            raw = fetch(mount, max_body=limit, accept="text/html")
-            pinned_entry = _checked_stock_reply(
-                raw, site, html=True, selected=profile, version=ver
-            )
-            if profile is not None and not pinned_entry:
-                native._refuse()
-            result = checked_output(
-                raw, assets_linked=pinned_entry, session_project=project
-            )
-            self._stock_cookie_digest = sha256(cookie.encode("ascii")).digest()
-            if pinned_entry:
-                self._asset_cookie_digest = self._stock_cookie_digest
-            return result
         return attempt
 
     def _check_send_lane(self, scope):
@@ -1837,369 +1361,6 @@ class OriginalPairTransport:
             if not retired:
                 native._refuse()
 
-    def _send_stock(self, attempt, cookie, *, deadline, current):
-        state = self._state
-        coordinator, use, site = self._native_worker(attempt.exchange)
-        scope = self._relay_scope(self._listening._scope)
-
-        def cheap():
-            return coordinator._worker_current(site, use)
-
-        def checked(limit):
-            return monotonic() < limit and cheap() and current() is True and cheap()
-
-        with state._lock:
-            digest = self._stock_cookie_digest
-            if (
-                not compat.is_supported_studio_version(scope.identity.version)
-                or not state._live()
-                or not state._return_current(attempt)
-                or state._stock_entry is not attempt.entry
-                or self._paired_for(attempt.response) is not attempt.pairing
-                or attempt.path != send.target(attempt.profile)
-                or type(cookie) is not str
-                or not cookie.isascii()
-                or digest is None
-                or not hmac.compare_digest(
-                    digest, sha256(cookie.encode("ascii")).digest()
-                )
-                or not cheap()
-            ):
-                native._refuse()
-            gate = state._send_gate
-            prompt = attempt.prompt
-            if attempt.blocked:
-                return possession._StockReply(attempt, send.REFUSED)
-            if state._composer_gate is not None and state._composer_gate.uncertain:
-                return possession._StockReply(attempt, composer.SEND_BLOCKED)
-            if _carries_credential(
-                prompt.raw.decode("utf-8"), _hidden_credentials(self, cookie)
-            ):
-                return possession._StockReply(attempt, send.CREDENTIAL)
-            if (conflict := gate.claim(prompt.ident)) is not None:
-                return possession._StockReply(attempt, conflict)
-
-        def exchange_one(wire, limit, dispatched=None):
-            return self._exchange(
-                scope,
-                wire,
-                deadline,
-                cheap,
-                checked,
-                workers=coordinator._workers,
-                use=use,
-                reply_limit=native._MAX_HEAD + 4 + limit,
-                dispatched=dispatched,
-            )
-
-        started = False
-
-        def mark_dispatch():
-            nonlocal started
-            with state._lock:
-                if gate.active is not attempt or gate.dispatched is not None:
-                    native._refuse()
-                gate.dispatched = attempt
-            started = True
-
-        def send_prompt():
-            return exchange_one(
-                send.request(
-                    site,
-                    attempt.profile,
-                    cookie,
-                    prompt,
-                    **_token_auth_option(self),
-                ),
-                send.MAX_REPLY,
-                mark_dispatch,
-            )
-
-        try:
-            self._check_send_lane(scope)
-            _identity(
-                exchange_one(
-                    _wire(
-                        site,
-                        "GET",
-                        "/api/info",
-                        **_upstream_cred(self, cookie),
-                    ),
-                    native._MAX_BODY,
-                ),
-                scope,
-            )
-            profile = attempt.profile
-            limit = profile.reads[profile.detail].max_body
-            detail = exchange_one(
-                _wire(
-                    site,
-                    "GET",
-                    profile.detail.decode("ascii"),
-                    **_upstream_cred(self, cookie),
-                ),
-                limit,
-            )
-            _checked_stock_reply(detail, site, html=False, session_limit=limit)
-            session_view.check_detail(detail, profile, attempt.project)
-            _, _, body = native._reply(detail, max_body=limit)
-            send.check_target(native.named_native_json(body)["data"], prompt)
-            raw = send_prompt()
-            _checked_stock_reply(raw, site, html=False, session_limit=send.MAX_REPLY)
-            send.check_ack(raw, profile.session, prompt)
-            if any(
-                value.encode("ascii") in raw
-                for value in _hidden_credentials(self, cookie)
-            ):
-                native._refuse()
-            return possession._StockReply(attempt, raw)
-        except Exception:
-            # Only a checked acknowledgement and exact worker retirement can
-            # mean accepted. Any failure after queueing can be a delivered
-            # mutation, even when the browser received no response at all.
-            if started:
-                with state._lock:
-                    gate.unconfirmed = True
-            return possession._StockReply(
-                attempt, send.UNCONFIRMED if started else send.REFUSED
-            )
-
-    def _composer_stock(self, attempt, cookie, *, deadline, current):
-        state = self._state
-        coordinator, use, site = self._native_worker(attempt.exchange)
-        scope = self._relay_scope(self._listening._scope)
-        profile, kind, choice = attempt.profile, attempt.kind, attempt.choice
-
-        def cheap():
-            return coordinator._worker_current(site, use)
-
-        def checked(limit):
-            return monotonic() < limit and cheap() and current() is True and cheap()
-
-        with state._lock:
-            digest = self._stock_cookie_digest
-            if (
-                not compat.is_supported_studio_version(scope.identity.version)
-                or not state._live()
-                or not state._return_current(attempt)
-                or state._stock_entry is not attempt.entry
-                or self._paired_for(attempt.response) is not attempt.pairing
-                or attempt.path
-                != composer.target(profile, kind, mutation=choice is not None)
-                or type(cookie) is not str
-                or not cookie.isascii()
-                or digest is None
-                or not hmac.compare_digest(
-                    digest, sha256(cookie.encode("ascii")).digest()
-                )
-                or not cheap()
-            ):
-                native._refuse()
-            gate = state._composer_gate
-            if gate is None:
-                native._refuse()
-            if choice is None:
-                uses = gate.used.get(kind, 0)
-                if uses >= composer.READ_USES:
-                    native._refuse()
-                gate.used[kind] = uses + 1
-            else:
-                if gate.uncertain:
-                    return possession._StockReply(attempt, composer.UNCONFIRMED)
-                if gate.writes >= composer.CHOICE_USES or (
-                    state._send_gate is not None and state._send_gate.unconfirmed
-                ):
-                    return possession._StockReply(attempt, composer.REFUSED)
-                gate.writes += 1
-
-        def exchange_one(wire, limit, dispatched=None):
-            return self._exchange(
-                scope,
-                wire,
-                deadline,
-                cheap,
-                checked,
-                workers=coordinator._workers,
-                use=use,
-                reply_limit=native._MAX_HEAD + 4 + limit,
-                dispatched=dispatched,
-            )
-
-        def get(path, limit=native._MAX_BODY):
-            return exchange_one(
-                _wire(
-                    site,
-                    "GET",
-                    path,
-                    **_upstream_cred(self, cookie),
-                ),
-                limit,
-            )
-
-        def get_catalog(catalog_kind):
-            path = composer.target(profile, catalog_kind)
-            limit = composer.LIMITS[catalog_kind]
-            raw = get(path.decode("ascii"), limit)
-            _checked_stock_reply(
-                raw, site, html=False, request_path=path, session_limit=limit
-            )
-            return composer.catalog(raw, profile, catalog_kind)
-
-        def get_detail():
-            limit = profile.reads[profile.detail].max_body
-            raw = get(profile.detail.decode("ascii"), limit)
-            _checked_stock_reply(raw, site, html=False, session_limit=limit)
-            session_view.check_detail(raw, profile, attempt.project)
-            _, _, body = native._reply(raw, max_body=limit)
-            detail = native.named_native_json(body)["data"]
-            if "revert" in detail:
-                native._refuse()
-            return detail
-
-        started = False
-
-        def mark_dispatch():
-            nonlocal started
-            started = True
-
-        try:
-            _identity(get("/api/info"), scope)
-            catalog = get_catalog(kind)
-            if choice is not None:
-                providers = get_catalog("provider") if kind == "model" else None
-                if not composer.advertises(choice, catalog, providers):
-                    native._refuse()
-                detail = get_detail()
-                if state._chat_requires_read_grant:
-                    # Restricted Studio has no setters. The stock app asks for
-                    # its model before Send, so answer only when nothing changes.
-                    if not composer.already_selected(choice, detail):
-                        native._refuse()
-                    raw = composer.UNCHANGED
-                else:
-                    raw = exchange_one(
-                        composer.request(
-                            site,
-                            profile,
-                            cookie,
-                            choice,
-                            **_token_auth_option(self),
-                        ),
-                        0,
-                        mark_dispatch,
-                    )
-                    composer.check_ack(raw, site)
-                    if get_detail().get(kind) != choice.value:
-                        native._refuse()
-            else:
-                raw = composer.catalog_reply(catalog)
-            if any(
-                value.encode("ascii") in raw
-                for value in _hidden_credentials(self, cookie)
-            ):
-                native._refuse()
-            return possession._StockReply(attempt, raw)
-        except Exception:
-            if choice is None:
-                native._refuse()
-            if started:
-                with state._lock:
-                    gate.uncertain = True
-            return possession._StockReply(
-                attempt, composer.UNCONFIRMED if started else composer.REFUSED
-            )
-
-    def _stream_stock_events(
-        self, attempt, cookie, *, setup_deadline, deadline, alive, current, write
-    ):
-        state = self._state
-        if (
-            state is None
-            or not self._stock_events
-            or type(attempt) is not possession._StockEventAttempt
-            or attempt.path != b"/api/event"
-            or type(cookie) is not str
-            or not cookie.isascii()
-        ):
-            native._refuse()
-        coordinator, use, site = self._native_worker(attempt.exchange)
-        workers = coordinator._workers
-
-        with state._lock:
-            digest = self._stock_cookie_digest
-            if (
-                not state._live()
-                or not state._return_current(attempt)
-                or state._event_used
-                or state._stock_entry is not attempt.entry
-                or self._paired_for(attempt.response) is not attempt.pairing
-                or digest is None
-                or not hmac.compare_digest(
-                    digest, sha256(cookie.encode("ascii")).digest()
-                )
-                or not coordinator._worker_current(site, use)
-            ):
-                native._refuse()
-            state._event_used = True
-
-        scope = self._relay_scope(self._listening._scope)
-
-        def preflight(path, *, max_body=native._MAX_BODY):
-            return self._exchange(
-                scope,
-                _wire(site, "GET", path, **_upstream_cred(self, cookie)),
-                setup_deadline,
-                lambda: alive(setup_deadline),
-                current,
-                workers=workers,
-                use=use,
-                reply_limit=native._MAX_HEAD + 4 + max_body,
-            )
-
-        _identity(preflight("/api/info"), scope)
-
-        counted = _Counted()
-        activity = workers.admit(use, wake=counted.wake)
-        if activity is None:
-            native._refuse()
-
-        def streaming_alive(limit):
-            return not counted.cancelled.is_set() and alive(limit)
-
-        def streaming_current(limit):
-            return streaming_alive(limit) and current(limit) and streaming_alive(limit)
-
-        try:
-            peer = counted.process.start(
-                scope,
-                deadline=setup_deadline,
-                current=streaming_current,
-            )
-            events.pump(
-                peer,
-                _wire(
-                    site,
-                    "GET",
-                    "/api/event",
-                    accept="text/event-stream",
-                    **_upstream_cred(self, cookie),
-                ),
-                site.origin,
-                setup_deadline=setup_deadline,
-                deadline=deadline,
-                alive=streaming_alive,
-                current=streaming_current,
-                write=write,
-            )
-        finally:
-            retired = False
-            try:
-                retired = counted.process.retire() is True
-            finally:
-                retired = workers.complete(use, activity, confirmed=retired)
-            if not retired:
-                native._refuse()
-
     def _paired_for(self, response):
         """Only the earlier checked relay result, never browser liveness."""
         checked = self._checked_pairing
@@ -2224,7 +1385,6 @@ class OriginalPairTransport:
         workers=None,
         use=None,
         reply_limit=_REPLY_LIMIT,
-        dispatched=None,
     ):
         counted = _Counted()
         if workers is None:
@@ -2249,15 +1409,8 @@ class OriginalPairTransport:
             while not peer.ready:
                 peer.advance(milliseconds=min(25, int(left() * 1000)))
 
-            def send():
-                if not current(deadline):
-                    native._refuse()
-                if dispatched is not None:
-                    dispatched()
-                if not peer.send(request):
-                    native._refuse()
-
-            send()
+            if not current(deadline) or not peer.send(request):
+                native._refuse()
             reply = bytearray()
             while True:
                 left()

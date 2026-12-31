@@ -202,10 +202,6 @@ class PairedSessionPaginationTests(unittest.TestCase):
             current_after_phase=lambda *_: True,
             _write_pair_reply=None,
             _write_mount_reply=None,
-            _write_stock_reply=None,
-            _event_alive=None,
-            _event_current=None,
-            _write_event=None,
             _write_read_nonce=lambda _, nonce, __: replies.append(nonce) is None,
             _write_read_result=lambda _, __, data, ___: (
                 replies.append(json.loads(data)) is None

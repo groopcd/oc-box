@@ -455,11 +455,6 @@ def main():
                         require(st == 204, f"document proof -> {st}")
 
                         # The native launch cookie still cannot open the stock view.
-                        snapshot = state_obj._snapshot
-                        require(
-                            not snapshot.stock_mount,
-                            "Live Studio enabled stock mounting.",
-                        )
                         for path in (
                             "/oc-box/studio/original-frame",
                             "/oc-box/studio/original-bootstrap.mjs",

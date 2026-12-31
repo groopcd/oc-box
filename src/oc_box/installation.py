@@ -226,8 +226,6 @@ STUDIO_RUNTIME_FILES = (
     "web_manager_native_pair.py",
     "web_manager_native_events.py",
     "web_manager_stock_session.py",
-    "web_manager_stock_send.py",
-    "web_manager_stock_composer.py",
     "web_manager_reads.py",
     "web_manager_read_panels.mjs",
     "web_manager_logs_copy.mjs",

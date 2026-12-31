@@ -66,7 +66,6 @@ class AbsentRouteTests(unittest.TestCase):
             manager_settings=True,
             chat=True,
             live_attach_chat=True,
-            session_ready=True,
             terminal_enabled=True,
         )
 
@@ -76,9 +75,9 @@ class AbsentRouteTests(unittest.TestCase):
         ]
         # The same request shape reaches a route that Studio does offer.
         self.assertIs(
-            self.parse(
-                ports.Role.MANAGER, ingress.SESSION_ACTION_PROPOSE_PATH, fields
-            )[0],
+            self.parse(ports.Role.MANAGER, ingress.SESSION_ACTION_PROPOSE_PATH, fields)[
+                0
+            ],
             operation,
         )
         for path in self.ABSENT:
@@ -182,36 +181,31 @@ class IngressTests(GuestOwnerFixture, unittest.TestCase):
             b"opencode:rune-" + _WORD
         )
 
-        def parse(site, method, path, *, headers=(authorization,)):
+        def parse(site, method, path, *, headers):
             request = wire(site, method, path, headers=headers)
-            return ingress._head(
-                request.partition(b"\r\n\r\n")[0],
-                site,
-                stock_version="2.6.1",
-                selected=profile,
-                deferred_mount=True,
-                chat=True,
-            )
+            return ingress._head(request.partition(b"\r\n\r\n")[0], site, chat=True)
 
-        for site, verb, path in (
-            (manager, b"GET", ingress.MANAGER_PATH),
-            (native_site, b"GET", profile.detail),
-            (native_site, b"GET", b"/api/session/ses_foreign"),
-            (native_site, b"GET", b"/boot.js?v=abcd"),
-            (native_site, b"POST", b"/?session=ses_fixture"),
+        for site, path, operation in (
+            (manager, ingress.MANAGER_PATH, ingress.Operation.MANAGER_DOCUMENT),
+            (native_site, ingress.NATIVE_PATH, ingress.Operation.NATIVE_DOCUMENT),
         ):
-            with self.subTest(role=site.role, method=verb, path=path):
+            with self.subTest(role=site.role):
+                self.assertIs(parse(site, b"GET", path, headers=())[0], operation)
                 with self.assertRaises(ingress.IngressError):
-                    parse(site, verb, path)
+                    parse(site, b"GET", path, headers=(authorization,))
         cookie = b"Cookie: opencode_session_13457=" + b"r" * 10 + b"." + b"s" * 43
-        self.assertIs(
-            parse(native_site, b"GET", profile.detail, headers=(cookie,))[0],
-            ingress.Operation.STOCK_SESSION,
-        )
-        with self.assertRaises(ingress.IngressError):
-            parse(native_site, b"GET", profile.detail, headers=(authorization, cookie))
+        for headers in ((authorization,), (cookie,), (authorization, cookie)):
+            for verb, path in (
+                (b"GET", profile.detail),
+                (b"GET", b"/api/session/ses_foreign"),
+                (b"GET", b"/boot.js?v=abcd"),
+                (b"POST", b"/?session=ses_fixture"),
+            ):
+                with self.subTest(method=verb, path=path, headers=headers):
+                    with self.assertRaises(ingress.IngressError):
+                        parse(native_site, verb, path, headers=headers)
 
-    def test_selected_send_only_frames_both_sends_and_only_its_model_prelude(self):
+    def test_send_only_pages_frame_chat_and_no_native_route(self):
         manager = SimpleNamespace(
             role=ports.Role.MANAGER,
             origin="http://manager." + "a" * 32 + ".localhost:13456",
@@ -362,69 +356,32 @@ class IngressTests(GuestOwnerFixture, unittest.TestCase):
             manager, b"POST", ingress.READ_CHALLENGE_PREFIX + b"approval", **send_only
         )
         self.assertIs(operation, ingress.Operation.APPROVAL_CHALLENGE)
-        stock = dict(selected=selected, composer_enabled=True, send_enabled=True)
-        operation, *_ = frame(
-            original,
-            b"POST",
-            ingress.stock_send.target(selected),
-            body=b"{}",
-            content_type=b"application/json",
-            **send_only,
-            **stock,
-        )
-        self.assertIs(operation, ingress.Operation.STOCK_SEND)
-        for kind in ("provider", "model", "agent"):
-            operation, *_ = frame(
-                original,
-                b"GET",
-                ingress.composer.target(selected, kind),
-                **send_only,
-                **stock,
-            )
-            self.assertIs(operation, ingress.Operation.STOCK_COMPOSER)
-        mount_body = b"challenge=" + _WORD + b"&proof=" + _WORD
-        operation, phases, *_ = frame(
-            original, b"POST", selected.mount, body=mount_body, **send_only, **stock
-        )
-        self.assertIs(operation, ingress.Operation.ORIGINAL_MOUNT)
-        self.assertEqual(phases, (ingress.Phase.DOCUMENT_PROVED,))
+        root = b"/api/session/" + selected.session.encode()
         body = b'{"model":{"id":"fixture","providerID":"test"}}'
-        model = ingress.composer.target(selected, "model", mutation=True)
-        operation, phases, _, size, *_ = frame(
-            original,
-            b"POST",
-            model,
-            body=body,
-            content_type=b"application/json",
-            **send_only,
-            **stock,
-        )
-        self.assertIs(operation, ingress.Operation.STOCK_CHOICE)
-        self.assertEqual(phases, (ingress.Phase.DOCUMENT_PROVED,))
-        self.assertEqual(size, len(body))
-        for site, path, mode in (
-            (original, model, {"read_only_chat": True}),
-            (original, b"/api/session/ses_foreign/model", send_only),
-            (
-                original,
-                ingress.composer.target(selected, "agent", mutation=True),
-                send_only,
-            ),
-            (manager, model, send_only),
+        mount = b"challenge=" + _WORD + b"&proof=" + _WORD
+        for method, path, request in (
+            (b"POST", root + b"/prompt", body),
+            (b"POST", root + b"/model", body),
+            (b"POST", root + b"/agent", body),
+            (b"POST", selected.mount, mount),
+            (b"POST", b"/", mount),
+            (b"GET", b"/api/agent", b""),
+            (b"GET", b"/api/experimental/session/ses_fixture/terminal", b""),
         ):
-            with (
-                self.subTest(role=site.role, path=path, mode=mode),
-                self.assertRaises(ingress.IngressError),
-            ):
-                frame(
-                    site,
-                    b"POST",
-                    path,
-                    body=body,
-                    content_type=b"application/json",
-                    **mode,
-                    **stock,
-                )
+            for site in (manager, original):
+                for mode in (send_only, {"read_only_chat": True}, {"chat": True}):
+                    with (
+                        self.subTest(role=site.role, path=path, mode=mode),
+                        self.assertRaises(ingress.IngressError),
+                    ):
+                        frame(
+                            site,
+                            method,
+                            path,
+                            body=request,
+                            content_type=b"application/json" if request else None,
+                            **mode,
+                        )
         for path, body, expected in (
             (
                 ingress.SETTINGS_CHALLENGE_PATH,
@@ -468,30 +425,7 @@ class IngressTests(GuestOwnerFixture, unittest.TestCase):
                         manager_settings=True,
                         workspace_only=True,
                         **send_only,
-                        **stock,
                     )
-        with self.assertRaises(ingress.IngressError):
-            frame(
-                original,
-                b"POST",
-                ingress.composer.target(selected, "agent", mutation=True),
-                body=body,
-                content_type=b"application/json",
-                manager_settings=True,
-                workspace_only=True,
-                **send_only,
-                **stock,
-            )
-        with self.assertRaises(ingress.IngressError):
-            frame(
-                original,
-                b"GET",
-                b"/api/experimental/session/"
-                + selected.session.encode()
-                + b"/terminal",
-                **send_only,
-                **stock,
-            )
 
     def run_pair(self, stack, phase, *, when_observed=None, native=True):
         proof = self.seal(stack)

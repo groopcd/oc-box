@@ -92,10 +92,6 @@ class Fixture:
             None,
             None,
             None,
-            None,
-            None,
-            None,
-            None,
             _tree_alive=self.tree_alive,
             _write_tree_result=lambda _, body, __: self.replies.append(body) is None,
         )

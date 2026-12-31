@@ -16,9 +16,6 @@ if __package__:
     from . import web_manager_ingress as ingress, web_manager_owner as owners
     from . import web_manager_reservations as ports, web_native_pair as native
     from . import web_manager_settings_proposals as settings_proposals
-    from . import web_manager_stock_composer as composer
-    from . import web_manager_stock_send as stock_send
-    from . import web_studio_compat as compat
     from .web_manager_stock_session import SelectedSession, valid_session
 else:
     import web_manager_document_reads as document_reads
@@ -26,10 +23,7 @@ else:
     import web_manager_owner as owners
     import web_manager_reservations as ports
     import web_manager_settings_proposals as settings_proposals
-    import web_manager_stock_composer as composer
-    import web_manager_stock_send as stock_send
     import web_native_pair as native
-    import web_studio_compat as compat
     from web_manager_stock_session import SelectedSession, valid_session
 
 
@@ -37,11 +31,8 @@ _TTL = 30
 # The paired application needs time for an independent host review and use of
 # the resulting five-minute grant. This is an absolute cap, not a renewal.
 _PROVED_TTL = _TTL + document_reads._REVIEW_SECONDS + document_reads._GRANT_SECONDS
-_ASSET_PARALLEL = 48
-_ASSET_USES = 4
 _DOCUMENT_SECONDS = 8
 _MOUNT_SECONDS = 8
-_STOCK_STARTUP_SECONDS = 60
 _MOUNT_DOMAIN = b"oc-box/studio-manager/before-mount/v1\0"
 _RESERVE_SECONDS = 20
 _SIZE = 32
@@ -50,7 +41,6 @@ _CHAT_ACTION = b"oc-box/studio-manager/chat-action/v1\0"
 _CHAT_REFRESH_READS = frozenset({1, 5, 6, 10, 12, 17, 19, 24})
 _CHAT_SESSION_READS = frozenset({1, 10, 12, 17, 19})
 _CHAT_SELECTION_ACTIONS = frozenset({4, 13, 14})
-_ORIGINAL_MOUNT = b"oc-box/studio-manager/original-mount/v1\0"
 
 
 def _nonce():
@@ -171,7 +161,6 @@ class _BeforeMountAttempt(_NativeReturn):
     """Spent opening challenge on the exact native confirmation worker."""
 
     chat: bool = False
-    original: "_ChatAdmission | None" = None
 
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
@@ -212,60 +201,12 @@ class _MountChallenge:
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
 class BeforeMountAssociation:
-    """Launch association before stock navigation; not live frame evidence."""
+    """Launch association at the frame's mount proof; not live frame evidence."""
 
     response: ResponseWitness
     pairing: _CheckedPairing
     exchange: object
     expires_at: float
-
-
-@dataclass(frozen=True, slots=True, eq=False, repr=False)
-class _StockReadAttempt(_NativeReturn):
-    entry: BeforeMountAssociation
-    path: bytes
-
-
-@dataclass(frozen=True, slots=True, eq=False, repr=False)
-class _StockAssetAttempt(_StockReadAttempt):
-    """One exact manifest path of the checked stock entry."""
-
-    profile: SelectedSession | None = None
-
-
-@dataclass(frozen=True, slots=True, eq=False, repr=False)
-class _StockEventAttempt(_StockReadAttempt):
-    """One exact native event worker for the checked stock entry."""
-
-
-@dataclass(frozen=True, slots=True, eq=False, repr=False)
-class _StockSendAttempt(_StockReadAttempt):
-    profile: SelectedSession
-    project: str
-    prompt: stock_send.Prompt
-    blocked: bool = False
-
-
-@dataclass(frozen=True, slots=True, eq=False, repr=False)
-class _StockComposerAttempt(_StockReadAttempt):
-    profile: SelectedSession
-    project: str
-    kind: str
-    choice: composer.Choice | None
-
-
-@dataclass(frozen=True, slots=True, eq=False, repr=False)
-class _StockSessionAttempt(_StockReadAttempt):
-    profile: SelectedSession
-    project: str
-
-
-@dataclass(frozen=True, slots=True, eq=False, repr=False)
-class _StockReply:
-    attempt: _NativeReturn
-    raw: bytes
-    assets_linked: bool = False
-    session_project: str | None = None
 
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
@@ -340,12 +281,8 @@ class _Possession:
         reserved,
         observe_pairing,
         observe_return,
-        observe_events,
         match_mount_cookie,
-        stock_mount,
         stock_session,
-        send_enabled,
-        composer_enabled,
         read_handler,
         manager_status,
         manager_workspace_reads,
@@ -373,8 +310,6 @@ class _Possession:
         self._chat_selection_epoch = 0
         self._chat_selection_pending = False
         self._chat_send_blocked = False
-        self._original_nonce = None
-        self._original_page = self._original_script = self._original_spent = False
         self.coordinator = coordinator
         self._listening = coordinator._listening
         now = monotonic()
@@ -386,50 +321,17 @@ class _Possession:
             else now + _PROVED_TTL
         )
         self._lock = Lock()
-        self._snapshot = ingress.PhaseSnapshot(self._listening, ingress.Phase.INVITED)
         self._invite, self._code = _nonce(), reserved.code
         self._announced = self._closed = False
         self._key = self._slot = self._commitment = self._binding = None
         self._enrollment = self._attempt = self._response = None
         self._observe_pairing = observe_pairing
         self._observe_return = observe_return
-        self._observe_events = observe_events
-        self._stock_event = None
-        self._event_used = False
         self._match_mount_cookie = match_mount_cookie
-        self._stock_mount = stock_mount
+        self._phase(ingress.Phase.INVITED)
         self._manager_page = manager_page
         self._frame_offered = self._frame_script_offered = False
         self._selected_session = stock_session
-        self._session_ready = False
-        self._send_gate = stock_send.Gate() if send_enabled else None
-        self._composer_gate = (
-            composer.Gate()
-            if composer_enabled or self._chat_requires_read_grant
-            else None
-        )
-        self._session_project = None
-        self._session_attempts = {}
-        self._session_reads_used = {}
-        self._stock_entry = None
-        self._stock_read_attempts = {}
-        self._stock_reads_used = set()
-        self._stock_assets = False
-        owner_version = getattr(owner, "version", None)
-        if not compat.is_supported_studio_version(owner_version):
-            owner_data = getattr(owner, "data", None)
-            owner_version = (
-                owner_data.get("opencode_version")
-                if isinstance(owner_data, dict)
-                else None
-            )
-        self._stock_version = (
-            owner_version
-            if compat.is_supported_studio_version(owner_version)
-            else compat.PINNED_241_VERSION
-        )
-        self._asset_attempts = {}
-        self._assets_used = {}
         self._mount = self._mount_deadline = self._mount_receipt = None
         self._mount_offered = False
         self._native_used = False
@@ -455,8 +357,6 @@ class _Possession:
             else None
         )
         self._terminal_broker = None
-        if self._selected_session is not None:
-            self._phase(ingress.Phase.INVITED)
 
     def _phase(self, phase):
         self._snapshot = ingress.PhaseSnapshot(
@@ -465,15 +365,6 @@ class _Possession:
             native_return=self._observe_return is not None
             and self._match_mount_cookie is None,
             before_mount=self._match_mount_cookie is not None,
-            stock_mount=self._stock_mount,
-            stock_assets=self._stock_assets,
-            stock_events=self._observe_events is not None,
-            selected_session=self._selected_session,
-            session_ready=self._session_ready,
-            stock_send=self._send_gate is not None,
-            stock_composer=self._composer_gate is not None,
-            chat=self._chat_enabled,
-            stock_version=self._stock_version,
         )
 
     def _clear(self):
@@ -481,31 +372,12 @@ class _Possession:
         self._chat_key = self._chat_proof = self._chat = self._chat_active = None
         self._chat_read_active = {}
         self._chat_selection_pending = False
-        self._original_nonce = None
         self._phase(ingress.Phase.CLOSED)
         self._invite = self._code = self._key = self._slot = None
         self._commitment = self._binding = self._enrollment = None
         self._attempt = self._response = None
         self._native_return = self._native_observation = None
         self._mount = self._mount_deadline = self._mount_receipt = None
-        self._stock_entry = None
-        self._stock_event = None
-        self._session_ready = False
-        if self._send_gate is not None:
-            self._send_gate.active = None
-            self._send_gate.dispatched = None
-            self._send_gate.seen.clear()
-        if self._composer_gate is not None:
-            self._composer_gate.reading.clear()
-            self._composer_gate.choosing = None
-        self._session_project = None
-        self._session_attempts.clear()
-        self._session_reads_used.clear()
-        self._stock_assets = False
-        self._stock_read_attempts.clear()
-        self._stock_reads_used.clear()
-        self._asset_attempts.clear()
-        self._assets_used.clear()
         self._mount_offered = False
         self._document_key = self._document_slot = self._challenge = None
         self._read_key = None
@@ -525,9 +397,6 @@ class _Possession:
                 self._document_deadline is not None
                 and monotonic() >= self._document_deadline
             )
-            # The stock surface (including Send) shares the original document's
-            # grant from its one deferred mount through its last native request.
-            or (self._stock_entry is not None and not self._chat_reads_current())
         ):
             self._clear()
         return not self._closed
@@ -578,7 +447,7 @@ class _Possession:
             if (
                 not self._live()
                 or not self._announced
-                or not ingress._same_stock_phase(exchange.snapshot, self._snapshot, op)
+                or exchange.snapshot is not self._snapshot
                 or not exchange.local(request)
             ):
                 return None
@@ -595,8 +464,6 @@ class _Possession:
                 return BootstrapEvent(op, self._slot)
             if op is ingress.Operation.NATIVE_BOOTSTRAP:
                 return BootstrapEvent(op, None)
-            if op in ingress._ORIGINAL_OPERATIONS:
-                return self._apply_original(request)
             if op is ingress.Operation.ENROLL:
                 invite, key = request.fields
                 if not _matches(self._invite, invite) or not _value(key):
@@ -662,131 +529,6 @@ class _Possession:
                 return self._apply_document(request)
             if op in ingress._MOUNT_OPERATIONS:
                 return self._apply_mount(request)
-            if op is ingress.Operation.STOCK_ASSET:
-                entry, path = self._stock_entry, request.stock_path
-                profile = (
-                    self._selected_session
-                    if self._session_project is not None
-                    else None
-                )
-                if (
-                    not self._stock_assets
-                    or entry is None
-                    or ingress._stock_asset_spec(
-                        path, profile, version=self._stock_version
-                    )
-                    is None
-                    or self._assets_used.get(path, 0) >= _ASSET_USES
-                    or path in self._asset_attempts
-                    or len(self._asset_attempts) >= _ASSET_PARALLEL
-                    or not self._pairing_current()
-                ):
-                    return None
-                attempt = _StockAssetAttempt(
-                    self._response,
-                    self._pairing,
-                    exchange.identity,
-                    entry,
-                    path,
-                    profile,
-                )
-                self._asset_attempts[path] = attempt
-                return attempt
-            if op is ingress.Operation.STOCK_READ:
-                entry, path = self._stock_entry, request.stock_path
-                if (
-                    not self._stock_mount
-                    or entry is None
-                    or path not in ingress.STOCK_STARTUP_READS
-                    or path in self._stock_reads_used
-                    or path in self._stock_read_attempts
-                    or monotonic() >= entry.expires_at
-                    or not self._pairing_current()
-                ):
-                    return None
-                attempt = _StockReadAttempt(
-                    self._response, self._pairing, exchange.identity, entry, path
-                )
-                self._stock_read_attempts[path] = attempt
-                return attempt
-            if op is ingress.Operation.STOCK_SESSION:
-                entry, path = self._stock_entry, request.stock_path
-                profile = self._selected_session
-                if (
-                    entry is None
-                    or profile is None
-                    or not self._session_ready
-                    or self._session_project is None
-                    or (rule := profile.reads.get(path)) is None
-                    or self._session_reads_used.get(path, 0) >= rule.uses
-                    or sum(a.path == path for a in self._session_attempts.values())
-                    >= rule.uses
-                    or not self._pairing_current()
-                ):
-                    return None
-                attempt = _StockSessionAttempt(
-                    self._response,
-                    self._pairing,
-                    exchange.identity,
-                    entry,
-                    path,
-                    profile,
-                    self._session_project,
-                )
-                self._session_attempts[exchange.identity] = attempt
-                return attempt
-            if op is ingress.Operation.STOCK_SEND:
-                entry, profile = self._stock_entry, self._selected_session
-                gate = self._send_gate
-                if (
-                    request.role is not ports.Role.NATIVE
-                    or not self._session_ready
-                    or gate is None
-                    or gate.active is not None
-                    or (
-                        self._composer_gate is not None
-                        and self._composer_gate.choosing is not None
-                    )
-                    or entry is None
-                    or profile is None
-                    or self._session_project is None
-                    or request.stock_path != stock_send.target(profile)
-                    or type(request._stock_prompt) is not stock_send.Prompt
-                    or not self._pairing_current()
-                ):
-                    return None
-                gate.active = _StockSendAttempt(
-                    self._response,
-                    self._pairing,
-                    exchange.identity,
-                    entry,
-                    request.stock_path,
-                    profile,
-                    self._session_project,
-                    request._stock_prompt,
-                    blocked=self._chat_send_blocked or self._chat_write_active(),
-                )
-                return gate.active
-            if op in (ingress.Operation.STOCK_COMPOSER, ingress.Operation.STOCK_CHOICE):
-                return self._apply_composer(request)
-            if op is ingress.Operation.STOCK_EVENTS:
-                entry = self._stock_entry
-                if (
-                    self._observe_events is None
-                    or entry is None
-                    or self._stock_event is not None
-                    or self._event_used
-                    or not self._pairing_current()
-                ):
-                    return None
-                self._stock_event = _StockEventAttempt(
-                    self._response,
-                    self._pairing,
-                    exchange.identity,
-                    entry,
-                    b"/api/event",
-                )
-                return self._stock_event
             if op is ingress.Operation.NATIVE_RETURN:
                 if (
                     self._observe_return is None
@@ -858,20 +600,6 @@ class _Possession:
                             and not self._frame_script_offered
                         )
                         frame_attempt = expected
-                    elif op is ingress.Operation.ORIGINAL_DOCUMENT:
-                        expected = (
-                            expected
-                            and self._original_current(request._native_cookie)
-                            and self._original_nonce is word
-                            and not self._original_page
-                        )
-                    elif op is ingress.Operation.ORIGINAL_BOOTSTRAP:
-                        expected = (
-                            expected
-                            and self._original_current(request._native_cookie)
-                            and self._original_page
-                            and not self._original_script
-                        )
                 if not expected:
                     return
                 try:
@@ -881,10 +609,6 @@ class _Possession:
                             self._frame_offered = True
                         elif op is ingress.Operation.NATIVE_BOOTSTRAP:
                             self._frame_script_offered = True
-                        elif op is ingress.Operation.ORIGINAL_DOCUMENT:
-                            self._original_page = True
-                        elif op is ingress.Operation.ORIGINAL_BOOTSTRAP:
-                            self._original_script = True
                         elif op is ingress.Operation.DOCUMENT_PROOF:
                             self._document = event
                             if (
@@ -920,10 +644,7 @@ class _Possession:
 
     def _apply_mount(self, request):
         challenge = self._mount
-        if challenge is None or (
-            request.operation is ingress.Operation.STOCK_MOUNT
-            and (not self._stock_mount or self._chat_requires_read_grant)
-        ):
+        if challenge is None:
             return None
         if (
             not self._pairing_current()
@@ -956,8 +677,7 @@ class _Possession:
             self._response,
             self._pairing,
             request._exchange.identity,
-            chat=self._chat_enabled
-            and request.operation is ingress.Operation.MOUNT_CONFIRM,
+            chat=self._chat_enabled,
         )
         return self._native_return
 
@@ -1002,57 +722,6 @@ class _Possession:
         return type(chat) is _ChatAdmission and self._reads._approved_browser_document(
             chat.mount, chat.document
         )
-
-    def _original_current(self, cookie):
-        """Under the possession lock; cookie alone is not mount authority."""
-        chat = self._chat
-        return (
-            self._stock_mount
-            and not self._auto_panels_enabled
-            and self._live()
-            and not self._original_spent
-            and self._stock_entry is None
-            and type(chat) is _ChatAdmission
-            and chat.document.response is self._response
-            and chat.document.pairing is self._pairing
-            and self._pairing_current()
-            and self._chat_reads_current()
-            and type(cookie) is str
-            and hmac.compare_digest(cookie, chat.proof.cookie)
-        )
-
-    def _apply_original(self, request):
-        if not self._original_current(request._native_cookie):
-            return None
-        op = request.operation
-        if op is ingress.Operation.ORIGINAL_DOCUMENT:
-            if self._original_nonce is not None:
-                return None
-            self._original_nonce = _nonce()
-            return BootstrapEvent(op, self._original_nonce)
-        if not self._original_page or not _value(self._original_nonce):
-            return None
-        if op is ingress.Operation.ORIGINAL_BOOTSTRAP:
-            return None if self._original_script else BootstrapEvent(op, None)
-        nonce, proof = request.fields
-        if (
-            not self._original_script
-            or self._native_return is not None
-            or not _matches(self._original_nonce, nonce)
-            or not _matches(
-                hmac.digest(self._chat.key, _ORIGINAL_MOUNT + nonce, "sha256"), proof
-            )
-        ):
-            return None
-        self._original_spent = True  # Never reload or issue replacement authority.
-        self._original_nonce = None
-        self._native_return = _BeforeMountAttempt(
-            self._response,
-            self._pairing,
-            request._exchange.identity,
-            original=self._chat,
-        )
-        return self._native_return
 
     def _chat_large_admissible(self, ordinal, kind, size):
         if (
@@ -1227,15 +896,7 @@ class _Possession:
             else:
                 self._chat_sequence = ordinal  # Never replay a spent action.
             selection_epoch = self._chat_selection_epoch if session_read else None
-            send, choices = self._send_gate, self._composer_gate
-            blocked = is_send and (
-                self._chat_send_blocked
-                or (send is not None and (send.active is not None or send.unconfirmed))
-                or (
-                    choices is not None
-                    and (choices.choosing is not None or choices.uncertain)
-                )
-            )
+            blocked = is_send and self._chat_send_blocked
             live_any = (
                 live_switch
                 or live_rail
@@ -1394,15 +1055,6 @@ class _Possession:
                     if selection_action:
                         self._chat_selection_pending = False
 
-    def _chat_write_active(self):
-        return self._chat_active is not None and (
-            self._chat_active.text is not None
-            or (
-                self._chat_active.live_action is not None
-                and self._chat_active.live_action[0] in (11, 13, 14, 16)
-            )
-        )
-
     def _apply_document(self, request):
         # Called only by the exact worker and while holding the state lock.
         if not self._pairing_current():
@@ -1427,8 +1079,7 @@ class _Possession:
         self._document_key = self._challenge = None
         self._phase(
             ingress.Phase.DOCUMENT_PROVED
-            if self._stock_mount
-            or self._manager_page
+            if self._manager_page
             or self._auto_panels_enabled
             or (self._observe_return is not None and self._match_mount_cookie is None)
             else ingress.Phase.CLOSED
@@ -1464,196 +1115,12 @@ class _Possession:
                 return
         deliver(challenge, deadline=deadline)
 
-    def _return_current(self, attempt):
-        # Called under the state lock; these tables never share admission.
-        if type(attempt) is _StockComposerAttempt:
-            gate = self._composer_gate
-            return (
-                gate is not None
-                and self._session_ready
-                and self._selected_session is attempt.profile
-                and self._session_project == attempt.project
-                and (
-                    gate.reading.get(attempt.kind) is attempt
-                    if attempt.choice is None
-                    else gate.choosing is attempt
-                )
-            )
-        if type(attempt) is _StockSendAttempt:
-            return (
-                self._send_gate is not None
-                and self._send_gate.active is attempt
-                and self._session_ready
-                and self._selected_session is attempt.profile
-                and self._session_project == attempt.project
-            )
-        if type(attempt) is _StockAssetAttempt:
-            return self._asset_attempts.get(attempt.path) is attempt and (
-                attempt.profile is None
-                or (
-                    self._selected_session is attempt.profile
-                    and self._session_project is not None
-                )
-            )
-        if type(attempt) is _StockReadAttempt:
-            return self._stock_read_attempts.get(attempt.path) is attempt
-        if type(attempt) is _StockSessionAttempt:
-            return (
-                self._session_ready
-                and self._selected_session is attempt.profile
-                and self._session_project == attempt.project
-                and self._session_attempts.get(attempt.exchange) is attempt
-            )
-        if type(attempt) is _StockEventAttempt:
-            return self._stock_event is attempt
-        return self._native_return is attempt
-
-    def _apply_composer(self, request):
-        gate, entry, profile = (
-            self._composer_gate,
-            self._stock_entry,
-            self._selected_session,
-        )
-        if (
-            request.role is not ports.Role.NATIVE
-            or gate is None
-            or not self._session_ready
-            or entry is None
-            or profile is None
-            or self._session_project is None
-            or not self._pairing_current()
-        ):
-            return None
-        choice = request._stock_choice
-        kind = composer.kind_at(request.stock_path)
-        if choice is None:
-            if kind not in composer.LIMITS or kind in gate.reading:
-                return None
-        elif (
-            type(choice) is not composer.Choice
-            or choice.kind != kind
-            or gate.choosing is not None
-            or (self._send_gate is not None and self._send_gate.active is not None)
-            or self._chat_send_blocked
-            or self._chat_write_active()
-        ):
-            return None
-        if choice is not None and self._chat_requires_read_grant:
-            # The stock idle Send performs a default-model prelude. Admit only
-            # its shape; the native verifier must prove it is a no-op.
-            cookie = request._native_cookie
-            if (
-                self._read_only_chat
-                or kind != "model"
-                or type(choice.value) is not dict
-                or choice.value.keys() != {"id", "providerID"}
-                or self._send_gate is None
-                or self._send_gate.unconfirmed
-                or gate.uncertain
-                or not self._chat_reads_current()
-                or self._chat.proof.profile is not profile
-                or self._chat.proof.project != self._session_project
-                or type(cookie) is not str
-                or not cookie.isascii()
-                or not hmac.compare_digest(cookie, self._chat.proof.cookie)
-            ):
-                return None
-        if request.stock_path != composer.target(
-            profile, kind, mutation=choice is not None
-        ):
-            return None
-        attempt = _StockComposerAttempt(
-            self._response,
-            self._pairing,
-            request._exchange.identity,
-            entry,
-            request.stock_path,
-            profile,
-            self._session_project,
-            kind,
-            choice,
-        )
-        if choice is None:
-            gate.reading[kind] = attempt
-        else:
-            gate.choosing = attempt
-        return attempt
-
-    def _finish_stock_events(self, request, attempt):
-        exchange = request._exchange
-        deadline = self._expires
-        setup_deadline = min(deadline, exchange.deadline)
-
-        def exact_locked():
-            return (
-                self._live()
-                and self._stock_event is attempt
-                and self._stock_entry is attempt.entry
-                and self._response is attempt.response
-                and self._pairing is attempt.pairing
-                and self._pairing_current()
-            )
-
-        def exact():
-            with self._lock:
-                return exact_locked()
-
-        def alive(limit):
-            return exact() and exchange._event_alive(request, limit)
-
-        def current(limit):
-            return exact() and exchange._event_current(request, limit) and exact()
-
-        def write(raw, limit):
-            with self._lock:
-                if not exact_locked():
-                    return False
-                if self._selected_session is not None and not self._session_ready:
-                    # The bounded first write contains the validated connected
-                    # preface. A fast follow-on request must see its state.
-                    if not exchange._write_event(request, raw, limit):
-                        return False
-                    self._session_ready = True
-                    self._phase(self._snapshot.phase)
-                    return True
-            return exchange._write_event(request, raw, limit)
-
-        try:
-            self._observe_events(
-                attempt,
-                request._native_cookie,
-                setup_deadline=setup_deadline,
-                deadline=deadline,
-                alive=alive,
-                current=current,
-                write=write,
-            )
-        finally:
-            with self._lock:
-                if self._stock_event is attempt:
-                    self._stock_event = None
-                    if self._session_ready:
-                        self._session_ready = False
-                        self._phase(self._snapshot.phase)
-
     def _finish_native_return(self, request, attempt):
         exchange = request._exchange
         before_mount = type(attempt) is _BeforeMountAttempt
         chat = before_mount and attempt.chat
-        original = before_mount and attempt.original is not None
-        stock_asset = type(attempt) is _StockAssetAttempt
-        stock_mutation = type(attempt) is _StockSendAttempt
-        stock_composer = type(attempt) is _StockComposerAttempt
-        session_read = type(attempt) is _StockSessionAttempt
-        stock_read = stock_asset or session_read or type(attempt) is _StockReadAttempt
-        stock_reply = self._stock_mount and (
-            before_mount or stock_read or stock_mutation or stock_composer
-        )
         deadline = min(self._expires, exchange.deadline)
-        stock_delivered = False
-        if stock_read and not (stock_asset or session_read):
-            deadline = min(deadline, attempt.entry.expires_at)
-        if before_mount and not original:
+        if before_mount:
             with self._lock:
                 if (
                     not self._live()
@@ -1666,18 +1133,10 @@ class _Possession:
         def exact():
             return (
                 self._live()
-                and self._return_current(attempt)
+                and self._native_return is attempt
                 and self._response is attempt.response
                 and self._pairing is attempt.pairing
                 and self._pairing_current()
-                and (
-                    not original
-                    or (self._chat is attempt.original and self._chat_reads_current())
-                )
-                and (
-                    not (stock_read or stock_mutation or stock_composer)
-                    or self._stock_entry is attempt.entry
-                )
                 and exchange.local(request)
                 and monotonic() < deadline
             )
@@ -1709,51 +1168,12 @@ class _Possession:
                     receipt = BeforeMountAssociation(
                         attempt.response, attempt.pairing, attempt.exchange, deadline
                     )
-                    published_stock = False
-                    prior_phase = self._snapshot.phase
                     if chat:
                         written = (
                             type(result) is _ChatProof
                             and result.attempt is attempt
                             and result.profile is self._selected_session
                             and exchange._write_mount_reply(request, None, deadline)
-                        )
-                    elif stock_reply:
-                        valid = (
-                            type(result) is _StockReply
-                            and result.attempt is attempt
-                            and (
-                                self._selected_session is None
-                                or type(result.session_project) is str
-                            )
-                        )
-                        if valid and self._stock_mount:
-                            # Publish the stock entry and asset snapshot before
-                            # writing the HTML bytes so the browser's immediate
-                            # preload requests do not race stock_assets=False
-                            # during the post-write owner recheck. Give the
-                            # multi-module stock startup reads their own bounded
-                            # window within self._expires instead of reusing the
-                            # single mount request's shorter exchange deadline.
-                            self._stock_entry = BeforeMountAssociation(
-                                attempt.response,
-                                attempt.pairing,
-                                attempt.exchange,
-                                min(
-                                    self._expires,
-                                    monotonic() + _STOCK_STARTUP_SECONDS,
-                                ),
-                            )
-                            self._stock_assets = result.assets_linked is True
-                            self._session_project = result.session_project
-                            self._phase(
-                                prior_phase
-                                if original
-                                else ingress.Phase.DOCUMENT_READY
-                            )
-                            published_stock = True
-                        written = valid and exchange._write_stock_reply(
-                            request, result.raw, deadline
                         )
                     else:
                         written = result is attempt and exchange._write_mount_reply(
@@ -1764,50 +1184,13 @@ class _Possession:
                         or not exchange.current_after_phase(request, deadline)
                         or not exact()
                     ):
-                        if published_stock:
-                            self._stock_entry = None
-                            self._stock_assets = False
-                            self._session_project = None
-                            self._phase(prior_phase)
-                            if written:
-                                self._clear()
                         return
-                    if not original:
-                        self._mount_receipt = receipt
+                    self._mount_receipt = receipt
                     if chat:
                         self._chat_proof = result
                     self._native_return = None
                     self._mount_deadline = None
-                    if not published_stock:
-                        self._phase(
-                            prior_phase if original else ingress.Phase.DOCUMENT_READY
-                        )
-                return
-            if stock_composer and attempt.choice is not None:
-                # The stock composer awaits the agent change and can begin
-                # its model change or Send as soon as it receives the 204.
-                # Keep the write and release of its exact mutation slot
-                # serialized against admission of that follow-on request.
-                with self._lock:
-                    if (
-                        exact()
-                        and type(result) is _StockReply
-                        and result.attempt is attempt
-                        and exchange._write_stock_reply(request, result.raw, deadline)
-                    ):
-                        exchange.current_after_phase(request, deadline)
-                    if self._composer_gate.choosing is attempt:
-                        self._composer_gate.choosing = None
-                return
-            if stock_reply:
-                if (
-                    type(result) is not _StockReply
-                    or result.attempt is not attempt
-                    or not exchange._write_stock_reply(request, result.raw, deadline)
-                    or not current()
-                ):
-                    return
-                stock_delivered = stock_mutation
+                    self._phase(ingress.Phase.DOCUMENT_READY)
                 return
             if result is not attempt:
                 return
@@ -1822,34 +1205,9 @@ class _Possession:
                     )
         finally:
             with self._lock:
-                if stock_composer:
-                    gate = self._composer_gate
-                    if gate.reading.get(attempt.kind) is attempt:
-                        del gate.reading[attempt.kind]
-                    elif gate.choosing is attempt:
-                        gate.choosing = None
-                elif stock_mutation:
-                    gate = self._send_gate
-                    if gate.dispatched is attempt:
-                        if not stock_delivered:
-                            gate.unconfirmed = True
-                        gate.dispatched = None
-                    if gate.active is attempt:
-                        gate.active = None
-                elif session_read:
-                    if self._session_attempts.get(attempt.exchange) is attempt:
-                        del self._session_attempts[attempt.exchange]
-                elif stock_read:
-                    table = (
-                        self._asset_attempts
-                        if stock_asset
-                        else self._stock_read_attempts
-                    )
-                    if table.get(attempt.path) is attempt:
-                        del table[attempt.path]
-                elif self._native_return is attempt:
+                if self._native_return is attempt:
                     self._native_return = None
-                    if before_mount and not original and self._mount_receipt is None:
+                    if before_mount and self._mount_receipt is None:
                         self._clear()
 
     def _finish(self, request, attempt, relay):
@@ -2040,7 +1398,7 @@ class _Possession:
                 self._clear()
                 return None
             key = self._read_key
-            if self._stock_mount or self._manager_page or self._auto_panels_enabled:
+            if self._manager_page or self._auto_panels_enabled:
                 # Spend both review records while the independently bounded
                 # browser role remains tied to the same pairing and owner.
                 self._mount_receipt = self._document = self._read_key = None
@@ -2137,12 +1495,8 @@ def bind_possession(
     _document=None,
     _observe_pairing=None,
     _observe_return=None,
-    _observe_events=None,
     _match_mount_cookie=None,
-    _stock_mount=False,
     _stock_session=None,
-    _stock_send=False,
-    _stock_composer=False,
     _manager_read=None,
     _manager_status=False,
     _manager_workspace_reads=False,
@@ -2168,9 +1522,7 @@ def bind_possession(
     transport/retirement, with no retry. Document callbacks receive only the
     public event, never a request, key, opening, code, or worker. The private
     pairing lookup for the opt-in must be a nonblocking, exact record lookup.
-    ``_send_only_chat`` requires the original document's signed read approval
-    and the bounded stock prompt lane. Only the default-model prelude can reach
-    the native no-op verifier; it does not grant chooser writes.
+    ``_send_only_chat`` requires the original document's signed read approval.
     ``_workspace_only`` retains those restrictions with separate manager proposals.
     """
     attached = owners._is_attached(owner)
@@ -2206,21 +1558,10 @@ def bind_possession(
             _match_mount_cookie is not None
             and not (callable(_match_mount_cookie) and callable(_observe_return))
         )
-        or type(_stock_mount) is not bool
         or (
             _stock_session is not None
-            and (
-                type(_stock_session) is not SelectedSession
-                or not (
-                    (_stock_mount and _observe_events is not None)
-                    or (_chat is not None and (_auto_panels or not _stock_mount))
-                )
-            )
+            and (type(_stock_session) is not SelectedSession or _chat is None)
         )
-        or type(_stock_send) is not bool
-        or (_stock_send and _stock_session is None)
-        or type(_stock_composer) is not bool
-        or (_stock_composer and _stock_session is None)
         or type(_read_only_chat) is not bool
         or type(_send_only_chat) is not bool
         or type(_workspace_only) is not bool
@@ -2230,10 +1571,7 @@ def bind_possession(
         or type(_live_operations) is not bool
         or type(_tls_bounce) is not bool
         or (_tls_bounce and _tls is None)
-        or (
-            _auto_panels
-            and (not attached or _match_mount_cookie is None or _stock_mount)
-        )
+        or (_auto_panels and (not attached or _match_mount_cookie is None))
         or (not _single_lifetime_terminal and not attached)
         or (_live_operations and not attached)
         or (_grant_seconds is not None and not attached)
@@ -2247,8 +1585,6 @@ def bind_possession(
                 or _auto_panels
                 or _live_operations
                 or not _manager_workspace_reads
-                or _stock_send is not (_send_only_chat and _stock_mount)
-                or _stock_composer
                 or (not attached and _manager_settings is not _workspace_only)
                 or (attached and _manager_settings)
             )
@@ -2260,22 +1596,15 @@ def bind_possession(
                 and attached
                 and _manager_page
                 and _match_mount_cookie is not None
-                and (
-                    _stock_mount or _auto_panels or _read_only_chat or _send_only_chat
-                )
+                and (_auto_panels or _read_only_chat or _send_only_chat)
                 and _stock_session is not None
             )
-        )
-        or (
-            _observe_events is not None
-            and (not callable(_observe_events) or not _stock_mount)
         )
         or type(_manager_status) is not bool
         or type(_manager_workspace_reads) is not bool
         or type(_manager_settings) is not bool
         or (_manager_settings and not (_manager_status or _manager_workspace_reads))
         or (_manager_status and _manager_workspace_reads)
-        or (_stock_mount and _match_mount_cookie is None)
         or (
             (_manager_status or _manager_workspace_reads)
             and (_match_mount_cookie is None or _manager_read is not None)
@@ -2323,17 +1652,7 @@ def bind_possession(
             state._finish(request, event, redeem)
         elif type(event) is _MountChallenge:
             state._offer_mount(request, event)
-        elif type(event) is _StockEventAttempt:
-            state._finish_stock_events(request, event)
-        elif type(event) in (
-            _NativeReturn,
-            _BeforeMountAttempt,
-            _StockReadAttempt,
-            _StockAssetAttempt,
-            _StockSendAttempt,
-            _StockComposerAttempt,
-            _StockSessionAttempt,
-        ):
+        elif type(event) in (_NativeReturn, _BeforeMountAttempt):
             state._finish_native_return(request, event)
 
     factory_enabled = (
@@ -2384,7 +1703,7 @@ def bind_possession(
         or _manager_read is not None,
         _manager_page=fixed_page,
         _manager_settings=_manager_settings,
-        _stock_session=_stock_session is not None,
+        _selected_session=_stock_session is not None,
         **({"_read_only_chat": True} if _read_only_chat else {}),
         **({"_send_only_chat": True} if _send_only_chat else {}),
         **(
@@ -2428,12 +1747,8 @@ def bind_possession(
             held,
             _observe_pairing,
             _observe_return,
-            _observe_events,
             _match_mount_cookie,
-            _stock_mount,
             _stock_session,
-            _stock_send,
-            _stock_composer,
             _manager_read,
             _manager_status,
             _manager_workspace_reads,
