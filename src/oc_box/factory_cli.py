@@ -1241,8 +1241,9 @@ def _orchestrate(box, client, path, data, args):
         for chunk in pages("orch_diff", run):
             sys.stdout.write(chunk)
     elif action == "output":
-        for chunk in pages("orch_output", {**run, "check": args.check}):
-            sys.stdout.write(chunk)
+        text = "".join(pages("orch_output", {**run, "check": args.check}))
+        # A check need not end its last line; a shell prompt would join it.
+        sys.stdout.write(text if not text or text.endswith("\n") else text + "\n")
     elif action == "screenshots":
         selected = {**run, "check": args.check}
         try:
@@ -1606,8 +1607,8 @@ def _show_status(client, workspace_id, state_root, *, as_json, path=None):
         print("Factory did not answer for this workspace. Try again in a moment.")
     elif view is None:
         print(
-            "Factory is not running for this workspace; a goal starts it. "
-            "'oc-box factory runs' lists saved runs."
+            "Factory is not running for this workspace. A goal starts it once the "
+            "workspace is open ('oc-box start'). 'oc-box factory runs' lists saved runs."
         )
         for row in rows:
             print(

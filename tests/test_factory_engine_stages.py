@@ -443,6 +443,44 @@ class ApplyTests(CheckoutFixture):
                 self.assert_refused("operation", payload)
                 marker.unlink()
 
+    def test_a_conflicted_revert_rebase_or_am_is_refused(self):
+        def stops(*args, patch=None):
+            done = subprocess.run(
+                ["git", "-C", str(self.project), *args],
+                env=GIT_ENV,
+                input=patch,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(done.returncode, 0, args)  # half done
+
+        def commit(data):
+            self.write("keep.txt", data)
+            git(self.project, "commit", "-qam", "change")
+
+        def refused(marker):
+            self.assertTrue((self.project / ".git" / marker).exists(), marker)
+            self.base = git(self.project, "rev-parse", "HEAD")
+            self.assert_refused("operation", self.payload(("app.py", b"value = 9\n")))
+
+        git(self.project, "branch", "side")
+        commit(b"two\n")
+        commit(b"three\n")
+        stops("revert", "--no-edit", "HEAD~1")
+        refused("REVERT_HEAD")
+        git(self.project, "revert", "--abort")
+
+        git(self.project, "checkout", "-q", "side")
+        commit(b"side\n")
+        stops("rebase", "--apply", "main")
+        refused("rebase-apply")
+        git(self.project, "rebase", "--abort")
+
+        patch = git(self.project, "format-patch", "-1", "--stdout") + "\n"
+        git(self.project, "checkout", "-q", "main")
+        stops("am", "-3", patch=patch)
+        refused("rebase-apply")
+
     def test_a_second_apply_on_the_same_checkout_is_busy(self):
         payload = self.payload(("app.py", b"value = 2\n"))
         with stages._locked(str(self.project)):
