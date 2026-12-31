@@ -37,15 +37,13 @@ updates are distinct; read its source and scope qualifications.
 
 ## Internal parts that are not activated
 
+- [Durable guest lifetime fence](web-studio-managed-gateway.md): launcher
+  refusals and backup custody.
 - [Named owner and stop fence](web-named-stop-fence.md): durable stop intent for
   a named owner.
 - [Stock composer context](studio-manager-stock-composer.md): provider, model
   and agent projections.
 
-## Records of removed or superseded work
-
-- [Private managed Gateway](web-studio-managed-gateway.md): includes the durable
-  guest fence that still ships.
 
 For current commands, use the [CLI reference](../cli.md). For acceptance status
 and publication requirements, use [Testing](../testing.md),
