@@ -487,7 +487,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
 
 - **Plain purge never discards unsynced conversations on its own:** whenever no
   final sync can run or it fails, keep everything unless `--discard-unsynced`
-  was given; an interrupt is never treated as a failed sync. `--delete-sessions`,
+  was given; an interrupt is never treated as a failed sync. A successful sync
+  is not enough: compare the main conversations in the private database with the
+  ones sync covered, and keep everything when the two differ or the database
+  cannot be read. `--delete-sessions`,
   `--all`, `--cleanup` and `--discard-guarded` are explicit deletions with their
   own confirmations.
 - **Workspace locks** are created 0600. Every opener tightens an older

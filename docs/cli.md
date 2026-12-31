@@ -2252,10 +2252,14 @@ and names the remedy when:
 Interrupting the final sync with Ctrl-C removes nothing, also with
 `--discard-unsynced`.
 
-Only conversations that sync covers are protected this way: those of the project
-folder and, on 2.x, of its git repository. A conversation started in an
-unrelated folder inside the workspace is never copied to the host and is deleted
-with the private volume.
+Sync covers the project folder and, on 2.x, its git repository. After the final
+sync, plain purge also looks in the workspace for main conversations sync did
+not cover: from any other folder, or left in the database of the other OpenCode
+major after a version change. If it finds some, or cannot look, it deletes
+nothing and lists them: keep them with `oc-box backup`, or export what you need
+with `opencode session export ID > FILE` (1.x: `opencode export ID > FILE`) into
+the project folder, then purge with `--discard-unsynced`. Empty conversations
+and subagents' do not count.
 
 A workspace whose first setup never created a container holds no conversations
 and is removed without the option. So is an unfinished restore: it can never be
