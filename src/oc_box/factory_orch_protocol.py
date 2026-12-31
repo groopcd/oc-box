@@ -306,6 +306,9 @@ RESULT_LIMITS = {
     "content": "The changed files hold more than 128 MiB, before or after.",
     "diff": "The diff of the changes is over 8 MiB, too large to show.",
     "bundle": "The builders' commits are over 256 MiB as Git data.",
+    "unpacked": "The agents' commits hold more than 512 MiB unpacked.",
+    "objects": "The agents' commits hold more than 400,000 Git objects.",
+    "folders": "The changes touch more than 100,000 folders.",
 }
 REASON_TEXT = {
     "plan": "The planner did not return a usable plan.",

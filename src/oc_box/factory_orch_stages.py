@@ -72,6 +72,7 @@ _REFUSALS = {
     "bare": "Looks like a hidden Git repository",
     "attributes": "Not applied: access rules or attributes cannot be kept",
     "limit": "Too large or deeply nested to apply",
+    "large": "Over 256 MiB in your checkout, too large to compare",
     "interrupted": "Recover the unfinished apply first",
     "unsafe": "Unsafe path",
     "filesystem": "Files cannot be replaced safely",
@@ -83,7 +84,8 @@ _REFUSALS = {
 # Refusals that mean the checkout no longer fits. The surfaces explain these as a
 # moved HEAD, a merge or rebase, or changed files, so no other refusal may be one.
 _CHECKOUT_REFUSALS = frozenset(
-    "moved operation dirty untracked symlink submodule bare unsafe interrupted".split()
+    "moved operation dirty large untracked symlink submodule bare unsafe "
+    "interrupted".split()
 )
 
 

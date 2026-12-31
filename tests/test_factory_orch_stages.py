@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import tracemalloc
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -1324,6 +1325,12 @@ class SlotTests(SeamFixture):
         self.assertEqual(self.fixed(), {"unchanged": True})
         self.assertEqual(self.read(self.first), self.first)
 
+    def test_a_fixers_work_over_a_limit_is_refused_by_name(self):
+        self.fixer({"two.txt": "two\n"})
+        with patch.object(engine_stages, "MAX_ENTRIES", 1):
+            reply = self.fixed()
+        self.assertEqual(reply, {"error": "artifact", "limit": "files"})
+
     def test_a_fixer_cannot_replace_the_work_it_was_given(self):
         over = "echo x > x.txt && git add x.txt && git commit -qm over"
         self.fixer(lambda clone: f"git reset -q --hard {self.base} && {over}")
@@ -1718,6 +1725,82 @@ class LimitTests(SeamFixture):
                 self.assertEqual(ctx.over[-1], protocol.RESULT_LIMITS[name])
         self.assert_checkout_untouched()
 
+    def combined(self):
+        """``stage-combine`` alone, so that nothing later can be what refuses."""
+        args = {"base": self.base, "agents": sorted(self.box.results)}
+        return engine_stages.HANDLERS["stage-combine"](self.box, args)
+
+    def assert_over(self, limit, reply=None):
+        reply = self.combined() if reply is None else reply
+        self.assertEqual(reply, {"error": "artifact", "limit": limit})
+
+    def builder(self, script, agent_id="t1"):
+        """An agent that commits for itself with a shell ``script``."""
+        agent = self.box.new_agent(agent_id)
+        agent.create(self.base)
+        self.write(agent, lambda clone: script)
+        self.box.results[agent_id] = agent.collect()
+
+    def test_a_small_bundle_that_expands_hugely_is_refused_before_it_is_unpacked(self):
+        self.context({"zeros.bin": bytes(4 << 20)}, {"ones.bin": b"\1" * (4 << 20)})
+        for result in self.box.results.values():
+            self.assertLess(os.path.getsize(result.bundle), 64 << 10)
+        for limit, constant, low in (
+            ("content", "MAX_CONTENT", 1 << 20),  # one file
+            ("unpacked", "_UNPACKED_LIMIT", 6 << 20),  # the builders' together
+            ("objects", "_OBJECT_LIMIT", 4),
+        ):
+            with self.subTest(limit), patch.object(engine_stages, constant, low):
+                self.assert_over(limit)
+        self.assertIn("head", self.combined())
+
+    def test_a_small_delta_is_measured_by_the_file_it_makes(self):
+        (self.project / "large.bin").write_bytes(random.Random(1).randbytes(2 << 20))
+        git(self.project, "add", "-A")
+        git(self.project, "commit", "-qm", "large")
+        self.base = git(self.project, "rev-parse", "HEAD")
+        self.context(lambda clone: "printf more >> large.bin")
+        self.assertLess(os.path.getsize(self.box.results["t1"].bundle), 64 << 10)
+        with patch.object(engine_stages, "MAX_CONTENT", 1 << 20):
+            self.assert_over("content")
+
+    def test_too_many_files_or_folders_are_refused_before_anything_is_merged(self):
+        # Ten names for one folder, six deep: a million from a handful of objects.
+        shared = (
+            "tree=$(%s | git mktree)\n"
+            "for depth in 1 2 3 4 5 6; do\n"
+            "  tree=$(for n in 0 1 2 3 4 5 6 7 8 9; do\n"
+            "    printf '040000 tree %%s\\td%%s\\n' $tree $n; done | git mktree)\n"
+            "done\n"
+            "top=$( (git ls-tree HEAD; printf '040000 tree %%s\\tmany\\n' $tree)"
+            " | git mktree)\n"
+            "git update-ref HEAD $(git commit-tree $top -p HEAD -m many)\n"
+        )
+        blob = "$(echo | git hash-object -w --stdin)"
+        for limit, constant, leaf in (
+            ("files", "MAX_ENTRIES", f"printf '100644 blob %s\\tf\\n' {blob}"),
+            ("folders", "_FOLDER_LIMIT", "true"),  # not one file: nothing to count
+        ):
+            with self.subTest(limit):
+                self.builder(shared % leaf, f"t-{limit}")
+                self.box.results = {"t1": self.box.results.pop(f"t-{limit}")}
+                with patch.object(engine_stages, constant, 1000):
+                    self.assert_over(limit)
+                self.box.results.clear()
+
+    def test_a_bundle_over_what_is_left_is_not_read(self):
+        self.context(FIRST, SECOND)
+        for result in self.box.results.values():
+            os.truncate(result.bundle, 32 << 20)  # each fits, the two do not
+        tracemalloc.start()
+        try:
+            with patch.object(engine_stages, "_BUNDLE_LIMIT", 40 << 20):
+                self.assert_over("bundle")
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 48 << 20)
+
     def test_the_sentences_name_the_numbers_in_use(self):
         texts = protocol.RESULT_LIMITS
         self.assertIn(f"{engine_stages.MAX_ENTRIES:,} files", texts["files"])
@@ -1725,8 +1808,14 @@ class LimitTests(SeamFixture):
             ("content", engine_stages.MAX_CONTENT),
             ("diff", engine_stages._DIFF_LIMIT),
             ("bundle", engine_stages._BUNDLE_LIMIT),
+            ("unpacked", engine_stages._UNPACKED_LIMIT),
         ):
             self.assertIn(f"{size >> 20} MiB", texts[name])
+        self.assertIn(f"{engine_stages._OBJECT_LIMIT:,} Git", texts["objects"])
+        self.assertIn(f"{engine_stages._FOLDER_LIMIT:,} folders", texts["folders"])
+        size = 2 * engine_stages.MAX_CONTENT >> 20
+        self.assertIn(f"{size} MiB", engine_stages.REASONS["large"])
+        self.assertIn(f"{size} MiB", stages._REFUSALS["large"])
 
 
 class ApplyOutcomeTests(SeamFixture):
@@ -1745,6 +1834,12 @@ class ApplyOutcomeTests(SeamFixture):
         git(self.project, "commit", "-qm", "moved", "--allow-empty")
         self.assertEqual(stages.run_apply(self.ctx), ("ready", "checkout", None))
         self.assertIn("HEAD moved", self.ctx.details[-1][1])
+
+    def test_a_file_too_large_to_compare_blocks_the_checkout(self):
+        os.truncate(self.project / "app.py", 3 << 20)
+        with patch.object(engine_stages, "MAX_CONTENT", 1 << 20):
+            self.assertEqual(stages.run_apply(self.ctx), ("ready", "checkout", None))
+        self.assertIn("too large to compare: app.py", self.ctx.details[-1][1])
 
     def test_only_the_approved_head_is_applied(self):
         self.ctx.head = self.base

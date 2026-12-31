@@ -310,7 +310,8 @@ holds a one-use token.
   Factory's view, not Studio's terminal. For a tunnel to save, `oc-box web --ssh
   --port N` uses ports N and N+1.
 - A Factory run fails, and says which limit, over 20,000 changed files, 128 MiB
-  of content in them or with a diff over 8 MiB.
+  of content in them, with a diff over 8 MiB, or when the agents' commits unpack
+  to over 512 MiB.
 
 **Permissions that stop live history sync**
 
