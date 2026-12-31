@@ -174,31 +174,38 @@ def _matches_inventory_stamp(recorded, observed, device_remap):
     return recorded == list(observed)
 
 
-def shared_write_hint(home=None):
+def shared_write_hint(home=None, *, outputs=True):
     """The command that closes installation folders others can write, or "".
 
-    Only fixed names under the home directory appear in it, never real paths.
+    ``outputs`` adds the manual and completion folders, which upgrading does not
+    look at. Only fixed names under the home directory appear, never real paths.
     """
     home = Path.home() if home is None else Path(home)
-    opened = []
-    for folder in (
+    folders = [
         Path(".local"),
         Path(".local/share"),
         layout.INSTALL_PATH,
         layout.INSTALL_PATH / "releases",
         layout.LAUNCHER.parent,
-        Path(".local/share/man"),
-        Path(".local/share/man/man1"),
-        Path(".local/share/info"),
-        Path(".local/share/bash-completion"),
-        Path(".local/share/bash-completion/completions"),
-    ):
+    ]
+    if outputs:
+        folders += [
+            Path(".local/share/man"),
+            Path(".local/share/man/man1"),
+            Path(".local/share/info"),
+            Path(".local/share/bash-completion"),
+            Path(".local/share/bash-completion/completions"),
+        ]
+    opened = []
+    for folder in folders:
         try:
             fd = os.open(home / folder, _ENTRY)
         except OSError:
             continue
         try:
-            if layout.writable_by_others(os.fstat(fd), fd):
+            info = os.fstat(fd)
+            # A link's own mode says nothing, and chmod -R would follow it.
+            if not stat.S_ISLNK(info.st_mode) and layout.writable_by_others(info, fd):
                 opened.append(folder)
         finally:
             os.close(fd)
@@ -473,7 +480,7 @@ def verify_active_launcher(home, release):
                 raise ValueError()
     except (OSError, ValueError):
         raise OwnershipError(
-            shared_write_hint(home)
+            shared_write_hint(home, outputs=False)
             or "This is not the active launcher. Use the installed launcher or the verified installer."
         ) from None
 
