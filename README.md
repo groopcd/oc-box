@@ -124,6 +124,10 @@ oc-box upgrade --devel        # Switch to the 2.1.x development channel
 oc-box upgrade --rollback     # Roll back a GitHub install to the previous release
 ```
 
+If `oc-box upgrade` stops with "This is not the active launcher", run the
+installer line above once; see
+[upgrade refused](docs/installation.md#upgrade-refused-on-ubuntu).
+
 Prefer a Python tool manager (`pipx` / `uv tool` / `pip`) or minimal install?
 See [installation alternatives](docs/installation.md). Do not install a second
 copy just to enable features. Genuinely pre-channel launchers have a separate

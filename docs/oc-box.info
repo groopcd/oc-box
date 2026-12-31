@@ -2849,10 +2849,13 @@ does not save a new preference.
 
 For GitHub (curl) installations, upgrading and uninstalling refuse when
 someone other than you can write to the installation folders; a personal
-group, Ubuntu's default, is fine.  ‘oc-box’ then prints the ‘chmod’
+group, Ubuntu's default, is fine, by the same [rule as for
+history](#-live-history-sync).  ‘oc-box’ then prints the ‘chmod’
 command.  An installation made by an older release under a ‘002’ umask
 may not be able to upgrade itself at all: run the public installer
-again, which also restores ‘--uninstall’.
+again, which also restores ‘--uninstall’.  No ‘chmod’ is needed for a
+personal group.  ‘upgrade --rollback’ back to such a release brings its
+refusal back ([details](installation.md#upgrade-refused-on-ubuntu)).
 
      oc-box upgrade --check
      oc-box upgrade --devel --check
@@ -4366,7 +4369,9 @@ folders off ‘PATH’.  If that release then rolls forward again, the newer
 one prints the command that replaces the wrapper.  Because the retained
 release keeps its original install receipt, automatic updates and
 automated ‘--uninstall’ pause until you run ‘oc-box upgrade’ or ‘oc-box
-upgrade --force’.  Mutually exclusive with ‘--force’, ‘--prune’,
+upgrade --force’.  If that release refuses to upgrade, as some do on
+[Ubuntu](installation.md#upgrade-refused-on-ubuntu), run the public
+installer instead.  Mutually exclusive with ‘--force’, ‘--prune’,
 ‘--stable’, ‘--devel’, ‘--vault’, ‘--without-vault’, ‘--tui’,
 ‘--without-tui’, ‘--studio’, ‘--without-studio’, and ‘--auto-update’.
 Python-package installations should pin or reinstall an earlier version
@@ -5141,6 +5146,11 @@ refusal rather than overriding it.  The guard persists after runtime
 admission; there is no switch to delete the version fence.  This option
 is not a request for rollback, and does not apply to attach-only clients
 or ‘reset’.
+
+The guard refuses a host OpenCode program that someone other than you
+can write to, and prints the ‘chmod’ command.  Write access by your own
+personal group is accepted, by the same [rule as for
+history](#-live-history-sync).
 
 5.80 -runtime-slots
 ===================
@@ -7212,20 +7222,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6776
 Node: Commands12756
-Node: Options214079
-Node: Lifecycle and persistence315009
-Node: Distribution images317492
-Node: Sessions and recovery323148
-Node: Devices and host permissions330776
-Node: Resource reports333133
-Node: Configuration and environment335473
-Node: Files354580
-Node: Exit status365490
-Node: Examples366898
-Node: Troubleshooting369066
-Node: Installation and manuals382564
-Node: Authors and license393148
-Node: See also393755
+Node: Options214312
+Node: Lifecycle and persistence315611
+Node: Distribution images318094
+Node: Sessions and recovery323750
+Node: Devices and host permissions331378
+Node: Resource reports333735
+Node: Configuration and environment336075
+Node: Files355182
+Node: Exit status366092
+Node: Examples367500
+Node: Troubleshooting369668
+Node: Installation and manuals383166
+Node: Authors and license393750
+Node: See also394357
 
 End Tag Table
 

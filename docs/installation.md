@@ -326,19 +326,25 @@ see [Security](../SECURITY.md).
 
 #### Upgrade refused on Ubuntu
 
-Ubuntu's default `002` umask leaves the installed folders writable by your
-group. `oc-box upgrade` then stops with "This is not the active launcher", and
-uninstall can refuse for the same reason. If you do not intend that access,
-remove it and upgrade again:
+Stable releases before the tenth maintenance update, installed under Ubuntu's
+default `002` umask, leave the installed folders writable by your group and then
+refuse them. `oc-box upgrade` stops with "This is not the active launcher", and
+uninstall can refuse too. Such a release cannot upgrade itself, so run the
+public installer once, from your home folder:
 
 ```sh
-chmod go-w ~/.local ~/.local/share ~/.local/bin
-chmod -R go-w ~/.local/share/oc-box
-oc-box upgrade
+curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/groopcd/oc-box/master/install.sh | sh
 ```
 
-Rerunning the [published installer](#published-github-release) also gets you the
-current release, but does not change the permissions of folders that exist.
+The installer keeps your saved channel. The current stable release accepts write
+access by your own group when nobody else is in it, so no `chmod` is needed.
+`oc-box upgrade --rollback` to one of the earlier releases brings its refusal
+back; run the installer again to leave it.
+
+`oc-box` still refuses when someone else could write: your group has another
+member, accounts come from a directory service such as LDAP or SSSD, or a
+folder has an access list. It then prints the `chmod` command. If you do not
+intend that access, run it and upgrade again.
 
 Old pre-channel 1.7 launchers need the channel-aware bootstrap, not unsupported
 new flags; exact v1.6.60 needs one plain upgrade first. See

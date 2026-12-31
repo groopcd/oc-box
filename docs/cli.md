@@ -2574,10 +2574,13 @@ preferences. A preview or failed upgrade does not save a new preference.
 
 For GitHub (curl) installations, upgrading and uninstalling refuse when someone
 other than you can write to the installation folders; a personal group, Ubuntu's
-default, is fine. `oc-box` then prints the `chmod` command. An installation made
-by an older release under a
-`002` umask may not be able to upgrade itself at all: run the public installer
-again, which also restores `--uninstall`.
+default, is fine, by the same
+[rule as for history](#--live-history-sync). `oc-box` then prints the `chmod`
+command. An installation made by an older release under a `002` umask may not be
+able to upgrade itself at all: run the public installer again, which also
+restores `--uninstall`. No `chmod` is needed for a personal group.
+`upgrade --rollback` back to such a release brings its refusal back
+([details](installation.md#upgrade-refused-on-ubuntu)).
 
 ```sh
 oc-box upgrade --check
@@ -3960,6 +3963,9 @@ off `PATH`. If that release then rolls forward again, the newer one prints the
 command that replaces the wrapper. Because the retained
 release keeps its original install receipt, automatic updates and automated
 `--uninstall` pause until you run `oc-box upgrade` or `oc-box upgrade --force`.
+If that release refuses to upgrade, as some do on
+[Ubuntu](installation.md#upgrade-refused-on-ubuntu), run the public installer
+instead.
 Mutually exclusive with `--force`, `--prune`, `--stable`, `--devel`, `--vault`,
 `--without-vault`, `--tui`, `--without-tui`, `--studio`, `--without-studio`, and
 `--auto-update`. Python-package installations should pin or reinstall an earlier
@@ -4664,6 +4670,10 @@ advancing an already enrolled workspace. Rechecks an isolated refusal rather
 than overriding it. The guard persists after runtime admission; there is no
 switch to delete the version fence. This option is not a request for rollback,
 and does not apply to attach-only clients or `reset`.
+
+The guard refuses a host OpenCode program that someone other than you can write
+to, and prints the `chmod` command. Write access by your own personal group is
+accepted, by the same [rule as for history](#--live-history-sync).
 
 ### --runtime-slots
 
