@@ -219,6 +219,28 @@ def holds(value, secrets):
     return sorted(name for name, secret in secrets.items() if secret in text)
 
 
+class NoteLimitTests(unittest.TestCase):
+    def test_ten_notes_an_agent_and_forty_a_run_each_of_500_bytes(self):
+        engine = factory_engine.Engine(None)
+        sent = []
+        engine.send = sent.append
+        members = [factory_engine.Member(f"t{number}", None) for number in range(1, 7)]
+
+        def refused(member, text="x"):
+            value = {"to": "coordinator", "kind": "finding", "text": text}
+            return engine._note(member, value)
+
+        self.assertIn("500 bytes", refused(members[0], "é" * 250 + "x"))
+        self.assertEqual(sent, [])
+        self.assertIsNone(refused(members[0], "é" * 250))
+        for member in members:
+            for _ in range(12):
+                refused(member)
+        self.assertEqual([m.notes for m in members], [10, 10, 10, 10, 0, 0])
+        self.assertEqual(len(sent), 40)
+        self.assertIn("No more notes", refused(members[5]))
+
+
 class RemovalTests(unittest.TestCase):
     def test_ending_a_run_says_whether_its_folder_is_gone(self):
         temporary = tempfile.TemporaryDirectory()
