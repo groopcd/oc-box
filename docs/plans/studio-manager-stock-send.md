@@ -1,5 +1,7 @@
 # Studio: stock 2.4.1 plain-text Send
 
+> Removed: Studio no longer contains this code. Kept as a record of the wire contract.
+
 The digest-pinned 2.4.1 executable
 (`ec93043f18f8a6b4d8e71ec9260e292ba6f91b66b142782135d40f0b58b0c152`)
 contains `dropzone-B3eq3GUn.js` (composer and plain-text Send), `solid-CXP1Pa9f.js`

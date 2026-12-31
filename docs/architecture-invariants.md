@@ -1752,8 +1752,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   Studio borrows the host terminal through `studio_init_offer.terminal()`.
 - **Local Studio pairing**: Redeem once under the verified owner lease. Live
   Studio confirms the native pairing without mounting or serving the native web
-  app, in every mode: the launcher never asks the server to mount it, so its
-  page, asset, API, send and selection routes stay refused. `--read-only` and
+  app, in every mode: the server has no code that mounts it or routes its
+  page, asset, API, send and selection requests. `--read-only` and
   `--send-only` once embedded it as Original OpenCode; do not bring that back
   without a reviewed design. For native releases returning a JSON pairing token,
   keep the native token server-side and issue a listener-local HttpOnly cookie.

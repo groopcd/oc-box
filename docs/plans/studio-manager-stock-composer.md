@@ -1,5 +1,7 @@
 # Studio: stock OpenCode 2.4.1 composer context
 
+> Removed: Studio no longer contains this code. Kept as a record of the wire contract.
+
 The pinned executable and generated SDK identified in
 [stock Send](studio-manager-stock-send.md) use the already-reviewed scoped
 `GET /api/location` to obtain the directory, then make the following exact
