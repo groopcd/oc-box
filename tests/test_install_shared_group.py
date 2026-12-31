@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from oc_box import guarded_devices, web_ssl, workspace_podman, workspace_uninstall
 from oc_box import history_reader as reader
 from oc_box import tui_backend
 from oc_box import host_backup_payload as payload, log_config
@@ -209,6 +210,65 @@ class SharedWriteRuleTests(unittest.TestCase):
             self.assertFalse(tui_backend._host_service_present(env))
         with group(False):
             self.assertTrue(tui_backend._host_service_present(env))
+
+    def test_storage_device_registry_and_tls_paths_follow_the_group_rule(self):
+        folder = self.root / "shared"
+        folder.mkdir()
+        bundle = folder / "config.json"
+        bundle.write_text("{}")
+        folder.chmod(0o775)
+        bundle.chmod(0o664)
+        fd = os.open(folder, os.O_PATH)
+        self.addCleanup(os.close, fd)
+        leaf = os.open(bundle, os.O_RDONLY)
+        self.addCleanup(os.close, leaf)
+        uid = os.getuid()
+
+        def pin():
+            with contextlib.ExitStack() as stack:
+                workspace_podman._pin(
+                    stack, str(folder), uid, owner=uid, directory=True
+                )
+
+        checks = (
+            ("storage", pin, workspace_podman.InventoryError),
+            ("devices", lambda: guarded_devices._read_bundle(bundle), ValueError),
+            (
+                "registry",
+                lambda: workspace_uninstall._verify_owner(
+                    os.fstat(fd), fd, owned=True
+                ),
+                workspace_uninstall.WorkspacePlanError,
+            ),
+            (
+                "studio folder",
+                lambda: web_ssl._check_dir_stat(os.fstat(fd), fd),
+                web_ssl.WebSSLError,
+            ),
+        )
+        real = layout.writable_by_others
+
+        def below_tmp(info, target):
+            # The device check allows no sticky ancestor, and the fixture has one.
+            return not info.st_mode & stat.S_ISVTX and real(info, target)
+
+        for name, check, refused in checks:
+            with (
+                self.subTest(name),
+                patch.object(layout, "writable_by_others", side_effect=below_tmp),
+            ):
+                with group(True):
+                    check()
+                with group(False), self.assertRaises(refused):
+                    check()
+        with group(True):
+            self.assertTrue(
+                web_ssl._is_owner_regular(os.fstat(leaf), leaf, strict_mode=False)
+            )
+        with group(False):
+            self.assertFalse(
+                web_ssl._is_owner_regular(os.fstat(leaf), leaf, strict_mode=False)
+            )
 
     def test_write_for_everyone_is_refused_and_owner_only_asks_nobody(self):
         target = self.root / "item"
