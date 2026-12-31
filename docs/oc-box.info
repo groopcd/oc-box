@@ -4209,10 +4209,11 @@ conversations sync did not cover: from any other folder, or left in the
 database of the other OpenCode major after a version change.  If it
 finds some, or cannot look, it deletes nothing and lists them.  ‘oc-box
 backup’ keeps all of them.  Those from other folders can also be saved
-as files: with the workspace open, run ‘opencode session export ID >
-FILE’ (1.x: ‘opencode export ID > FILE’) in ‘oc-box terminal’.  Export
-cannot see the other major's database.  Then purge with
-‘--discard-unsynced’.  Empty conversations and subagents' do not count.
+as files in ‘oc-box terminal’: with the workspace open, run ‘opencode
+session export ID > FILE’; on 1.x, with the workspace closed, run
+‘opencode export ID > FILE’.  Export cannot see the other major's
+database.  Then purge with ‘--discard-unsynced’.  Empty conversations
+and subagents' do not count.
 
 A workspace whose first setup never created a container holds no
 conversations and is removed without the option.  So is an unfinished
@@ -9224,20 +9225,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7239
 Node: Commands13416
-Node: Options312912
-Node: Lifecycle and persistence422513
-Node: Distribution images426194
-Node: Sessions and recovery431853
-Node: Devices and host permissions439523
-Node: Resource reports441880
-Node: Configuration and environment444860
-Node: Files466051
-Node: Exit status477049
-Node: Examples478457
-Node: Troubleshooting480625
-Node: Installation and manuals496288
-Node: Authors and license507079
-Node: See also507686
+Node: Options312945
+Node: Lifecycle and persistence422546
+Node: Distribution images426227
+Node: Sessions and recovery431886
+Node: Devices and host permissions439556
+Node: Resource reports441913
+Node: Configuration and environment444893
+Node: Files466084
+Node: Exit status477082
+Node: Examples478490
+Node: Troubleshooting480658
+Node: Installation and manuals496321
+Node: Authors and license507112
+Node: See also507719
 
 End Tag Table
 
