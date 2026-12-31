@@ -14,9 +14,10 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 if __package__:
-    from . import log_config, vault
+    from . import host_file_open_policy, log_config, vault
     from .backup_crypto import MAX_SMALL, BackupError
 else:
+    import host_file_open_policy
     import log_config
     import vault
     from backup_crypto import MAX_SMALL, BackupError
@@ -106,28 +107,17 @@ def mount_id(fd):
     raise HostPayloadError(_UNSAFE) from None
 
 
-def _writable_by_others(info, target):
-    # Loaded only for something group-writable, such as under Ubuntu's umask.
-    if not info.st_mode & 0o022:
-        return False
-    if __package__:
-        from . import host_file_open_policy
-    else:
-        import host_file_open_policy
-    return host_file_open_policy.writable_by_others(info, target)
-
-
 def _check_directory(info, target, *, leaf, private=False):
     uid = os.getuid()
     if not stat.S_ISDIR(info.st_mode):
         raise HostPayloadError(_UNSAFE)
     if leaf:
         if info.st_uid != uid or (
-            info.st_mode & 0o077 if private else _writable_by_others(info, target)
+            info.st_mode & 0o077 if private else host_file_open_policy.writable_by_others(info, target)
         ):
             raise HostPayloadError(_UNSAFE)
     elif info.st_uid not in (0, uid) or (
-        _writable_by_others(info, target) and not info.st_mode & stat.S_ISVTX
+        host_file_open_policy.writable_by_others(info, target) and not info.st_mode & stat.S_ISVTX
     ):
         raise HostPayloadError(_UNSAFE)
 
@@ -396,7 +386,7 @@ def _read_file(parent, name, fd, info, limit, *, private=False):
         or info.st_uid != os.getuid()
         or info.st_nlink != 1
         or info.st_mode & (0o7077 if private else 0o7000)
-        or (not private and _writable_by_others(info, fd))
+        or (not private and host_file_open_policy.writable_by_others(info, fd))
         or not 0 <= info.st_size <= limit
     ):
         raise HostPayloadError(_UNSAFE)

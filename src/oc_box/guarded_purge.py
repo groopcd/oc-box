@@ -16,6 +16,7 @@ if __package__:
         history_reader,
         history_recovery,
         runtime_safeguard as runtime,
+        host_file_open_policy,
         stale_cleanup,
         workspace_control as control,
         workspace_identity,
@@ -28,6 +29,7 @@ else:
     import guarded_discard as disposal
     import history_reader
     import history_recovery
+    import host_file_open_policy
     import runtime_safeguard as runtime
     import stale_cleanup
     import workspace_control as control
@@ -864,7 +866,7 @@ def _project_marker(box, registration, data):
         _require(
             stat.S_ISREG(original.st_mode)
             and original.st_uid == os.geteuid()
-            and not original.st_mode & 0o022
+            and not host_file_open_policy.writable_by_others(original, marker_fd)
             and original.st_nlink == 1
             and original.st_size <= 64
             and registry._mount_id(marker_fd) == stamp[2],

@@ -14,6 +14,11 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 
+if __package__:
+    from . import host_file_open_policy
+else:
+    import host_file_open_policy
+
 _CONFIG_LIMIT = 64 * 1024
 _CONFIG_NAME = "config.json"
 # The updater owns the other writable keys in this same file.
@@ -105,25 +110,14 @@ def _config_directory():
     return base / "oc-box"
 
 
-def _writable_by_others(info, target):
-    # Loaded only for something group-writable, such as under Ubuntu's umask.
-    if not info.st_mode & 0o022:
-        return False
-    if __package__:
-        from . import host_file_open_policy
-    else:
-        import host_file_open_policy
-    return host_file_open_policy.writable_by_others(info, target)
-
-
 def _check_config_directory(fd, *, leaf=False):
     info = os.fstat(fd)
     uid = os.getuid()
     if leaf:
-        if info.st_uid != uid or _writable_by_others(info, fd):
+        if info.st_uid != uid or host_file_open_policy.writable_by_others(info, fd):
             raise ValueError
     elif info.st_uid not in (0, uid) or (
-        _writable_by_others(info, fd) and not info.st_mode & stat.S_ISVTX
+        host_file_open_policy.writable_by_others(info, fd) and not info.st_mode & stat.S_ISVTX
     ):
         # A sticky root-owned /tmp-like ancestor is safe when each child
         # must itself belong to the user or root.
@@ -196,7 +190,7 @@ def _check_config_file(info, target=None):
         or (
             info.st_mode & 0o022
             if target is None
-            else _writable_by_others(info, target)
+            else host_file_open_policy.writable_by_others(info, target)
         )
         or info.st_nlink != 1
         or not 0 <= info.st_size <= _CONFIG_LIMIT

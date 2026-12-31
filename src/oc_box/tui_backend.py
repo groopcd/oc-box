@@ -26,6 +26,7 @@ import weakref
 
 if __package__:
     from . import (
+        host_file_open_policy,
         opencode_compat,
         runtime_safeguard,
         session_terminal,
@@ -34,6 +35,7 @@ if __package__:
         workspace_service,
     )
 else:
+    import host_file_open_policy
     import opencode_compat
     import runtime_safeguard
     import session_terminal
@@ -162,14 +164,6 @@ def _open_no_follow_dir(target):
                 os.close(current)
 
 
-def _writable_by_others(info, target):
-    if __package__:
-        from . import host_file_open_policy
-    else:
-        import host_file_open_policy
-    return host_file_open_policy.writable_by_others(info, target)
-
-
 def _host_service_present(env):
     """Return True if the host OpenCode state dir has any service*.json (or is unverifiable)."""
     if not isinstance(env, dict):
@@ -196,7 +190,7 @@ def _host_service_present(env):
             return True
         if hasattr(os, "getuid") and info.st_uid != os.getuid():
             return True
-        if _writable_by_others(info, fd):
+        if host_file_open_policy.writable_by_others(info, fd):
             return True
         identity = (info.st_dev, info.st_ino)
         with os.scandir(fd) as entries:

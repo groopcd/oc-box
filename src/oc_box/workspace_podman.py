@@ -18,8 +18,10 @@ import time
 from types import MappingProxyType
 
 if __package__:
+    from . import host_file_open_policy
     from . import workspace_uninstall as review
 else:
+    import host_file_open_policy
     import workspace_uninstall as review
 
 
@@ -211,7 +213,7 @@ def _path_fd(path, uid, *, directory=False):
                 info.st_uid not in (0, uid)
                 or stat.S_ISLNK(info.st_mode)
                 or (
-                    info.st_mode & 0o022
+                    host_file_open_policy.writable_by_others(info, fd)
                     and not (
                         parent and info.st_uid == 0 and info.st_mode & stat.S_ISVTX
                     )

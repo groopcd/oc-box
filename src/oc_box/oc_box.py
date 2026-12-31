@@ -53,6 +53,7 @@ if __package__:
         history_sync_engine,
         history_sync_reporting,
         host_environment,
+        host_file_open_policy,
         lifecycle_output,
         log_config,
         native_tabs,
@@ -82,6 +83,7 @@ else:
     import history_sync_engine
     import history_sync_reporting
     import host_environment
+    import host_file_open_policy
     import lifecycle_output
     import log_config
     import native_tabs
@@ -4037,14 +4039,6 @@ def rewrite_config(value, key=None):
     )
 
 
-def _writable_by_others(info, target):
-    if __package__:
-        from . import host_file_open_policy
-    else:
-        import host_file_open_policy
-    return host_file_open_policy.writable_by_others(info, target)
-
-
 def image_preview_cli_config():
     """Freeze the unchanged CLI base for seeding, never a persistent opt-in."""
     source = _config_home() / "opencode"
@@ -4064,7 +4058,7 @@ def image_preview_cli_config():
         if directory is not None:
             try:
                 info = os.fstat(directory)
-                if info.st_uid != os.getuid() or _writable_by_others(info, directory):
+                if info.st_uid != os.getuid() or host_file_open_policy.writable_by_others(info, directory):
                     raise BoxError(refusal)
                 try:
                     descriptor = os.open(
@@ -4081,7 +4075,7 @@ def image_preview_cli_config():
                             not stat.S_ISREG(info.st_mode)
                             or info.st_uid != os.getuid()
                             or info.st_nlink != 1
-                            or _writable_by_others(info, stream.fileno())
+                            or host_file_open_policy.writable_by_others(info, stream.fileno())
                         ):
                             raise BoxError(refusal)
                         text = stream.read()
