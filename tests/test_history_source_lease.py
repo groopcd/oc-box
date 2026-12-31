@@ -3829,6 +3829,8 @@ print("flat-history-source-ok")
                 "lifecycle_output.py",
                 "native_runtime_guard.py",
                 "runtime_slot.py",
+                "host_file_open_policy.py",
+                "host_environment.py",
                 "startup_output.py",
                 "workspace_control.py",
                 "opencode_v2_io.py",
