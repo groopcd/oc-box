@@ -1328,7 +1328,7 @@ class LiveExportWorker:
     def __exit__(self, exc_type, exc, tb):
         try:
             self.close()
-        except LiveWorkerError as cleanup:
+        except LiveWorkerError:
             if exc is None:
                 raise
             exc.history_source_cleanup_failed = True

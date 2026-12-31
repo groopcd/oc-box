@@ -1139,7 +1139,7 @@ def validate_manifest(box, value):
         raise BackupError("Invalid standalone workspace configuration in backup.")
     if config.get("opencode_version") is not None:
         try:
-            canonical = box.opencode_compat.version(config["opencode_version"])
+            box.opencode_compat.version(config["opencode_version"])
         except (ValueError, TypeError, AttributeError) as exc:
             raise BackupError("Invalid archived OpenCode release identity.") from exc
         if config.get("standalone") is True:
