@@ -57,6 +57,7 @@ class FactoryCliTests(unittest.TestCase):
         said = self.shown("status")
         self.assertIn("Factory is not running", said)
         self.assertIn("factory runs", said)
+        self.assertIn("once the workspace is open ('oc-box start')", said)
         # One that is there but does not answer is not called stopped.
         self.orch.side_effect = factory_client.FactoryError("unverified")
         self.assertIn("did not answer", self.shown("status"))
