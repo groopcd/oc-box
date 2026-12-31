@@ -4156,8 +4156,9 @@ preferences. A preview or failed upgrade does not save a new preference.
 
 For GitHub (curl) installations, upgrading and uninstalling refuse when someone
 other than you can write to the installation folders; a personal group, Ubuntu's
-default, is fine. `oc-box` then prints the `chmod` command. An installation made
-by an older release under a
+default, is fine. `oc-box` then prints the `chmod` command and asks you to rerun
+the public installer, since the installed program may have been changed. An
+installation made by an older release under a
 `002` umask may not be able to upgrade itself at all: run the public installer
 again, which also restores `--uninstall`.
 

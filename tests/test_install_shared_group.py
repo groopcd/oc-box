@@ -104,7 +104,7 @@ class SharedGroupInstallTests(unittest.TestCase):
             )
         self.assertIsNone(review.installation)
         self.assertIn("chmod go-w ~/.local", review.render())
-        self.assertIn("oc-box upgrade --force", review.render())
+        self.assertIn("rerun the verified installer", review.render())
 
 
 class SharedWriteRuleTests(unittest.TestCase):
@@ -125,6 +125,13 @@ class SharedWriteRuleTests(unittest.TestCase):
                         expected,
                     )
         own.assert_called_once()
+
+    def test_group_write_on_another_user_s_file_is_not_overlooked(self):
+        info = SimpleNamespace(
+            st_mode=stat.S_IFREG | 0o775, st_uid=os.getuid() + 1, st_gid=os.getgid()
+        )
+        with group(True):
+            self.assertTrue(reader._writable_by_others(info, "/nonexistent"))
 
     def test_an_access_list_is_seen_through_a_path_only_descriptor(self):
         folder = self.root / "folder"

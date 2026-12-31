@@ -4594,9 +4594,10 @@ does not save a new preference.
 For GitHub (curl) installations, upgrading and uninstalling refuse when
 someone other than you can write to the installation folders; a personal
 group, Ubuntu's default, is fine.  ‘oc-box’ then prints the ‘chmod’
-command.  An installation made by an older release under a ‘002’ umask
-may not be able to upgrade itself at all: run the public installer
-again, which also restores ‘--uninstall’.
+command and asks you to rerun the public installer, since the installed
+program may have been changed.  An installation made by an older release
+under a ‘002’ umask may not be able to upgrade itself at all: run the
+public installer again, which also restores ‘--uninstall’.
 
      oc-box upgrade --check
      oc-box upgrade --devel --check
@@ -9218,20 +9219,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7239
 Node: Commands13416
-Node: Options312465
-Node: Lifecycle and persistence422066
-Node: Distribution images425747
-Node: Sessions and recovery431406
-Node: Devices and host permissions439076
-Node: Resource reports441433
-Node: Configuration and environment444413
-Node: Files465604
-Node: Exit status476602
-Node: Examples478010
-Node: Troubleshooting480178
-Node: Installation and manuals495841
-Node: Authors and license506632
-Node: See also507239
+Node: Options312559
+Node: Lifecycle and persistence422160
+Node: Distribution images425841
+Node: Sessions and recovery431500
+Node: Devices and host permissions439170
+Node: Resource reports441527
+Node: Configuration and environment444507
+Node: Files465698
+Node: Exit status476696
+Node: Examples478104
+Node: Troubleshooting480272
+Node: Installation and manuals495935
+Node: Authors and license506726
+Node: See also507333
 
 End Tag Table
 
