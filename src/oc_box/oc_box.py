@@ -8588,10 +8588,13 @@ def purge(path, data, args, *, before_effects=None):
     sync_source = inspect_owned(data) if sync_expected and project.is_dir() else None
     # 'sync' recreates a missing container, so what is only in the volume can
     # still be copied. It cannot for a directory that is no longer this
-    # workspace's, which purge still has to be able to clean up.
+    # workspace's, which purge still has to be able to clean up. A record with
+    # no "ready" field never had a container, so nothing ran in it, and a failed
+    # first setup must stay removable.
     if (
         sync_expected
         and sync_source is None
+        and ("ready" in data or session_state(path).get("sessions"))
         and _project_marker_matches()
         and _home_volume_exists(data)
     ):

@@ -948,6 +948,10 @@ class WorkspaceTests(unittest.TestCase):
     def completed(self, code):
         return subprocess.CompletedProcess([], code, "", "")
 
+    def record(self, **fields):
+        self.data.update(fields)
+        box.atomic_json(self.path, self.data)
+
     def purge_without_container(self, volume, **options):
         args = argparse.Namespace(yes=True, all=False, delete_sessions=False)
         for name, value in options.items():
@@ -970,6 +974,7 @@ class WorkspaceTests(unittest.TestCase):
     def test_purge_refuses_when_sync_could_still_read_a_missing_containers_volume(
         self,
     ):
+        self.record(ready=True)
         with self.assertRaisesRegex(
             box.BoxError, "nothing was deleted.*oc-box sync --workspace"
         ):
@@ -983,6 +988,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertTrue((self.project / box.MARKER).exists())
 
     def test_purge_stops_when_it_cannot_tell_whether_the_volume_exists(self):
+        self.record(ready=True)
         with self.assertRaisesRegex(box.BoxError, "private home volume"):
             self.purge_without_container(volume=125)
         self.remove.assert_not_called()
@@ -1003,7 +1009,34 @@ class WorkspaceTests(unittest.TestCase):
                 self.project.mkdir(exist_ok=True)
                 self.path, self.data = box.create_workspace(self.project, "tumbleweed")
 
+    def test_purge_removes_a_workspace_whose_first_setup_never_made_a_container(
+        self,
+    ):
+        self.assertNotIn("ready", self.data)
+        self.purge_without_container(volume=0)
+        self.remove.assert_called_once()
+
+    def test_purge_keeps_restored_or_recorded_conversations_without_a_container(
+        self,
+    ):
+        # A portable restore is not ready yet, but its volume is already filled.
+        cases = {
+            "restored": lambda: self.record(ready=False),
+            "recorded": lambda: box.atomic_json(
+                box.session_file(self.path), {"sessions": ["ses_one"], "last": None}
+            ),
+        }
+        for name, prepare in cases.items():
+            with self.subTest(name=name):
+                self.data.pop("ready", None)
+                self.record()
+                prepare()
+                with self.assertRaisesRegex(box.BoxError, "nothing was deleted"):
+                    self.purge_without_container(volume=0)
+                self.remove.assert_not_called()
+
     def test_purge_of_sessions_does_not_need_the_container(self):
+        self.record(ready=True)
         output = self.purge_without_container(volume=0, delete_sessions=True)
         self.remove.assert_called_once()
         self.assertNotIn("final history sync", output)

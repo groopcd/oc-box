@@ -3773,7 +3773,8 @@ a final history sync while the project and container exist. If that sync fails,
 the private volume is retained for recovery. If the container is missing but the
 private volume remains, for example after `podman system prune`, plain purge
 refuses and deletes nothing: run `oc-box sync`, which recreates the container,
-then purge again. If the project was already deleted, or its directory now
+then purge again. A workspace whose first setup never created a container holds
+no conversations and is removed as before. If the project was already deleted, or its directory now
 belongs to another workspace, there is no final sync; the last host archives
 remain and purge says so. For a **standalone**
 workspace, conversations, configuration, and authentication live only in the

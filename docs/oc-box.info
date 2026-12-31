@@ -4187,16 +4187,17 @@ the project and container exist.  If that sync fails, the private volume
 is retained for recovery.  If the container is missing but the private
 volume remains, for example after ‘podman system prune’, plain purge
 refuses and deletes nothing: run ‘oc-box sync’, which recreates the
-container, then purge again.  If the project was already deleted, or its
-directory now belongs to another workspace, there is no final sync; the
-last host archives remain and purge says so.  For a **standalone**
-workspace, conversations, configuration, and authentication live only in
-the container's private home volume and are not mirrored to host
-OpenCode: purge skips host history sync and permanently deletes that
-container-local state while retaining host project files (unless ‘--all’
-is given).  Back up a standalone workspace with ‘oc-box backup’ before
-purging it if you want to preserve its conversations, configuration, or
-auth.
+container, then purge again.  A workspace whose first setup never
+created a container holds no conversations and is removed as before.  If
+the project was already deleted, or its directory now belongs to another
+workspace, there is no final sync; the last host archives remain and
+purge says so.  For a **standalone** workspace, conversations,
+configuration, and authentication live only in the container's private
+home volume and are not mirrored to host OpenCode: purge skips host
+history sync and permanently deletes that container-local state while
+retaining host project files (unless ‘--all’ is given).  Back up a
+standalone workspace with ‘oc-box backup’ before purging it if you want
+to preserve its conversations, configuration, or auth.
 
 Before removing the active registry, plain purge also retains its
 verified archive JSON files and minimal workspace/project provenance
@@ -9181,20 +9182,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7218
 Node: Commands13395
-Node: Options311402
-Node: Lifecycle and persistence420423
-Node: Distribution images423926
-Node: Sessions and recovery429585
-Node: Devices and host permissions437255
-Node: Resource reports439612
-Node: Configuration and environment442592
-Node: Files463783
-Node: Exit status474781
-Node: Examples476189
-Node: Troubleshooting478357
-Node: Installation and manuals494020
-Node: Authors and license504811
-Node: See also505418
+Node: Options311508
+Node: Lifecycle and persistence420529
+Node: Distribution images424032
+Node: Sessions and recovery429691
+Node: Devices and host permissions437361
+Node: Resource reports439718
+Node: Configuration and environment442698
+Node: Files463889
+Node: Exit status474887
+Node: Examples476295
+Node: Troubleshooting478463
+Node: Installation and manuals494126
+Node: Authors and license504917
+Node: See also505524
 
 End Tag Table
 
