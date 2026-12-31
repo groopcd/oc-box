@@ -17,6 +17,7 @@ the folders are synced.
 place) pairs of originals set aside in the Git folder.
 """
 
+import bisect
 import contextlib
 import ctypes
 import errno
@@ -573,7 +574,14 @@ def _plan(
             code = problems[0][0]
             raise ApplyError(code, [path for found, path in problems if found == code])
 
-    staged_folders = {p for path in index if path not in gone for p in parents(path)}
+    # Sorted, to see what is below a path without spelling out the folders of
+    # every staged path: the workspace writes the index, and sets no limit.
+    staged = sorted(path for path in index if path not in gone)
+
+    def holds_staged(folder):
+        at = bisect.bisect_left(staged, folder + "/")
+        return at < len(staged) and staged[at].startswith(folder + "/")
+
     for path, (old, _, _) in sorted(entries.items()):
         if writeset.gitlinks.intersection(parents(path)):
             problems.append(("submodule", path))
@@ -586,7 +594,7 @@ def _plan(
         if index.get(path) != expected or (
             old is None
             and (
-                path in staged_folders
+                holds_staged(path)
                 or any(p in index and p not in gone for p in parents(path))
             )
         ):

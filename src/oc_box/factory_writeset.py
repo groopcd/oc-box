@@ -78,6 +78,8 @@ def unsafe_path(path):
 
 def link_target(path, data):
     """Path parts an in-tree relative link leads to, or None."""
+    if len(data) > 4 * _PATH_BYTES:  # too long in any encoding, so not decoded
+        return None
     try:
         target = data.decode("utf-8")
     except UnicodeError:
@@ -217,6 +219,23 @@ def _header(stream):
     return json.loads(line)
 
 
+def _path(value):
+    """A record's path, refused over a size limit before anything is made of it:
+    spelling out the folders above a path of thousands of parts takes gigabytes.
+    A name that is not UTF-8 passes here and is shown as blocked."""
+    if type(value) is not str or not value:
+        raise ResultError("path")
+    data = value.encode("utf-8", "surrogateescape")
+    parts = data.split(b"/", _DEPTH_LIMIT)
+    if (
+        len(data) > _PATH_BYTES
+        or len(parts) > _DEPTH_LIMIT
+        or max(map(len, parts)) > _NAME_BYTES
+    ):
+        raise ResultError("path")
+    return value
+
+
 def _content(stream, size, room):
     if type(size) is not int or not 0 <= size <= room:
         raise ResultError("size")
@@ -234,7 +253,7 @@ def read_export(stream, base):
         if not OBJECT.fullmatch(base) or _header(stream) != _EXPORT:
             raise ResultError("shape")
         algorithm = "sha1" if len(base) == 40 else "sha256"
-        objects, trees, shown = {}, 0, 0
+        objects, trees, shown, blobs = {}, 0, 0, 0
         items, crlf, total = [], set(), 0
         while (head := _header(stream)) != ["end"]:
             if head[0] == "object":
@@ -242,6 +261,9 @@ def read_export(stream, base):
                 if kind not in ("commit", "tree", "blob"):
                     raise ResultError("object")
                 blob = kind == "blob"
+                blobs += blob
+                if blobs > MAX_ENTRIES:  # one old content for each entry
+                    raise ResultError("object")
                 room = MAX_CONTENT - shown if blob else OBJECT_LIMIT - trees
                 content = _content(stream, size, room)
                 shown, trees = shown + blob * size, trees + (not blob) * size
@@ -250,7 +272,7 @@ def read_export(stream, base):
                 _, path, mode, size = head
                 if len(items) >= MAX_ENTRIES:
                     raise ResultError("entries")
-                content = b""
+                path, content = _path(path), b""
                 if mode is not None:
                     if mode not in MODES:
                         raise ResultError("mode")
@@ -261,7 +283,7 @@ def read_export(stream, base):
                 items.append((path, mode, content))
             elif head[0] == "crlf" and len(crlf) < MAX_ENTRIES:
                 _, path = head
-                crlf.add(path)
+                crlf.add(_path(path))
             else:
                 raise ResultError("shape")
         if stream.read(1) or not items:
@@ -269,7 +291,7 @@ def read_export(stream, base):
         proof = _Base(base, objects)
         entries, before, gitlinks = {}, {}, set()
         for path, mode, content in items:
-            if type(path) is not str or not path or path in entries:
+            if path in entries:
                 raise ResultError("path")
             old = proof.lookup(path, gitlinks)
             if old is not None and old[0] not in MODES:

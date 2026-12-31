@@ -6,6 +6,7 @@ import random
 import shutil
 import subprocess
 import tempfile
+import tracemalloc
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -175,6 +176,68 @@ class ReadExportTests(unittest.TestCase):
         # A blob passed off as the base commit.
         blob = object_id(b"blob", b"a\n")
         self.refused(repository.export(entries), blob)
+
+    def refused_cheaply(self, data, base):
+        """Refused having held little more than the export's own lines."""
+        stream = io.BytesIO(data)
+        tracemalloc.start()
+        try:
+            with self.assertRaises(writesets.ResultError):
+                writesets.read_export(stream, base)
+            self.assertLess(tracemalloc.get_traced_memory()[1], 2 * 1024 * 1024)
+        finally:
+            tracemalloc.stop()
+
+    def test_a_path_over_a_limit_is_refused_before_it_is_expanded(self):
+        repository = Repository(FILES)
+        good = ("app.py", b"value = 2\n")
+        # The folders above this one path take 256 MiB to spell out.
+        longest = "a/" * 16000 + "f"
+        self.refused_cheaply(repository.export([(longest, b"")]), repository.base)
+        self.refused_cheaply(repository.export([good], crlf=[longest]), repository.base)
+        # Many paths, none of which may be kept to be looked at later.
+        many = [(f"{number}/" + "a" * 30000, b"") for number in range(500)]
+        self.refused_cheaply(repository.export(many), repository.base)
+        self.refused_cheaply(
+            repository.export([good], crlf=[path for path, _ in many]),
+            repository.base,
+        )
+        for over in (
+            "a/" * 64 + "f",  # 65 parts
+            "/".join(["a" * 255] * 8) + "/b",  # 2,049 bytes
+            "a" * 256,
+            "\u00e9" * 128,  # 256 bytes
+        ):
+            with self.subTest(over=len(over)):
+                self.refused(repository.export([(over, b"")]), repository.base)
+                self.refused(repository.export([good], crlf=[over]), repository.base)
+        for most in (
+            "a/" * 63 + "f",
+            "/".join(["a" * 255] * 8),  # 2,047 bytes
+            "a" * 255,
+            "caf\udce9",  # not UTF-8: shown as blocked, as before
+        ):
+            with self.subTest(most=len(most)):
+                writeset = read(repository.export([(most, b"")]), repository.base)[0]
+                self.assertIn(most, writeset.entries)
+
+    def test_only_one_old_content_for_each_entry_is_kept(self):
+        repository = Repository(FILES)
+        spare = [["blob", b64(b"%d" % number)] for number in range(8)]
+        data = repository.export(
+            [("app.py", b"value = 2\n")], objects=repository.objects + spare
+        )
+        with unittest.mock.patch.object(writesets, "MAX_ENTRIES", 8):
+            self.refused(data, repository.base)
+
+    def test_a_link_target_is_measured_before_it_is_decoded(self):
+        data = b"a" * (16 * 1024 * 1024)
+        tracemalloc.start()
+        try:
+            self.assertIsNone(writesets.link_target("link", data))
+            self.assertLess(tracemalloc.get_traced_memory()[1], 1024 * 1024)
+        finally:
+            tracemalloc.stop()
 
     def test_malformed_results_are_refused(self):
         repository = Repository(FILES)

@@ -1111,11 +1111,34 @@ class HardeningTests(CheckoutFixture):
                 record.unlink()
 
     def test_paths_too_deep_or_long_to_write_are_refused(self):
+        # The workspace's writer builds its write set without the host's reader,
+        # so the writer refuses these itself.
+        old = tuple(self.committed("app.py"))
         for path in ("d/" * 70 + "f", "zz/" + "n" * 300, "/".join(["n" * 200] * 11)):
             with self.subTest(path=path[:20]):
-                payload = self.payload(("app.py", None), (path, b"x"))
-                self.assert_refused("unsafe", payload)
+                entries = {
+                    "app.py": (old, None, b""),
+                    path: (None, "100644", b"x"),
+                }
+                writeset = factory_writeset.WriteSet(self.base, entries)
+                before = snapshot(self.project)
+                with self.assertRaises(checkout.ApplyError) as raised:
+                    checkout.apply(str(self.project), writeset, journal=self.journal)
+                self.assertEqual(raised.exception.code, "unsafe")
+                self.assertEqual(snapshot(self.project), before)
         self.assert_no_leftovers()
+
+    def test_a_file_staged_below_a_new_file_is_refused(self):
+        # Only the index holds it: nothing on disk shows it.
+        for name in ("place/staged", "place.txt", "place-other/staged"):
+            self.write(name, b"mine\n")
+        git(self.project, "add", "place/staged", "place.txt", "place-other")
+        (self.project / "place/staged").unlink()
+        (self.project / "place").rmdir()
+        payload = self.payload(("place", b"x\n"))
+        self.assert_refused("dirty", payload, ["place"])
+        git(self.project, "rm", "-q", "--cached", "place/staged")
+        self.assertEqual(self.apply(payload)["state"], "applied")
 
     def test_a_folder_git_would_read_as_a_repository_is_refused(self):
         config = b'[core]\n\tpager = "touch ran; cat"\n'
@@ -2787,6 +2810,31 @@ class LimitTests(CheckoutFixture):
             stream.seek(0)
             peak = self.peak(lambda: factory_writeset.read_export(stream, self.base))
             self.assertLess(peak, 64 + 8)  # the content once, and no export
+
+    def test_the_index_is_not_spelled_out_folder_by_folder(self):
+        # The workspace writes the index; spelled out, this path takes 256 MiB.
+        longest = "a/" * 16000 + "f"
+        oid = git(self.project, "rev-parse", "HEAD:keep.txt")
+        subprocess.run(
+            ["git", "-C", str(self.project), "update-index", "--index-info"],
+            input=f"100644 {oid}\t{longest}\n".encode(),
+            env=GIT_ENV,
+            check=True,
+        )
+        writeset = self.writeset(self.payload(("new/file", b"x\n")))
+        with (
+            unittest.mock.patch.multiple(
+                checkout.gitstate, _INDEX_LIMIT=self.MIB, _PACKED_LIMIT=self.MIB
+            ),
+            unittest.mock.patch.object(checkout, "_JOURNAL_LIMIT", self.MIB),
+        ):
+            peak = self.peak(
+                lambda: checkout.apply(
+                    str(self.project), writeset, journal=self.journal
+                )
+            )
+        self.assertLess(peak, 8)
+        self.assertEqual((self.project / "new/file").read_bytes(), b"x\n")
 
     def test_crlf_endings_are_compared_in_pieces(self):
         data = b"a line of text\r\n" * (2 * self.MIB)
