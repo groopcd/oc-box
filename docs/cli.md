@@ -2256,7 +2256,8 @@ Sync covers the project folder and, on 2.x, its git repository. After the final
 sync, plain purge also looks in the workspace for main conversations sync did
 not cover: from any other folder, or left in the database of the other OpenCode
 major after a version change. If it finds some, or cannot look, it deletes
-nothing and lists them. `oc-box backup` keeps all of them. Those from other
+nothing, and shows the IDs of up to ten it found. `oc-box backup` keeps all of
+them. Those from other
 folders can also be saved as files in `oc-box terminal`: with the workspace open,
 run `opencode session export ID > FILE`; on 1.x, with the workspace closed, run
 `opencode export ID > FILE`. Export cannot see the other major's database. Then purge with
@@ -5192,9 +5193,9 @@ questions or bypass permissions on other commands. Example:
 
 Purge-only, without `--delete-sessions` or `--all`. Remove the workspace even
 though its conversations cannot be copied to the host first: the container or
-project directory is missing or unrecognised, or the final sync fails or cannot
-run. A final
-sync is still attempted when one is possible. What is not already on the host is
+project directory is missing or unrecognised, the final sync fails or cannot
+run, or conversations that sync does not cover are found or cannot be checked
+for. A final sync is still attempted when one is possible. What is not already on the host is
 permanently lost; host copies and project files are kept. It does not apply to
 runtime-guarded workspaces. See [purge](#purge).
 

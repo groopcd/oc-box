@@ -2517,13 +2517,13 @@ Sync covers the project folder and, on 2.x, its git repository.  After
 the final sync, plain purge also looks in the workspace for main
 conversations sync did not cover: from any other folder, or left in the
 database of the other OpenCode major after a version change.  If it
-finds some, or cannot look, it deletes nothing and lists them.  ‘oc-box
-backup’ keeps all of them.  Those from other folders can also be saved
-as files in ‘oc-box terminal’: with the workspace open, run ‘opencode
-session export ID > FILE’; on 1.x, with the workspace closed, run
-‘opencode export ID > FILE’.  Export cannot see the other major's
-database.  Then purge with ‘--discard-unsynced’.  Empty conversations
-and subagents' do not count.
+finds some, or cannot look, it deletes nothing, and shows the IDs of up
+to ten it found.  ‘oc-box backup’ keeps all of them.  Those from other
+folders can also be saved as files in ‘oc-box terminal’: with the
+workspace open, run ‘opencode session export ID > FILE’; on 1.x, with
+the workspace closed, run ‘opencode export ID > FILE’.  Export cannot
+see the other major's database.  Then purge with ‘--discard-unsynced’.
+Empty conversations and subagents' do not count.
 
 A workspace whose first setup never created a container holds no
 conversations and is removed without the option.  So is an unfinished
@@ -5725,11 +5725,12 @@ OpenCode questions or bypass permissions on other commands.  Example:
 
 Purge-only, without ‘--delete-sessions’ or ‘--all’.  Remove the
 workspace even though its conversations cannot be copied to the host
-first: the container or project directory is missing or unrecognised, or
-the final sync fails or cannot run.  A final sync is still attempted
-when one is possible.  What is not already on the host is permanently
-lost; host copies and project files are kept.  It does not apply to
-runtime-guarded workspaces.  See [purge](#purge).
+first: the container or project directory is missing or unrecognised,
+the final sync fails or cannot run, or conversations that sync does not
+cover are found or cannot be checked for.  A final sync is still
+attempted when one is possible.  What is not already on the host is
+permanently lost; host copies and project files are kept.  It does not
+apply to runtime-guarded workspaces.  See [purge](#purge).
 
 5.120 -discard-guarded
 ======================
@@ -7287,20 +7288,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6797
 Node: Commands12777
-Node: Options216872
-Node: Lifecycle and persistence319174
-Node: Distribution images321657
-Node: Sessions and recovery327313
-Node: Devices and host permissions334941
-Node: Resource reports337298
-Node: Configuration and environment339638
-Node: Files358745
-Node: Exit status369655
-Node: Examples371063
-Node: Troubleshooting373231
-Node: Installation and manuals386729
-Node: Authors and license397313
-Node: See also397920
+Node: Options216897
+Node: Lifecycle and persistence319274
+Node: Distribution images321757
+Node: Sessions and recovery327413
+Node: Devices and host permissions335041
+Node: Resource reports337398
+Node: Configuration and environment339738
+Node: Files358845
+Node: Exit status369755
+Node: Examples371163
+Node: Troubleshooting373331
+Node: Installation and manuals386829
+Node: Authors and license397413
+Node: See also398020
 
 End Tag Table
 

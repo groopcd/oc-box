@@ -83,10 +83,12 @@ kept.
 
 If plain purge cannot copy the conversations to your computer first, because the
 container or project folder is missing or unrecognised, or the final sync fails
-or cannot run, it deletes nothing and names the remedy. `--discard-unsynced`
-removes the workspace anyway, and what is not already on your computer is lost
-([details](../cli.md#purge)). Conversations started in an unrelated folder inside
-the workspace are never copied, so plain purge deletes them.
+or cannot run, it deletes nothing and names the remedy. Sync does not cover
+conversations started in an unrelated folder inside the workspace, or left in the
+other OpenCode major's database after a version change. If some are not on your
+computer, or it cannot check, plain purge also deletes nothing; `oc-box backup`
+keeps them. `--discard-unsynced` removes the workspace anyway, and what is not
+already on your computer is lost ([details](../cli.md#purge)).
 Shared image caches and unrelated resources remain.
 Take an [encrypted backup](backups.md) before destructive work when needed.
 
