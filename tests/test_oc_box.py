@@ -1244,8 +1244,10 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaisesRegex(box.BoxError, "Nothing was deleted"):
             self.purge_with_container(None, left=failure)
         self.remove.assert_not_called()
-        self.purge_with_container(None, left=failure, discard_unsynced=True)
+        output = self.purge_with_container(None, left=failure, discard_unsynced=True)
         self.remove.assert_called_once()
+        self.assertIn("could not be checked", output)
+        self.assertNotIn("history retained", output)
 
     def conversations(self, major, rows):
         """A container database: (id, parent, message type or None)."""
@@ -1331,6 +1333,31 @@ class WorkspaceTests(unittest.TestCase):
                     },
                 )
                 self.assertEqual(self.uncopied(), ["ses_only"])
+
+    def test_copies_made_under_the_other_major_are_on_the_host(self):
+        for major in (1, 2):
+            with self.subTest(major=major):
+                self.conversations(major, [("ses_here", None, "user")])
+                self.record()
+                self.other_database(
+                    major, ["ses_synced", "ses_hosted", "ses_listed", "ses_never"]
+                )
+                current = box.session_file(self.path)
+                other = self.path.with_name(
+                    "sessions.json" if major == 2 else "sessions-v2.json"
+                )
+                box.atomic_json(current, {"sessions": ["ses_here"], "last": None})
+                box.atomic_json(
+                    other,
+                    {
+                        # Listing alone does not show that a copy was made.
+                        "sessions": ["ses_synced", "ses_listed"],
+                        "synced": {"ses_synced": "digest"},
+                        "host_sessions": {"ses_hosted": "ses_host"},
+                        "last": None,
+                    },
+                )
+                self.assertEqual(self.uncopied(), ["ses_listed", "ses_never"])
 
     def test_an_empty_other_database_is_ignored_and_a_broken_one_is_not(self):
         self.conversations(2, [])

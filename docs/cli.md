@@ -2255,7 +2255,7 @@ Interrupting the final sync with Ctrl-C removes nothing, also with
 Sync covers the project folder and, on 2.x, its git repository. After the final
 sync, plain purge also looks in the workspace for main conversations sync did
 not cover: from any other folder, or left in the database of the other OpenCode
-major after a version change. If it finds some, or cannot look, it deletes
+major after a version change and never copied while that major was in use. If it finds some, or cannot look, it deletes
 nothing, and shows the IDs of up to ten it found. `oc-box backup` keeps all of
 them. Those from other
 folders can also be saved as files in `oc-box terminal`: with the workspace open,

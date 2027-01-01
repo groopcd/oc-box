@@ -2516,14 +2516,15 @@ Interrupting the final sync with Ctrl-C removes nothing, also with
 Sync covers the project folder and, on 2.x, its git repository.  After
 the final sync, plain purge also looks in the workspace for main
 conversations sync did not cover: from any other folder, or left in the
-database of the other OpenCode major after a version change.  If it
-finds some, or cannot look, it deletes nothing, and shows the IDs of up
-to ten it found.  ‘oc-box backup’ keeps all of them.  Those from other
-folders can also be saved as files in ‘oc-box terminal’: with the
-workspace open, run ‘opencode session export ID > FILE’; on 1.x, with
-the workspace closed, run ‘opencode export ID > FILE’.  Export cannot
-see the other major's database.  Then purge with ‘--discard-unsynced’.
-Empty conversations and subagents' do not count.
+database of the other OpenCode major after a version change and never
+copied while that major was in use.  If it finds some, or cannot look,
+it deletes nothing, and shows the IDs of up to ten it found.  ‘oc-box
+backup’ keeps all of them.  Those from other folders can also be saved
+as files in ‘oc-box terminal’: with the workspace open, run ‘opencode
+session export ID > FILE’; on 1.x, with the workspace closed, run
+‘opencode export ID > FILE’.  Export cannot see the other major's
+database.  Then purge with ‘--discard-unsynced’.  Empty conversations
+and subagents' do not count.
 
 A workspace whose first setup never created a container holds no
 conversations and is removed without the option.  So is an unfinished
@@ -7288,20 +7289,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6797
 Node: Commands12777
-Node: Options216897
-Node: Lifecycle and persistence319274
-Node: Distribution images321757
-Node: Sessions and recovery327413
-Node: Devices and host permissions335041
-Node: Resource reports337398
-Node: Configuration and environment339738
-Node: Files358845
-Node: Exit status369755
-Node: Examples371163
-Node: Troubleshooting373331
-Node: Installation and manuals386829
-Node: Authors and license397413
-Node: See also398020
+Node: Options216943
+Node: Lifecycle and persistence319320
+Node: Distribution images321803
+Node: Sessions and recovery327459
+Node: Devices and host permissions335087
+Node: Resource reports337444
+Node: Configuration and environment339784
+Node: Files358891
+Node: Exit status369801
+Node: Examples371209
+Node: Troubleshooting373377
+Node: Installation and manuals386875
+Node: Authors and license397459
+Node: See also398066
 
 End Tag Table
 
