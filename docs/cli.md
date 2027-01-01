@@ -21,8 +21,8 @@ oc-box share PATH [--project PATH | --workspace ID] [--acknowledge-risk]
 oc-box attach PATH --session ID [--project PATH | --workspace ID] [--text TEXT] [--send] [--acknowledge-risk]
 oc-box attach --broker --session ID [--project PATH | --workspace ID]
 oc-box preferences [--project PATH | --workspace ID] [--host-drop on|off] [--host-clipboard on|off] [--host-clipboard-symlinks on|off] [--host-file-open on|off] [--host-file-open-podman-args on|off] [--host-file-open-strict on|off] [--image-preview on|off] [--live-history-sync on|off] [--live-history-sync-sidebar on|off] [--features-sidebar on|off] [--factory on|off] [--factory-alerts on|off] [--factory-local-limits N|off] [--startup-logo ascii|graphics] [--json | --table]
-oc-box purge [--project PATH | --workspace ID] [--delete-sessions | --all | --discard-unsynced] [-y]
-oc-box purge --workspace ID --discard-guarded
+oc-box purge [--project PATH | --workspace ID] [--delete-sessions | --all | --discard-unsynced] [--discard-factory-results] [-y]
+oc-box purge --workspace ID --discard-guarded [--discard-factory-results]
 oc-box purge --cleanup
 oc-box list
 oc-box distros
@@ -3919,6 +3919,30 @@ and is removed without the option. So is an unfinished restore: it can never be
 started, nothing is synced from it, and the backup you restored from remains the
 source of its conversations.
 
+Every `purge` deletes the private home, where Factory keeps its results, and the
+workspace's record of its runs. So `purge`, with any of these options and from
+the dashboard too, refuses and deletes nothing while:
+
+* **results are not applied:** runs ready to apply, and runs kept after failed
+  checks. It names them. With the workspace open (`oc-box start`),
+  `oc-box factory show RUN_ID` says how to apply or discard each. To purge anyway
+  and lose them, pass `--discard-factory-results`;
+* **an apply to your checkout has not finished.** Run
+  `oc-box factory recover RUN_ID` first, with the workspace open. Where no saved
+  run names the unfinished apply, start a run, take it as far as `apply` and
+  recover that one. `--discard-factory-results` does not override this;
+* **it cannot tell,** because Factory's saved runs or the project's Git folder
+  cannot be read. `--discard-factory-results` does not override this either.
+
+If recovery cannot run at all, your original files are in `old` inside the
+`oc-box-apply` folder of the project's Git folder, as `journal` there lists them.
+Put your files right yourself and move `oc-box-apply` out of the Git folder. If
+`purge` still names the run, also move the `factory` folder out of
+`workspaces/ID/` below `~/.local/state/oc-box/` (or the configured state root),
+which forgets all of the workspace's Factory runs. A run that is still working
+has no result yet and does not stop `purge`: it ends with the workspace.
+`purge --cleanup` skips a workspace that any of this applies to, and names why.
+
 For a **standalone** workspace, conversations, configuration, and authentication
 live only in the container's private home volume and are not mirrored to host
 OpenCode: purge skips host history sync and permanently deletes that
@@ -7013,9 +7037,21 @@ attempted when one is possible. What is not already on the host is permanently
 lost; host copies and project files are kept. It does not apply to
 runtime-guarded workspaces. See [purge](#purge).
 
+### --discard-factory-results
+
+Purge-only. Remove the workspace although Factory results in it are not applied:
+runs ready to apply and runs kept after failed checks are lost with it. It is
+separate from `--discard-unsynced`, which concerns conversations. It does not
+override an unfinished apply, which `oc-box factory recover RUN_ID` settles, or
+records that cannot be read. It works with plain, `--all`, `--delete-sessions`,
+guarded and `--discard-guarded` purges, not with `--cleanup`. See
+[purge](#purge). Example:
+`oc-box purge --workspace WORKSPACE_ID --discard-factory-results`.
+
 ### --discard-guarded
 
-Purge-only. With `--workspace WORKSPACE_ID` and no other options, remove the
+Purge-only. With `--workspace WORKSPACE_ID` and no other option except
+`--discard-factory-results`, remove the
 verified stopped guarded container and its private home without startup or final
 history sync. Type `DISCARD WORKSPACE_ID` on the controlling terminal after
 reviewing the targets. The private home may contain unsynced conversations; the

@@ -22,8 +22,8 @@ oc\-box share PATH [\-\-project PATH | \-\-workspace ID] [\-\-acknowledge\-risk]
 oc\-box attach PATH \-\-session ID [\-\-project PATH | \-\-workspace ID] [\-\-text TEXT] [\-\-send] [\-\-acknowledge\-risk]
 oc\-box attach \-\-broker \-\-session ID [\-\-project PATH | \-\-workspace ID]
 oc\-box preferences [\-\-project PATH | \-\-workspace ID] [\-\-host\-drop on|off] [\-\-host\-clipboard on|off] [\-\-host\-clipboard\-symlinks on|off] [\-\-host\-file\-open on|off] [\-\-host\-file\-open\-podman\-args on|off] [\-\-host\-file\-open\-strict on|off] [\-\-image\-preview on|off] [\-\-live\-history\-sync on|off] [\-\-live\-history\-sync\-sidebar on|off] [\-\-features\-sidebar on|off] [\-\-factory on|off] [\-\-factory\-alerts on|off] [\-\-factory\-local\-limits N|off] [\-\-startup\-logo ascii|graphics] [\-\-json | \-\-table]
-oc\-box purge [\-\-project PATH | \-\-workspace ID] [\-\-delete\-sessions | \-\-all | \-\-discard\-unsynced] [\-y]
-oc\-box purge \-\-workspace ID \-\-discard\-guarded
+oc\-box purge [\-\-project PATH | \-\-workspace ID] [\-\-delete\-sessions | \-\-all | \-\-discard\-unsynced] [\-\-discard\-factory\-results] [\-y]
+oc\-box purge \-\-workspace ID \-\-discard\-guarded [\-\-discard\-factory\-results]
 oc\-box purge \-\-cleanup
 oc\-box list
 oc\-box distros
@@ -1449,6 +1449,16 @@ Sync covers the project folder and, on 2.x, its git repository. After the final 
 .PP
 A workspace whose first setup never created a container holds no conversations and is removed without the option. So is an unfinished restore: it can never be started, nothing is synced from it, and the backup you restored from remains the source of its conversations.
 .PP
+Every \fBpurge\fR deletes the private home, where Factory keeps its results, and the workspace's record of its runs. So \fBpurge\fR, with any of these options and from the dashboard too, refuses and deletes nothing while:
+.IP "\(bu" 2
+**results are not applied:** runs ready to apply, and runs kept after failed checks. It names them. With the workspace open (\fBoc\-box start\fR), \fBoc\-box factory show RUN_ID\fR says how to apply or discard each. To purge anyway and lose them, pass \fB\-\-discard\-factory\-results\fR;
+.IP "\(bu" 2
+**an apply to your checkout has not finished.** Run \fBoc\-box factory recover RUN_ID\fR first, with the workspace open. Where no saved run names the unfinished apply, start a run, take it as far as \fBapply\fR and recover that one. \fB\-\-discard\-factory\-results\fR does not override this;
+.IP "\(bu" 2
+**it cannot tell,** because Factory's saved runs or the project's Git folder cannot be read. \fB\-\-discard\-factory\-results\fR does not override this either.
+.PP
+If recovery cannot run at all, your original files are in \fBold\fR inside the \fBoc\-box\-apply\fR folder of the project's Git folder, as \fBjournal\fR there lists them. Put your files right yourself and move \fBoc\-box\-apply\fR out of the Git folder. If \fBpurge\fR still names the run, also move the \fBfactory\fR folder out of \fBworkspaces/\:ID/\:\fR below \fB~/\:.local/\:state/\:oc\-box/\:\fR (or the configured state root), which forgets all of the workspace's Factory runs. A run that is still working has no result yet and does not stop \fBpurge\fR: it ends with the workspace. \fBpurge \-\-cleanup\fR skips a workspace that any of this applies to, and names why.
+.PP
 For a **standalone** workspace, conversations, configuration, and authentication live only in the container's private home volume and are not mirrored to host OpenCode: purge skips host history sync and permanently deletes that container\-local state while retaining host project files (unless \fB\-\-all\fR is given). Back up a standalone workspace with \fBoc\-box backup\fR before purging it if you want to preserve its conversations, configuration, or auth.
 .PP
 Before removing the active registry, plain purge also retains its verified archive JSON files and minimal workspace/project provenance privately under \fB~/\:.local/\:state/\:oc\-box/\:retired/\:ID/\:\fR (or the configured state root). These are not active workspaces and do not appear in list/status. They allow a host archive that still names the old controller directory to be imported later. They may contain private conversation content, just like host archives. The explicit \fB\-\-delete\-sessions\fR and \fB\-\-all\fR variants do not create this recovery copy.
@@ -2661,9 +2671,12 @@ Skip purge's ID\-prefix confirmation. Purge\-only; it does not answer OpenCode q
 .SS \-\-discard\-unsynced
 .PP
 Purge\-only, without \fB\-\-delete\-sessions\fR or \fB\-\-all\fR\&. Remove the workspace even though conversations may be missing from the host: they cannot be copied first (the container or project directory is missing or unrecognised, host OpenCode is missing or a different major version, or the final sync fails), sync does not cover some of them, or purge cannot check which it covered. A final sync is still attempted when one is possible. What is not already on the host is permanently lost; host copies and project files are kept. It does not apply to runtime\-guarded workspaces. See [purge](#purge).
+.SS \-\-discard\-factory\-results
+.PP
+Purge\-only. Remove the workspace although Factory results in it are not applied: runs ready to apply and runs kept after failed checks are lost with it. It is separate from \fB\-\-discard\-unsynced\fR, which concerns conversations. It does not override an unfinished apply, which \fBoc\-box factory recover RUN_ID\fR settles, or records that cannot be read. It works with plain, \fB\-\-all\fR, \fB\-\-delete\-sessions\fR, guarded and \fB\-\-discard\-guarded\fR purges, not with \fB\-\-cleanup\fR\&. See [purge](#purge). Example: \fBoc\-box purge \-\-workspace WORKSPACE_ID \-\-discard\-factory\-results\fR\&.
 .SS \-\-discard\-guarded
 .PP
-Purge\-only. With \fB\-\-workspace WORKSPACE_ID\fR and no other options, remove the verified stopped guarded container and its private home without startup or final history sync. Type \fBDISCARD WORKSPACE_ID\fR on the controlling terminal after reviewing the targets. The private home may contain unsynced conversations; the project, host archives, registration and original fence are preserved. See [purge](#purge) for the supported host profile and refusal conditions.
+Purge\-only. With \fB\-\-workspace WORKSPACE_ID\fR and no other option except \fB\-\-discard\-factory\-results\fR, remove the verified stopped guarded container and its private home without startup or final history sync. Type \fBDISCARD WORKSPACE_ID\fR on the controlling terminal after reviewing the targets. The private home may contain unsynced conversations; the project, host archives, registration and original fence are preserved. See [purge](#purge) for the supported host profile and refusal conditions.
 .SS \-\-cleanup
 .PP
 Purge\-only. Review all registered workspaces with missing project directories and clean up the verified stopped Podman remnants after typing \fBCLEANUP\fR\&. Do not combine this with a workspace selector or other options. Keeps existing host history and retires the registration intact without final sync. See [purge](#purge) for scope, supported hosts and exclusions.

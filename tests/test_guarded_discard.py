@@ -61,6 +61,11 @@ def whole_inventory(values, *, messages=None):
         "",
     )
 
+try:
+    from saved_runs_support import READY, save_runs
+except ImportError:
+    from tests.saved_runs_support import READY, save_runs
+
 
 class FixtureEngine:
     def __init__(self, scope, container, volume):
@@ -608,7 +613,9 @@ class GuardedDiscardTests(unittest.TestCase):
             patch.object(box, "check_backend") as backend,
         ):
             self.assertEqual(box.main(base), 0)
-            execute.assert_called_once_with(box, self.ident)
+            execute.assert_called_once_with(
+                box, self.ident, discard_results=False
+            )
             execute.reset_mock()
             for arguments in (
                 [*base, "--yes"],
@@ -1201,6 +1208,34 @@ class GuardedDiscardTests(unittest.TestCase):
 
     def run_plain_purge(self, *args):
         return box.main(["purge", "--workspace", self.ident, "--yes", *args])
+
+    def test_guarded_purge_keeps_results_factory_has_not_applied(self):
+        guard, events, _ = self.plain_purge_fixture()
+        state = save_runs(self.path.parent)
+        original, saved = self.path.read_bytes(), state.read_bytes()
+        with self.assertRaisesRegex(box.BoxError, f"Nothing was deleted(.|\n)*{READY}"):
+            self.run_plain_purge()
+        self.assertEqual(events, [])
+        self.assertEqual(self.engine.removals, [])
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertEqual(state.read_bytes(), saved)
+        self.assertEqual(native_runtime_guard.load(self.path), guard)
+        self.assert_original_evidence()
+        self.assertEqual(self.run_plain_purge("--discard-factory-results"), 0)
+        self.assertEqual(len(self.engine.removals), 2)
+
+    def test_guarded_disposal_keeps_results_factory_has_not_applied(self):
+        state = save_runs(self.path.parent)
+        saved = state.read_bytes()
+        with self.assertRaisesRegex(box.BoxError, f"Nothing was deleted(.|\n)*{READY}"):
+            self.run_discard()
+        self.assertEqual(self.engine.removals, [])
+        self.assertEqual(state.read_bytes(), saved)
+        self.confirm.assert_not_called()
+        arguments = ["purge", "--workspace", self.ident, "--discard-guarded"]
+        with patch.object(box, "check_backend"):
+            self.assertEqual(box.main([*arguments, "--discard-factory-results"]), 0)
+        self.assertTrue(self.engine.removals)
 
     def test_guarded_purge_rechecks_studio_custody_after_confirmation(self):
         guard, events, _ = self.plain_purge_fixture()

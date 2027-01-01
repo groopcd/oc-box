@@ -3728,6 +3728,8 @@ class UnrecoveredRunTests(OrchestratorCase):
                     run["id"]: run for run in json.loads(state.read_text())["runs"]
                 }
                 self.assertEqual(saved[run_id]["state"], "uncertain")
+                with factory_orch_daemon.state_folder(self.registration) as folder:
+                    self.assertIn(run_id, factory_orch.held_runs(folder)[0])
                 self.start_coordinator()
                 run = self.view(run_id)
                 self.assertEqual(
@@ -7080,6 +7082,7 @@ class KeptWorkTests(StoredResultsCase):
         (row,) = factory_orch.saved_rows(directory)
         self.assertEqual((row["state"], row["reason"]), ("failed", "checks"))
         self.assertTrue(protocol.keeps_work(row))
+        self.assertEqual(factory_orch.held_runs(directory), ([], [(run_id, True)]))
 
         self.gate.clear()
         self.start_coordinator()

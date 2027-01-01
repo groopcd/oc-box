@@ -7,6 +7,7 @@ keeps it single.
 
 import contextlib
 import os
+import stat
 import subprocess
 import sys
 import time
@@ -81,6 +82,112 @@ def saved_runs(path):
         raise FactoryError("storage") from None
     finally:
         os.close(directory)
+
+
+def _git_folder(project):
+    """The checkout's own Git folder, or None, found without running Git."""
+    dot = os.path.join(project, ".git")
+    try:
+        info = os.stat(dot)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    if stat.S_ISDIR(info.st_mode):
+        return os.path.realpath(dot)
+    # A linked worktree or a submodule names its folder in a file.
+    with os.fdopen(os.open(dot, os.O_RDONLY | os.O_NONBLOCK), "rb") as stream:
+        line = stream.read(8192) if stat.S_ISREG(info.st_mode) else b""
+    if not line.startswith(b"gitdir: "):
+        raise ValueError
+    named = os.fsdecode(line[8:].rstrip(b"\r\n"))
+    return os.path.realpath(os.path.join(project, named))
+
+
+def purge_refusal(path, data, *, discard):
+    """Why ``purge`` may not remove the workspace yet, or None.
+
+    ``path`` is the workspace registration. Only files are read: nothing is
+    started, unlocked or changed. ``discard`` gives up results that wait to be
+    applied. It covers neither an unfinished apply nor what cannot be read.
+    """
+    if __package__:
+        from . import factory_engine_stages, factory_orch
+    else:
+        import factory_engine_stages
+        import factory_orch
+    unread = (
+        FactoryError,
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        IndexError,
+        AttributeError,
+        RecursionError,
+    )
+    ident, project, folder = data["id"], data["project"], path.parent / "factory"
+    open_it = f"open the workspace with 'oc-box start --workspace {ident}'"
+    if not os.path.isdir(project):
+        open_it = f"put the project folder back, {open_it}"
+    kept = "--discard-factory-results does not override this."
+    try:
+        with state_folder(path) as directory:
+            runs = ([], []) if directory is None else factory_orch.held_runs(directory)
+    except unread:
+        runs = None
+    try:
+        git_dir = _git_folder(project)
+        journal = git_dir and factory_engine_stages.unfinished(git_dir)
+        looked = True
+    except unread:
+        journal, looked = None, False
+
+    if runs and runs[0]:
+        return (
+            f"Nothing was deleted: an apply to {project} has not finished (Factory "
+            f"run {', '.join(runs[0])}). {kept} First {open_it}, then run "
+            f"'oc-box factory recover {runs[0][0]} --workspace {ident}'. If recovery "
+            "cannot run, your original files are in oc-box-apply inside the "
+            "project's Git folder: put your files right yourself, move that folder "
+            f"out of the Git folder and move {folder} aside (which forgets this "
+            "workspace's Factory runs), then purge again."
+        )
+    if runs is None:
+        return (
+            f"Nothing was deleted: Factory's saved runs in {folder} cannot be read, "
+            "so purge cannot tell whether results wait or an apply is unfinished. "
+            f"{kept} A newer oc-box may have written them, so update first. If they "
+            "are damaged, check the project with 'git status', move that folder "
+            "aside, then purge again."
+        )
+    if journal:
+        return (
+            f"Nothing was deleted: an apply to {project} did not finish, and no "
+            f"saved Factory run of this workspace names it. {kept} Factory offers "
+            f"recovery once a run meets it: {open_it}, take a run as far as apply, "
+            f"then run 'oc-box factory recover RUN_ID --workspace {ident}'. If that "
+            f"cannot run, your original files are in {journal}/old, as "
+            f"{journal}/journal lists them: put your files right yourself, move "
+            f"{journal} out of the Git folder, then purge again."
+        )
+    if not looked:
+        return (
+            f"Nothing was deleted: purge cannot tell whether an apply to {project} "
+            f"finished, because it cannot read the project's Git folder. {kept} "
+            "Make .git there readable, then purge again."
+        )
+    if runs[1] and not discard:
+        listed = "".join(
+            f"\n  {run}  {'checks failed, kept' if failed else 'waiting to be applied'}"
+            for run, failed in runs[1]
+        )
+        return (
+            "Nothing was deleted: these Factory results are not applied, and purge "
+            f"would delete them:{listed}\nTo keep them, {open_it} and run "
+            f"'oc-box factory show RUN_ID --workspace {ident}', which says how to "
+            "apply or discard each. To purge anyway and lose them, add "
+            f"--discard-factory-results to 'oc-box purge --workspace {ident}'."
+        )
+    return None
 
 
 def tool_servers(path, *, allow=(), remove=()):

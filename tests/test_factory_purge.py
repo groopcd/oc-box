@@ -1,0 +1,347 @@
+"""``purge`` keeps what Factory has not applied, or has not finished applying."""
+
+import argparse
+import contextlib
+import io
+import json
+import os
+import shutil
+import subprocess
+import unittest
+from unittest.mock import patch
+
+from oc_box import factory_engine_stages as stages
+from oc_box import oc_box as box
+from oc_box import tui_storage
+
+try:
+    from test_factory_engine_stages import CheckoutFixture, git
+except ImportError:
+    from tests.test_factory_engine_stages import CheckoutFixture, git
+
+READY, KEPT, UNFINISHED = ("F-" + letter * 16 for letter in "abc")
+
+
+def run_facts(run_id, state, **changes):
+    """One saved run, as a coordinator writes it."""
+    return {
+        "id": run_id,
+        "state": state,
+        "reason": None,
+        "source": "textual",
+        "created_at": 1_700_000_000,
+        "base": "a" * 40,
+        "head": "b" * 40,
+        "approval": "ask",
+        "permissions": "ask",
+        "max_agents": 3,
+        "models": dict.fromkeys(("planner", "builder", "reviewer"), "example/model"),
+        "paused": False,
+        "checks_passed": True,
+        "reviews": [],
+        "agents": [],
+        "removed": False,
+        **changes,
+    }
+
+
+class PurgeTests(CheckoutFixture):
+    def setUp(self):
+        super().setUp()
+        patches = (
+            patch.dict(
+                os.environ,
+                {
+                    "OC_BOX_STATE_HOME": str(self.root / "state"),
+                    "XDG_CONFIG_HOME": str(self.root / "config"),
+                },
+            ),
+            patch.object(box.dependencies, "require"),
+            patch.object(box, "detect_opencode_release", return_value="1.19.5"),
+            patch.object(box.os, "geteuid", return_value=os.getuid()),
+        )
+        for each in patches:
+            each.start()
+            self.addCleanup(each.stop)
+        self.path, self.data = box.create_workspace(self.project, "tumbleweed")
+        self.ident = self.data["id"]
+        self.state = self.path.parent / "factory" / "orch-v1.json"
+
+    def save(self, *runs):
+        self.state.parent.mkdir(mode=0o700, exist_ok=True)
+        self.state.write_text(json.dumps({"version": 1, "runs": list(runs)}))
+        self.state.chmod(0o600)
+
+    def waiting(self):
+        """One run ready, one kept after failed checks, two with nothing left."""
+        self.save(
+            run_facts(READY, "ready"),
+            run_facts(KEPT, "ready", checks_passed=False),
+            run_facts("F-" + "d" * 16, "applied"),
+            run_facts("F-" + "e" * 16, "discarded"),
+        )
+
+    @contextlib.contextmanager
+    def engine(self, on_stop=None):
+        """The parts of purge that reach Podman or host history."""
+        missing = subprocess.CompletedProcess([], 1, "", "")
+        with (
+            patch.object(box, "inspect_owned", return_value=None),
+            patch.object(box, "podman", return_value=missing) as self.podman,
+            patch.object(box, "stop_container", side_effect=on_stop) as self.stop,
+            patch.object(box, "remove_resources") as self.remove,
+            patch.object(box.history_sync_engine, "delete_host_copies") as self.copies,
+            patch.object(box, "retain_archive_provenance") as self.retain,
+        ):
+            yield
+
+    def purge(self, on_stop=None, **options):
+        args = argparse.Namespace(
+            **{"yes": True, "all": False, "delete_sessions": False, **options}
+        )
+        output = io.StringIO()
+        with self.engine(on_stop), contextlib.redirect_stdout(output):
+            box.purge(self.path, self.data, args)
+        return output.getvalue()
+
+    def kept(self):
+        return {
+            str(path): path.read_bytes()
+            for root in (self.path.parent, self.project)
+            for path in sorted(root.rglob("*"))
+            if path.is_file()
+            and not path.is_symlink()
+            and path.suffix != ".lock"  # purge's own route locks
+        }
+
+    def refused(self, **options):
+        """The refusal of a purge that removed and changed nothing."""
+        before = self.kept()
+        with (
+            patch("builtins.input", side_effect=AssertionError("asked to confirm")),
+            self.assertRaisesRegex(box.BoxError, "^Nothing was deleted") as raised,
+        ):
+            self.purge(**options)
+        self.assertEqual(self.kept(), before)
+        for called in (self.stop, self.remove, self.copies, self.retain, self.podman):
+            called.assert_not_called()
+        return str(raised.exception)
+
+    def gone(self, **options):
+        output = self.purge(**options)
+        self.assertFalse(self.path.parent.exists())
+        self.remove.assert_called_once()
+        return output
+
+    # ---- results that wait --------------------------------------------------------
+    def test_results_not_applied_are_named_and_kept_whatever_else_is_asked(self):
+        self.waiting()
+        for options in (
+            {},
+            {"yes": False},
+            {"all": True},
+            {"delete_sessions": True},
+            {"discard_unsynced": True},
+        ):
+            with self.subTest(options=options):
+                message = self.refused(**options)
+        self.assertIn(f"{READY}  waiting to be applied", message)
+        self.assertIn(f"{KEPT}  checks failed, kept", message)
+        self.assertNotIn("F-" + "d" * 16, message)
+        self.assertNotIn("F-" + "e" * 16, message)
+        self.assertIn(f"oc-box start --workspace {self.ident}", message)
+        self.assertIn(f"oc-box factory show RUN_ID --workspace {self.ident}", message)
+        self.assertIn("--discard-factory-results", message)
+
+    def test_the_option_gives_the_results_up(self):
+        for options in ({}, {"delete_sessions": True}, {"all": True}):
+            with self.subTest(options=options):
+                if not self.path.exists():
+                    self.path, self.data = box.create_workspace(
+                        self.project, "tumbleweed"
+                    )
+                    self.ident = self.data["id"]
+                    self.state = self.path.parent / "factory" / "orch-v1.json"
+                self.waiting()
+                self.gone(discard_factory_results=True, **options)
+
+    def test_the_confirmation_says_results_are_lost(self):
+        self.waiting()
+        with patch("builtins.input", return_value=self.ident[:8]) as asked:
+            self.gone(yes=False, discard_factory_results=True)
+        self.assertIn("FACTORY RESULTS NOT YET APPLIED", asked.call_args.args[0])
+
+    def test_finished_runs_and_no_factory_do_not_hold_purge(self):
+        self.save(
+            run_facts("F-" + "d" * 16, "applied"),
+            run_facts("F-" + "e" * 16, "discarded"),
+            run_facts(READY, "failed", reason="checks"),  # nothing was kept
+            run_facts(KEPT, "building"),  # no result yet
+        )
+        self.gone()
+
+    def test_results_that_appear_while_purge_runs_are_kept(self):
+        with self.assertRaisesRegex(box.BoxError, READY):
+            self.purge(on_stop=lambda _data: self.waiting())
+        self.stop.assert_called_once()
+        self.remove.assert_not_called()
+        self.retain.assert_not_called()
+        self.assertTrue(self.path.exists())
+
+    # ---- an unfinished apply ------------------------------------------------------
+    def test_an_unfinished_apply_cannot_be_discarded(self):
+        for state in ("uncertain", "applying"):
+            with self.subTest(state=state):
+                self.save(run_facts(UNFINISHED, state), run_facts(READY, "ready"))
+                message = self.refused(discard_factory_results=True)
+                self.assertEqual(self.refused(), message)
+        self.assertIn(
+            f"oc-box factory recover {UNFINISHED} --workspace {self.ident}", message
+        )
+        self.assertIn("does not override this", message)
+        self.assertIn("If recovery cannot run", message)
+        self.assertIn(str(self.state.parent), message)
+        self.assertNotIn(READY, message)
+
+    def killed_apply(self):
+        done = self.process(self.everything(), "SIGKILL", 4)
+        self.assertLess(done.returncode, 0, done.stderr)
+        return self.project / ".git" / "oc-box-apply"
+
+    def test_a_journal_with_no_saved_run_holds_purge_until_recovered(self):
+        staging = self.killed_apply()
+        for options in ({}, {"discard_factory_results": True}, {"all": True}):
+            with self.subTest(options=options):
+                message = self.refused(**options)
+        self.assertIn("no saved Factory run", message)
+        self.assertIn(f"{staging}/old", message)
+        self.assertIn(
+            f"oc-box factory recover RUN_ID --workspace {self.ident}", message
+        )
+        self.assertEqual(stages.recover(str(self.project))["state"], "restored")
+        self.gone()
+
+    def test_a_journal_beside_finished_runs_holds_purge(self):
+        self.save(run_facts("F-" + "d" * 16, "applied"))
+        self.killed_apply()
+        self.assertIn("no saved Factory run", self.refused())
+
+    def test_the_journal_of_a_linked_worktree_is_found(self):
+        elsewhere = self.root / "main-checkout"
+        self.project.rename(elsewhere)
+        git(elsewhere, "worktree", "add", "-q", "--detach", str(self.project))
+        shutil.copy(elsewhere / box.MARKER, self.project / box.MARKER)
+        box.workspace_identity.record(
+            self.data, *box.workspace_identity.snapshot(self.project)
+        )
+        box.atomic_json(self.path, self.data)
+        staging = elsewhere / ".git" / "worktrees" / "project" / "oc-box-apply"
+        staging.mkdir()
+        (staging / "journal").write_text("{")
+        self.assertIn(str(staging), self.refused())
+
+    def test_a_finished_apply_left_to_tidy_does_not_hold_purge(self):
+        staging = self.killed_apply()
+        journal = json.loads((staging / "journal").read_text())
+        (staging / "journal").write_text(json.dumps({**journal, "state": "committed"}))
+        self.gone()
+
+    # ---- what cannot be told ------------------------------------------------------
+    def test_unreadable_factory_records_hold_purge(self):
+        def damaged():
+            self.state.write_bytes(b"{")
+
+        def exposed():
+            self.state.chmod(0o644)
+
+        def unknown():
+            self.save(run_facts(READY, "ready", later="key"))
+
+        def linked():
+            self.state.parent.rename(self.root / "moved-records")
+            self.state.parent.symlink_to(self.root / "moved-records")
+
+        for spoil in (damaged, exposed, unknown, linked):
+            with self.subTest(spoil.__name__):
+                self.waiting()
+                spoil()
+                message = self.refused(discard_factory_results=True)
+                self.assertIn("cannot be read", message)
+                self.assertIn(str(self.state.parent), message)
+        self.state.parent.unlink()
+        self.gone()
+
+    def test_a_git_folder_that_cannot_be_read_holds_purge(self):
+        staging = self.project / ".git" / "oc-box-apply"
+
+        def not_a_folder():
+            staging.write_text("")
+
+        def a_folder_for_a_journal():
+            (staging / "journal").mkdir(parents=True)
+
+        def a_link():
+            (self.root / "staging").mkdir(exist_ok=True)
+            staging.symlink_to(self.root / "staging")
+
+        for spoil in (not_a_folder, a_folder_for_a_journal, a_link):
+            with self.subTest(spoil.__name__):
+                spoil()
+                message = self.refused(discard_factory_results=True)
+                self.assertIn("cannot tell whether an apply", message)
+                if staging.is_symlink() or staging.is_file():
+                    staging.unlink()
+                else:
+                    shutil.rmtree(staging)
+        self.gone()
+
+    def test_a_project_folder_that_is_gone_has_no_journal_to_lose(self):
+        shutil.rmtree(self.project)
+        self.gone(discard_unsynced=True)
+
+    # ---- the command line and the dashboard ---------------------------------------
+    def main(self, *arguments):
+        errors = io.StringIO()
+        with (
+            self.engine(),
+            patch.object(box, "check_backend"),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(errors),
+        ):
+            try:
+                return box.main(list(arguments)), errors.getvalue()
+            except (box.BoxError, SystemExit) as exc:
+                return 2, str(exc) + errors.getvalue()
+
+    def test_the_command_line_and_the_dashboard_refuse_alike(self):
+        self.waiting()
+        plan = tui_storage.prepare_workspace_purge(box, self.ident)
+        argv = tui_storage.confirm_workspace_purge(box, plan, plan.phrase)
+        for arguments in (argv, (*argv, "--delete-sessions"), (*argv, "--all")):
+            with self.subTest(arguments=arguments):
+                code, message = self.main(*arguments)
+                self.assertNotEqual(code, 0)
+                self.assertIn(READY, message)
+                self.remove.assert_not_called()
+        code, message = self.main(*argv, "--discard-factory-results")
+        self.assertEqual(code, 0, message)
+        self.assertFalse(self.path.parent.exists())
+
+    def test_the_option_belongs_to_purge(self):
+        for arguments in (
+            ["sync", "--discard-factory-results"],
+            ["reset", "--discard-factory-results"],
+            ["purge", "--cleanup", "--discard-factory-results"],
+            ["status", "--discard-factory-results"],
+        ):
+            with self.subTest(arguments=arguments):
+                code, message = self.main("--project", str(self.project), *arguments)
+                self.assertNotEqual(code, 0)
+                self.assertRegex(
+                    message, "apply only|no other options|Status accepts only"
+                )
+                self.remove.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -68,6 +68,13 @@ follow the remedy it prints (usually `oc-box sync`, or `oc-box repair` and then
 loses what is not on the host: suggest it only after saying so, and only if the
 user does not need those conversations.
 
+Every `purge`, also from the dashboard, refuses while Factory results are not
+applied and names the runs; `oc-box factory show RUN_ID` says how to apply them.
+`--discard-factory-results` loses them: suggest it only after saying so. It
+refuses too while an apply to the checkout has not finished, which that option
+does not override: have the user run `oc-box factory recover RUN_ID` first, and
+follow what the refusal prints if that cannot run.
+
 A **standalone** workspace (`oc-box create --standalone`) has no host copy of its
 conversations: `purge` destroys them. Back it up first. `purge` asks the user to
 type part of the workspace ID; never suggest `--yes` to skip that.
