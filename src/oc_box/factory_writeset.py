@@ -11,6 +11,7 @@ import contextlib
 import difflib
 import fnmatch
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -56,6 +57,28 @@ class ResultError(Exception):
 def parents(path):
     parts = path.split("/")
     return ["/".join(parts[:index]) for index in range(1, len(parts))]
+
+
+def each_folder(paths):
+    """``(index, depth, folder)`` once for every folder above the sorted
+    ``paths``: those below one folder follow each other, so no name is kept."""
+    before = ""
+    for index, path in enumerate(paths):
+        at, depth = path.find("/"), 1
+        while at >= 0:
+            if not before.startswith(path[: at + 1]):
+                yield index, depth, path[:at]
+            at, depth = path.find("/", at + 1), depth + 1
+        before = path
+
+
+def too_many_folders(paths):
+    """Whether more folders lie above ``paths`` than a result may touch, counted
+    as the stages do: each once, whether it is new or shares its tree with
+    another. The paths must be safe: a very long one would take for ever."""
+    most = factory_result.FOLDER_LIMIT
+    folders = each_folder(sorted(paths))
+    return next(itertools.islice(folders, most, None), None) is not None
 
 
 def unsafe_path(path):
@@ -300,6 +323,9 @@ def read_export(stream, base):
                 raise ResultError("shape")
         if stream.read(1) or not items:
             raise ResultError("shape")
+        # Before any folder's name is made: 20,000 paths can have 63 each.
+        if too_many_folders(path for path, _, _ in items):
+            raise ResultError("folders")
         proof = _Base(base, objects)
         entries, before, gitlinks = {}, {}, set()
         for path, mode, content in items:

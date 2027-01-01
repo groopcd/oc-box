@@ -44,8 +44,10 @@ if __package__:
         MODES,
         OBJECT,
         blocked_reason,
+        each_folder,
         link_target,
         parents,
+        too_many_folders,
         unsafe_path,
     )
 else:
@@ -56,8 +58,10 @@ else:
         MODES,
         OBJECT,
         blocked_reason,
+        each_folder,
         link_target,
         parents,
+        too_many_folders,
         unsafe_path,
     )
 
@@ -279,19 +283,6 @@ class _Folders(collections.abc.Sequence):
         return "/".join(self.paths[number].split("/", depth)[:depth])
 
 
-def _each_folder(paths):
-    """``(index, depth, folder)`` once for every folder above the sorted
-    ``paths``: those below one folder follow each other, so no name is kept."""
-    before = ""
-    for index, path in enumerate(paths):
-        at, depth = path.find("/"), 1
-        while at >= 0:
-            if not before.startswith(path[: at + 1]):
-                yield index, depth, path[:at]
-            at, depth = path.find("/", at + 1), depth + 1
-        before = path
-
-
 def _first_below(paths, folder):
     """Where the first of the sorted ``paths`` below ``folder`` is, or None."""
     at = bisect.bisect_left(paths, folder + "/")
@@ -310,7 +301,7 @@ def _sync(root_fd, git_fd, record):
     _sync_staging(git_fd)
     # Every folder an apply made or removed is above one of its files.
     paths = sorted(op["path"] for op in record["ops"])
-    folders = (folder for _, _, folder in _each_folder(paths))
+    folders = (folder for _, _, folder in each_folder(paths))
     for folder in itertools.chain([""], folders):
         with contextlib.suppress(FileNotFoundError, NotADirectoryError):
             inside = f"{folder}/_" if folder else "_"
@@ -753,7 +744,7 @@ def _plan(
     deleted = [paths[number] for number in numbers]
     live = [path for path in paths if path not in gone]
     emptied = [[] for _ in range(_DEPTHS)]
-    for at, depth, folder in _each_folder(deleted):
+    for at, depth, folder in each_folder(deleted):
         if _first_below(live, folder) is None:
             emptied[depth].append(numbers[at] * _DEPTHS + depth)
     remove, folders, removed = _Folders(paths), [], set()
@@ -1879,6 +1870,8 @@ def _refuse_blocked(entries):
     if blocked:
         code = blocked[0][0]
         raise ApplyError(code, [path for found, path in blocked if found == code])
+    if too_many_folders(entries):  # before any of their names is made
+        raise ApplyError("limit")
 
 
 def _refuse_kept(error, undone):

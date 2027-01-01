@@ -1280,6 +1280,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   - The host record saying `committed` is the only commit point. Nothing after
     it may roll back, and nothing is undone before the record says `applying`
     again.
+  - Cap the distinct folders above a result's files, on the host and in both
+    writers, before naming any: the number of proof records does not bound them.
   - Read a tree's file mode as Git does (100664 is 100644), both in the host's
     proof of the base commit and in what the workspace derives.
   - An unfinished journal refuses every later apply until the user runs

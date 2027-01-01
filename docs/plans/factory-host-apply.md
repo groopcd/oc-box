@@ -80,14 +80,16 @@ record, keeping the new content.
   bytes a name) as its record is read, before it is kept or split into its
   folders, and there is at most one old content for each entry, and no more
   trees than the changed folders can need (the limit on those, and the root).
+  That does not bound the folders: equal folders share one tree and new ones
+  need none. So the host and both writers count the distinct folders above the
+  changed files against the stages' limit (100,000) before any is spelled out.
 - Memory, measured at 20,000 entries with 128 MiB on each side: the workspace's
   engine adds up to 256 MiB (both sides of one large file) while it describes or
   writes a result. The coordinator adds 145 MiB to read one and keeps the new
   content of every result it can still apply, so up to 512 MiB for four
-  unfinished runs. Apply adds one converted copy of a CRLF file at a time. With
-  the most folders there can be (20,000 files, each below 63 of its own), apply
-  adds 79 MiB to plan, 77 MiB to read its journal back and 259 MiB for the
-  record of the folders it made. Such a result is very slow to write.
+  unfinished runs. Apply adds one converted copy of a CRLF file at a time. At
+  100,000 folders, apply adds 4 MiB to plan, 3 MiB to read its journal back and
+  21 MiB for the record of the folders it made.
 - Blocked, as before and now on the host: unsafe paths (`.git` in any spelling,
   control and format characters, `..`), submodules and `.gitmodules`, links that
   leave the tree, folders Git would read as a repository, and `.oc-box-id` at
@@ -214,8 +216,8 @@ says when the checkout did not hold it when it finished.
   folder (`apply-journal.json`), and the same journal into `.git/oc-box-apply/`
   as before, so that an older release can recover after a downgrade.
 - A journal holds each folder apply makes or removes as a number (one of its
-  files, and how deep), never by name: the names of 63 folders above each of
-  20,000 files take gigabytes. Every path shows at least twice in the diff of at
+  files, and how deep), never by name: the names of 100,000 folders can take
+  200 MiB. Every path shows at least twice in the diff of at
   most 8 MiB, so by number the largest journal stays below 50 MiB, under the 64
   MiB it may be. The copy in the project names folders, as earlier releases do,
   while that stays within the 16 MiB they read.

@@ -263,6 +263,30 @@ class ReadExportTests(unittest.TestCase):
         ):
             self.refused(data, repository.base)
 
+    def test_the_folders_of_a_result_are_capped_however_little_proves_them(self):
+        # Equal folders are one tree object, and a new folder needs none.
+        repository = Repository({f"d{n}": {"sub": {"a": b"a\n"}} for n in range(4)})
+        for kind, top in (("equal folders", "d"), ("new folders", "n")):
+            wanted = [(f"{top}{n}/sub/a", b"b\n") for n in range(4)]
+            data = repository.export(wanted)
+            with self.subTest(kind):
+                # Eight folders hold these four files.
+                for most, fits in ((8, True), (7, False)):
+                    with unittest.mock.patch.object(
+                        writesets.factory_result, "FOLDER_LIMIT", most
+                    ):
+                        if fits:
+                            read(data, repository.base)
+                        else:
+                            self.refused(data, repository.base)
+
+    def test_too_many_folders_are_refused_before_their_names_are_made(self):
+        repository = Repository(FILES)
+        paths = [f"{n}/" + "a/" * 62 + "f" for n in range(1600)]  # 100,800 folders
+        data = repository.export([(path, b"") for path in paths])
+        self.refused_cheaply(data, repository.base)
+        read(repository.export([(p, b"") for p in paths[:1500]]), repository.base)
+
     def test_malformed_results_are_refused(self):
         repository = Repository(FILES)
         good = [("app.py", b"value = 2\n")]

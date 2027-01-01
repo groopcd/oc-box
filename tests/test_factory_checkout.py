@@ -1143,6 +1143,27 @@ class HardeningTests(CheckoutFixture):
                 self.assertEqual(snapshot(self.project), before)
         self.assert_no_leftovers()
 
+    def test_more_folders_than_a_result_may_touch_are_refused_before_writing(self):
+        entries = {f"n{n}/sub/f": (None, "100644", b"x\n") for n in range(4)}
+        writeset = factory_writeset.WriteSet(self.base, entries)
+        before = snapshot(self.project)
+        project = str(self.project)
+        writers = {
+            "host": lambda: checkout.apply(project, writeset, journal=self.journal),
+            "workspace": lambda: checkout.apply_in_workspace(project, writeset),
+        }
+        for name, write in writers.items():
+            with self.subTest(name), unittest.mock.patch.object(
+                factory_result, "FOLDER_LIMIT", 7
+            ):
+                with self.assertRaises(checkout.ApplyError) as raised:
+                    write()
+                self.assertEqual(raised.exception.code, "limit")
+                self.assertEqual(snapshot(self.project), before)
+                self.assert_no_leftovers()
+        with unittest.mock.patch.object(factory_result, "FOLDER_LIMIT", 8):
+            self.assertEqual(writers["host"]()["state"], "applied")
+
     def test_a_file_staged_below_a_new_file_is_refused(self):
         # Only the index holds it: nothing on disk shows it.
         for name in ("place/staged", "place.txt", "place-other/staged"):
