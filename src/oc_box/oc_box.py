@@ -8702,6 +8702,18 @@ _GUARDED_PURGE_RESELECT = (
 )
 
 
+def _refuse_purge_of_factory_work(path, data, args):
+    if __package__:
+        from . import factory_orch_daemon
+    else:
+        import factory_orch_daemon
+    reason = factory_orch_daemon.purge_refusal(
+        path, data, discard=getattr(args, "discard_factory_results", False)
+    )
+    if reason:
+        raise BoxError(reason)
+
+
 def purge(path, data, args, *, before_effects=None):
     # This legacy removal path is only for unguarded workspaces. In particular
     # a caller must never use it after a successful guarded history read.
@@ -8797,6 +8809,7 @@ def purge(path, data, args, *, before_effects=None):
                     + hint
                 )
             can_sync = False
+    _refuse_purge_of_factory_work(path, data, args)
     if not args.yes:
         summary = "sandbox resources and oc-box metadata"
         if standalone:
@@ -8810,6 +8823,8 @@ def purge(path, data, args, *, before_effects=None):
             summary += ", INCLUDING CONVERSATIONS THAT CANNOT BE COPIED TO THE HOST"
         if args.all:
             summary += f", AND ALL FILES IN {data['project']}"
+        if getattr(args, "discard_factory_results", False):
+            summary += ", INCLUDING FACTORY RESULTS NOT YET APPLIED"
         answer = input(f"Delete {summary}? Type {data['id'][:8]} to confirm: ")
         if answer != data["id"][:8]:
             raise BoxError("Purge cancelled.")
@@ -8912,6 +8927,8 @@ def purge(path, data, args, *, before_effects=None):
             )
     finally:
         stop_container(data)
+    # A run may have finished, or an apply started, since the first look.
+    _refuse_purge_of_factory_work(path, data, args)
     if not standalone:
         if args.delete_sessions or args.all:
             history_sync_engine.delete_host_copies(sys.modules[__name__], path, data)
@@ -9467,6 +9484,11 @@ def parser():
         "--discard-unsynced",
         action="store_true",
         help="with plain purge, remove the workspace even if conversations cannot be copied to the host",
+    )
+    result.add_argument(
+        "--discard-factory-results",
+        action="store_true",
+        help="purge even though Factory results are not applied, losing them; an unfinished apply still refuses",
     )
     result.add_argument(
         "--discard-guarded",
@@ -10487,6 +10509,7 @@ def _validate_standalone_options(args):
             args.all,
             args.delete_sessions,
             args.discard_unsynced,
+            args.discard_factory_results,
             args.yes,
             args.maintenance,
             args.persisted,
@@ -10589,7 +10612,7 @@ def _main_command(args, argv):
         return stale_cleanup.cleanup(sys.modules[__name__])
     if getattr(args, "discard_guarded", False):
         baseline = vars(parser().parse_args(["purge"]))
-        allowed = {"command", "workspace", "discard_guarded"}
+        allowed = {"command", "workspace", "discard_guarded", "discard_factory_results"}
         if (
             args.command != "purge"
             or not args.workspace
@@ -10606,7 +10629,11 @@ def _main_command(args, argv):
             from . import guarded_discard
         else:
             import guarded_discard
-        return guarded_discard.discard(sys.modules[__name__], args.workspace)
+        return guarded_discard.discard(
+            sys.modules[__name__],
+            args.workspace,
+            discard_results=args.discard_factory_results,
+        )
     if getattr(args, "persisted", False) and (
         args.command != "sync"
         or args.status
@@ -10883,6 +10910,7 @@ def _main_command(args, argv):
                 args.all,
                 args.delete_sessions,
                 args.discard_unsynced,
+                args.discard_factory_results,
                 args.yes,
             )
         ):
@@ -10921,6 +10949,7 @@ def _main_command(args, argv):
                 args.all,
                 args.delete_sessions,
                 args.discard_unsynced,
+                args.discard_factory_results,
                 args.yes,
                 args.status,
                 args.json,
@@ -11049,6 +11078,7 @@ def _main_command(args, argv):
             or args.all
             or args.delete_sessions
             or args.discard_unsynced
+            or args.discard_factory_results
             or args.yes
             or args.device
             or args.podman_arg
@@ -11094,6 +11124,7 @@ def _main_command(args, argv):
             or args.all
             or args.delete_sessions
             or args.discard_unsynced
+            or args.discard_factory_results
             or args.yes
             or args.model
             or args.device
@@ -11124,7 +11155,13 @@ def _main_command(args, argv):
             f"Unsupported option for '{args.command}'; see 'oc-box {args.command} --help'."
         )
     if args.command == "terminal":
-        if args.all or args.delete_sessions or args.yes or args.discard_unsynced:
+        if (
+            args.all
+            or args.delete_sessions
+            or args.yes
+            or args.discard_unsynced
+            or args.discard_factory_results
+        ):
             raise BoxError(
                 "Purge options do not apply to terminal; see 'oc-box terminal --help'."
             )
@@ -11198,10 +11235,15 @@ def _main_command(args, argv):
                 )
         return 0
     if args.command != "purge" and (
-        args.all or args.delete_sessions or args.yes or args.discard_unsynced
+        args.all
+        or args.delete_sessions
+        or args.yes
+        or args.discard_unsynced
+        or args.discard_factory_results
     ):
         raise BoxError(
-            "--all, --delete-sessions, --discard-unsynced, and --yes apply only to purge."
+            "--all, --delete-sessions, --discard-unsynced, --discard-factory-results, "
+            "and --yes apply only to purge."
         )
     if args.discard_unsynced and (args.all or args.delete_sessions):
         raise BoxError("--discard-unsynced applies only to plain 'oc-box purge'.")

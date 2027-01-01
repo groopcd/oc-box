@@ -330,6 +330,7 @@ def _plan(box, root, engine, expected, missing_records, locks, *, reviewed=None)
     _require(registration == expected, "The registered workspace changed.")
     missing = _missing_project(data)
     _require(missing is not None, "The project pathname now exists.")
+    disposal._require_no_factory_work(path, data, False)
     with _retirement(root, registration):
         pass
     stop = observe()

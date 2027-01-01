@@ -19,6 +19,11 @@ from oc_box import (
     workspace_control,
 )
 
+try:
+    from saved_runs_support import READY, save_runs
+except ImportError:
+    from tests.saved_runs_support import READY, save_runs
+
 
 class FixtureEngine:
     def __init__(self, base):
@@ -235,6 +240,20 @@ class StaleCleanupTests(unittest.TestCase):
         self.assertEqual(pending.read_bytes(), b"")
         self.assertFalse(self.archived(path).exists())
         self.assertIn("Managed Studio custody", self.errors.getvalue())
+
+    def test_cleanup_keeps_a_workspace_with_results_not_applied(self):
+        path, data, _ = self.workspace("waiting", missing=True)
+        self.engine.add(data)
+        state = save_runs(path.parent)
+        other, two, _ = self.workspace("done", missing=True)
+        self.engine.add(two)
+        saved = state.read_bytes()
+        self.assertEqual(self.run_cleanup(), 1)
+        self.assertEqual(state.read_bytes(), saved)
+        self.assertFalse(self.archived(path).exists())
+        self.assertTrue(self.archived(other).is_dir())
+        self.assertIn(READY, self.errors.getvalue())
+        self.assertIn("--discard-factory-results", self.errors.getvalue())
 
     def test_batch_removes_only_missing_projects_and_preserves_existing_history(self):
         first, one, project = self.workspace("one", missing=True)
