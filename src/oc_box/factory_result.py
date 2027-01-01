@@ -23,6 +23,10 @@ UNPACKED_LIMIT = 4 * MAX_CONTENT
 OBJECT_LIMIT = 20 * MAX_ENTRIES
 FOLDER_LIMIT = 5 * MAX_ENTRIES  # changed folders in one listing
 HISTORY_LIMIT = 20 * MAX_ENTRIES  # files, and folders, listed over all commits
+# Of one changed path. What lists a path's folders costs the square of its depth:
+# far more than apply takes, and little enough to list.
+WALK_DEPTH = 256  # folders
+WALK_PATH = 4096  # bytes
 # So that packing needs no more memory on a computer with many processors.
 PACKING = ("-c", "pack.threads=4", "-c", "pack.windowMemory=256m")
 
@@ -36,6 +40,8 @@ def limits():
         "objects": OBJECT_LIMIT,
         "folders": FOLDER_LIMIT,
         "history": HISTORY_LIMIT,
+        "depth": WALK_DEPTH,
+        "path": WALK_PATH,
     }
 
 
@@ -215,6 +221,9 @@ def differences(old, new, files="files", folders="folders", tally=None):
             within.pop()
             continue
         path, before, after = item
+        # A folder's path ends in a slash, which counts toward its depth.
+        if path.count(b"/") > limits["depth"] or len(path) > limits["path"]:
+            over("path")
         if path.endswith(b"/"):
             tally[1] += 1
             if tally[1] > limits[folders]:

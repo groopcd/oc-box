@@ -1753,6 +1753,8 @@ def _scripted(engine, agent, script, args, blobs, sink=None):
             "unpacked": _UNPACKED_LIMIT,
             "objects": _OBJECT_LIMIT,
             "folders": _FOLDER_LIMIT,
+            "depth": factory_result.WALK_DEPTH,
+            "path": factory_result.WALK_PATH,
         },
     }
     with tempfile.TemporaryFile(dir=engine.run_dir) as frames:

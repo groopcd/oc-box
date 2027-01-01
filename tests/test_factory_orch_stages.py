@@ -1792,6 +1792,11 @@ class LimitTests(SeamFixture):
         self.write(agent, lambda clone: script)
         self.box.results[agent_id] = agent.collect()
 
+    def test_a_folder_chain_too_deep_is_refused_by_name(self):
+        self.builder("d=$(printf 'a/%.0s' $(seq 300)); mkdir -p $d && echo x > ${d}f"
+                     " && git add -A && git commit -qm deep")
+        self.assert_over("path")
+
     def test_a_small_bundle_that_expands_hugely_is_refused_before_it_is_unpacked(self):
         self.context({"zeros.bin": bytes(4 << 20)}, {"ones.bin": b"\1" * (4 << 20)})
         for result in self.box.results.values():
@@ -1866,6 +1871,8 @@ class LimitTests(SeamFixture):
         self.assertIn(f"{engine_stages._FOLDER_LIMIT:,} folders", texts["folders"])
         self.assertIn(f"{factory_result.HISTORY_LIMIT:,} changes", texts["history"])
         self.assertIn(f"{factory_sandbox.MEMORY_LIMIT >> 30} GiB", texts["memory"])
+        self.assertIn(f"{factory_result.WALK_DEPTH} folders", texts["path"])
+        self.assertIn(f"{factory_result.WALK_PATH:,} bytes", texts["path"])
         self.assertIn(f"{factory_agent._STATUS_BYTES >> 20} MiB", texts["status"])
         size = 2 * engine_stages.MAX_CONTENT >> 20
         self.assertIn(f"{size} MiB", engine_stages.REASONS["large"])

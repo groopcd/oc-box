@@ -213,6 +213,26 @@ class BoundsTests(unittest.TestCase):
             got = self.script(f"done(differences({before!r}, {after!r}))")
             self.assertEqual(got, expected)
 
+    def chain(self, depth, name="a"):
+        """A tree of one file, ``depth`` folders down."""
+        tree = self.tree(("100644", "blob", self.blob(b"x"), "f"))
+        for _ in range(depth):
+            tree = self.tree(("040000", "tree", tree, name))
+        return tree
+
+    def test_a_path_too_deep_or_too_long_ends_the_listing_there(self):
+        # Every later reader lists a path's folders, which grows with its square.
+        over = {"error": "artifact", "limit": "path"}
+        empty = self.tree()
+
+        def listed(tree):
+            return self.script(f"done(differences({empty!r}, {tree!r}))")
+
+        self.assertEqual(listed(self.chain(256))[0][1], "a/" * 256 + "f")
+        self.assertEqual(listed(self.chain(257)), over)
+        self.assertEqual(listed(self.chain(15, "n" * 255))[0][0][-1], "A")
+        self.assertEqual(listed(self.chain(16, "n" * 255)), over)  # 4,097 bytes
+
     def test_the_listing_is_the_one_git_gives(self):
         one, two = self.blob(b"one\n"), self.blob(b"two\n")
         commit = "0123456789012345678901234567890123456789"
