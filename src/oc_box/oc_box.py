@@ -8489,8 +8489,16 @@ def _uncopied_conversations(path, data):
         raise BoxError("Could not check which conversations are on the host.")
     recorded = session_state(path)
     covered = set(recorded.get("sessions", []))
-    # What the other version held was copied while that version was in use.
+    # What the other version held was copied while that version was in use, so
+    # its own record says so. Only entries written after a copy count there.
     ever = covered.union(recorded.get("synced", {}), recorded.get("host_sessions", {}))
+    current = session_file(path).name
+    earlier = path.with_name(
+        "sessions.json" if current == "sessions-v2.json" else "sessions-v2.json"
+    )
+    if earlier.is_file():
+        previous = read_json(earlier)
+        ever.update(previous.get("synced", {}), previous.get("host_sessions", {}))
     return sorted((set(found["current"]) - covered) | (set(found["other"]) - ever))
 
 
@@ -8758,7 +8766,7 @@ def purge(path, data, args, *, before_effects=None):
             sync_source = None
     # Keep default purge history-preserving even if the previous exit was
     # interrupted. A failed sync leaves the volume intact for manual recovery.
-    synced, left = False, []
+    synced, left, unchecked = False, [], False
     try:
         if sync_source:
             try:
@@ -8785,6 +8793,7 @@ def purge(path, data, args, *, before_effects=None):
             except BoxError as exc:
                 if not discard:
                     raise BoxError(f"{exc} Nothing was deleted. {discard_hint}") from exc
+                unchecked = True
                 startup_output.line(
                     f"oc-box: {exc} Continuing, as requested.",
                     file=sys.stderr,
@@ -8846,6 +8855,9 @@ def purge(path, data, args, *, before_effects=None):
             else " Project files retained. Conversations that sync does not cover"
             " were deleted; the rest of the history is on the host."
             if left
+            else " Project files retained. The final history sync ran, but what it"
+            " covered could not be checked; anything else was deleted."
+            if unchecked
             else " Project files and OpenCode history retained."
             if synced
             else " Project files retained. There was no final history sync: only"
