@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from oc_box import guarded_discard
 from oc_box import native_preflight, native_runtime_guard, native_tabs
 from oc_box import oc_box as box
 from oc_box import runtime_safeguard as guard
@@ -82,6 +83,7 @@ class RuntimeSafeguardTests(unittest.TestCase):
                 guard.HostBinary, "command", return_value="/pinned/native/opencode"
             ),
             patch.object(guard, "_probe_digest", return_value="4" * 64),
+            patch.object(guard, "purge_blocker", return_value=""),
         ):
             yield
 
@@ -356,6 +358,61 @@ class RuntimeSafeguardTests(unittest.TestCase):
                     ):
                         self.fail("unsupported setup entered admission")
                 inspect.assert_not_called()
+
+    def test_guard_is_not_switched_on_where_the_workspace_could_not_be_purged(self):
+        reason = "Guarded disposal requires a verified Podman 6.2.0 executable."
+        with (
+            self.synthetic_admission(version=OLD),
+            patch.object(guard, "purge_blocker", return_value=reason),
+        ):
+            with self.assertRaisesRegex(box.BoxError, "not switched on.*" + reason):
+                with guard.admit(box, self.path, self.data, self.args(), None):
+                    self.fail("a workspace was enrolled with no way to remove it")
+            self.assertIsNone(guard.load(box, self.path))
+
+    def test_an_enrolled_workspace_keeps_starting_where_it_could_not_be_purged(self):
+        record = self.seed()
+        with (
+            self.synthetic_admission(version=OLD),
+            patch.object(guard, "purge_blocker", side_effect=AssertionError),
+        ):
+            with guard.admit(box, self.path, self.data, self.args(), record):
+                pass
+
+    def test_a_legacy_replacement_continues_with_a_note(self):
+        data = {**self.data, guard.entrypoint_migration.RECEIPT: {}}
+        box.atomic_json(self.path, data)
+        output = io.StringIO()
+
+        class NextStep(Exception):
+            pass
+
+        with (
+            self.synthetic_admission(version=OLD),
+            patch.object(guard, "_candidate_digest", side_effect=NextStep),
+            patch.object(guard, "purge_blocker", return_value="Synthetic reason."),
+            contextlib.redirect_stderr(output),
+            self.assertRaises(NextStep),
+        ):
+            with guard.admit(box, self.path, data, self.args(), None):
+                pass
+        self.assertRegex(output.getvalue(), "cannot purge.*Synthetic reason")
+
+    def test_purge_blocker_names_why_the_store_cannot_be_opened(self):
+        refused = guarded_discard.Refused("Guarded disposal requires another Podman.")
+        for failure, expected in (
+            (refused, str(refused)),
+            (OSError("private path"), guard._REMOVAL_ENGINE_ERROR),
+        ):
+            with (
+                self.subTest(failure=type(failure).__name__),
+                patch.object(guarded_discard, "Engine", side_effect=failure),
+            ):
+                self.assertEqual(guard.purge_blocker(box), expected)
+        with patch.object(
+            guarded_discard, "Engine", return_value=contextlib.nullcontext()
+        ):
+            self.assertEqual(guard.purge_blocker(box), "")
 
     def test_saved_device_nodes_use_pinned_admission_without_option_changes(self):
         data = {**self.data, "devices": ["/dev/accel/accel0", "/dev/dri/renderD128"]}

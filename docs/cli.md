@@ -4722,6 +4722,14 @@ The guard refuses a host OpenCode program that someone other than you can write
 to, and prints the `chmod` command. Write access by your own personal group is
 accepted, by the same [rule as for history](#--live-history-sync).
 
+Because the guard cannot be switched off, enrolling a workspace needs a computer
+where `oc-box` could later purge it: a local rootless Podman 6.2.0
+overlay/SQLite store, and host Python 3.11 or later. Elsewhere the start is
+refused, names the reason and leaves the guard off. A workspace enrolled by an
+earlier release keeps starting. Replacing a legacy container switches the guard
+on too; that still runs elsewhere, with a note, because the workspace could not
+start without it.
+
 ### --runtime-slots
 
 Owning `start` only. Create or launch a read-only `digest-slot` (schema 2)

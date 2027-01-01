@@ -655,6 +655,9 @@ class Engine:
                 and workspace_podman._read_pin(self.executable, 4) == b"\x7fELF",
                 "The local packaged Podman executable could not be verified.",
             )
+            # First: another release reads its storage settings differently, and
+            # would be refused below without saying that the release is why.
+            self._verify_version(stack)
             self.environment, static_dir, self.config_fd, settings = _engine_config(
                 stack, self.environment
             )
@@ -710,7 +713,6 @@ class Engine:
                     and stat.S_IMODE(info.st_mode) == 0o1700,
                     "The default Podman runtime directory is not initialized privately.",
                 )
-            self._verify_version(stack)
             # Use explicit checked roots and the preserved driver options on
             # the very first runtime-opening command, not just during rm.
             self.flags = (

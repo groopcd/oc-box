@@ -789,8 +789,13 @@ _SLOT_ENGINE_ERROR = (
 )
 
 
+_REMOVAL_ENGINE_ERROR = (
+    "It needs a local Podman 6.2.0 overlay/SQLite store."
+)
+
+
 @contextlib.contextmanager
-def slot_engine(box):
+def slot_engine(box, unsupported=_SLOT_ENGINE_ERROR):
     """Open the audited local Podman store engine with fixed, secret-free errors."""
     if __package__:
         from . import guarded_discard
@@ -811,7 +816,7 @@ def slot_engine(box):
         AttributeError,
         subprocess.SubprocessError,
     ):
-        raise box.BoxError(_SLOT_ENGINE_ERROR) from None
+        raise box.BoxError(unsupported) from None
     try:
         yield entered
     finally:
@@ -835,6 +840,20 @@ def check_slot_engine(box):
     """Verify the audited local Podman store before creating slot resources."""
     with slot_engine(box):
         pass
+
+
+def purge_blocker(box):
+    """Why a guarded workspace could not be removed on this computer, or "".
+
+    Guarded purge, discard and cleanup all need the audited Podman store, and
+    the guard cannot be switched off again.
+    """
+    try:
+        with slot_engine(box, _REMOVAL_ENGINE_ERROR):
+            pass
+    except box.BoxError as exc:
+        return str(exc)
+    return ""
 
 
 @dataclass
@@ -1604,6 +1623,27 @@ def admit(
             source_id = exc.legacy_entrypoint
             resources = None
     converting = pending or source_id is not None
+    if previous is None and target_layout != native_runtime_guard.SLOT_LAYOUT:
+        # Slot workspaces were checked when their resources were created.
+        reason = purge_blocker(box)
+        legacy = (
+            converting
+            or entrypoint_migration.RETIRE in data
+            or entrypoint_migration.RECEIPT in data
+        )
+        if reason and not legacy:
+            raise box.BoxError(
+                "The runtime guard was not switched on, because oc-box could not "
+                f"purge a guarded workspace on this computer. {reason} "
+                "Start without --runtime-guard."
+            )
+        if reason:
+            # Refusing would leave a legacy workspace with no way to start.
+            print(
+                "oc-box: Note: this replacement switches on the runtime guard, and "
+                f"oc-box cannot purge a guarded workspace on this computer. {reason}",
+                file=sys.stderr,
+            )
     if converting and (
         previous is not None
         or any(
