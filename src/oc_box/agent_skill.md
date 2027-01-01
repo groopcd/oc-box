@@ -154,6 +154,11 @@ references/guides/host-clipboard-testing.md.
 **Restart the container.** There is no restart command, and you cannot restart
 your own container. Exit OpenCode, then `oc-box stop`, then `oc-box`.
 
+**Stuck after Ctrl+C during a container start or removal.** `oc-box sync` clears
+a half-started container (`initialized`) and keeps it. If a removal was cut off,
+oc-box prints the `podman rm --force` command to run on the host, then
+`oc-box sync`. Do not suggest `reset` or `purge` for either.
+
 **Change limits without rebuilding.** Exit OpenCode, `oc-box stop`, then for
 example `oc-box reset --memory 16g`, then `oc-box`.
 
