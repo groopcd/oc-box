@@ -185,6 +185,7 @@ _OPTION_GROUPS = {
             "all",
             "yes",
             "discard_unsynced",
+            "discard_factory_results",
             "discard_guarded",
             "cleanup",
         ),
@@ -311,6 +312,7 @@ _COMMAND_NOTES = {
     "purge": (
         _WORKSPACE_NOTE,
         "Without deletion flags, keep project files and host session archives.",
+        "Refuses while Factory results are not applied, or an apply to your checkout is unfinished.",
         "Guarded disposal requires the full workspace ID and typed terminal confirmation.",
         "Use --cleanup to review stale workspaces with missing projects. Host archives are retained.",
     ),

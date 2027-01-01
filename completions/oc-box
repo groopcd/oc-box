@@ -191,7 +191,7 @@ _oc_box()
             esac ;;
         status) options="$help $selectors --json --table" ;;
         logs) options="$help $selectors --level --verbose --limit -f --follow --tail --details --json --table --journald --log-dir --path" ;;
-        purge) options="$help $selectors --delete-sessions --all -y --yes --discard-unsynced --discard-guarded --cleanup" ;;
+        purge) options="$help $selectors --delete-sessions --all -y --yes --discard-unsynced --discard-factory-results --discard-guarded --cleanup" ;;
         credentials) options="$help $selectors --credential-mode --env-secret --vault-secret --clear-credentials" ;;
         preferences) options="$help $selectors --factory --factory-alerts --factory-local-limits --host-drop --host-clipboard --host-clipboard-symlinks --host-file-open --host-file-open-podman-args --host-file-open-strict --image-preview --live-history-sync --live-history-sync-sidebar --features-sidebar --startup-logo --json --table" ;;
         upgrade) options="$help --check --force --rollback --prune --stable --devel --vault --without-vault --tui --without-tui --studio --without-studio --auto-update" ;;
@@ -214,7 +214,7 @@ _oc_box()
             (( positional == 0 )) && options+=' activity-timeline inline-timestamps'
             (( positional == 1 )) && options+=' on off' ;;
         list|distros|runtime-check) options=$help ;;
-        *) options="$commands $help $selectors $standalone_create $launch $launch_logs $preparation --factory --no-factory --runtime-guard --runtime-slots --convert-legacy-container --rebuild-legacy-container --persisted --repair-interrupted --status --about --version --json --table --check --force --rollback --prune --stable --devel --vault --without-vault --tui --without-tui --studio --without-studio --auto-update --credential-mode --env-secret --vault-secret --clear-credentials --delete-sessions --all -y --yes --discard-unsynced --discard-guarded --cleanup --maintenance --private-home" ;;
+        *) options="$commands $help $selectors $standalone_create $launch $launch_logs $preparation --factory --no-factory --runtime-guard --runtime-slots --convert-legacy-container --rebuild-legacy-container --persisted --repair-interrupted --status --about --version --json --table --check --force --rollback --prune --stable --devel --vault --without-vault --tui --without-tui --studio --without-studio --auto-update --credential-mode --env-secret --vault-secret --clear-credentials --delete-sessions --all -y --yes --discard-unsynced --discard-factory-results --discard-guarded --cleanup --maintenance --private-home" ;;
     esac
     if (( ! ended )); then
         _oc_box_words "$options"
