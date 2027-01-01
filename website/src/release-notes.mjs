@@ -35,6 +35,22 @@ export function newerRelease(current, candidate) {
   return candidate;
 }
 
+// For the site build only: a visitor's browser is never given a token.
+export function buildRequest(token, request = fetch, log = console.error) {
+  return async (url, options) => {
+    const trusted = url.startsWith(`${releaseApi}?`) || url.startsWith(`${releaseApi}/`);
+    const headers = token && trusted
+      ? { ...options.headers, Authorization: `Bearer ${token}` }
+      : options.headers;
+    const response = await request(url, { ...options, headers });
+    if (!response.ok) {
+      const left = response.headers.get("x-ratelimit-remaining");
+      log(`Release API answered ${response.status} (requests left: ${left})`);
+    }
+    return response;
+  };
+}
+
 async function fetchReleases(path, request) {
   const response = await request(`${releaseApi}${path}`, {
     credentials: "omit",

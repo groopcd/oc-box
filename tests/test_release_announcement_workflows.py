@@ -74,6 +74,17 @@ class ChangelogWorkflowTests(unittest.TestCase):
                 self.assertTrue((APP / name).is_file())
                 self.assertGreater(listed.index("!" + name), listed.index("docs/**"))
 
+    def test_the_site_build_gets_no_token_from_the_release_fetch(self):
+        build = job((APP / ".github/workflows/docs-pages.yml").read_text(), "build")
+        trusted = [
+            step
+            for step in build.split("\n      - ")
+            if "github.token" in step or "secrets." in step
+        ]
+        self.assertEqual(len(trusted), 1)
+        self.assertIn("node scripts/fetch-release-snapshot.mjs", trusted[0])
+        self.assertNotIn("npm ", trusted[0])
+
     def test_release_routes_share_a_master_dispatch_without_a_release_write_token(self):
         workflows = APP / ".github/workflows"
         refresh = (workflows / "refresh-release-changelog.yml").read_text()
