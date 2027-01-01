@@ -195,9 +195,9 @@ could send them elsewhere: references/commands/factory-mcp-servers-and-their-key
 
 **A Factory result failed a check, drew objections or met a moved `HEAD`.** Read
 `oc-box factory show RUN_ID` first; it says what is offered. `fix` (at most two
-per run; `-m` sends a message), `move` (once `apply` found `HEAD` moved) and `verify` (rerun
-what gave no result) each start a paid round only with `--confirm`, so ask the
-user; six rounds per run at most. The earlier result stays unless the round's is
+per run; `-m` sends a message), `move` (once `apply` found `HEAD` moved, or for
+work a run keeps) and `verify` (rerun what gave no result) each start a paid
+round only with `--confirm`, so ask the user; six rounds per run at most. The earlier result stays unless the round's is
 taken, and rounds are not offered after Factory restarts, as after `oc-box stop`.
 After a round, apply with the command `show` prints, `--round` included.
 A result also lists the plan comments, answers and builder messages the agents
@@ -255,6 +255,11 @@ unencrypted, as written: references/commands/factory-saved-run-reports.md.
 3. `oc-box restore FILE.ocbox --host --include-opencode --project NEW_PATH`,
    where `NEW_PATH` does not exist yet.
 
+Of Factory's state, a restore carries over only the required checks. The restored
+workspace has no list of runs, so a result not applied before the backup cannot
+be applied there; allowed MCP servers and local services are set again, and saved
+run reports do not come back.
+
 Host OpenCode 2.x sign-ins need an extra export step, and existing files are
 never replaced: read
 references/commands/include-host-settings-for-migration.md and
@@ -302,8 +307,8 @@ holds a one-use token.
   that starts the workspace. `--no-factory` leaves it out once;
   `oc-box preferences --factory off` saves that choice.
 - While `/factory` is open, any program in the workspace can start paid Factory
-  runs and rounds, approve plans and answer requests; `--confirm` does not stop
-  that.
+  runs and rounds, approve plans, answer requests, stop runs, and discard or
+  remove results; `--confirm` does not stop that.
 - A Factory run that needs the user raises a desktop and terminal alert;
   `oc-box preferences --factory-alerts off` turns it off.
 - Factory's request and token limits can be raised for models on this computer
@@ -311,14 +316,15 @@ holds a one-use token.
   fix round, move or verification that loads any model elsewhere keeps the usual
   values, and the time limits never change.
 - In Studio over SSH (`oc-box web --ssh` or `--ssh-host`), also from a phone,
-  Factory follows and steers runs. A planner's question can be answered there
-  too, and the answer becomes part of the goal, so whoever can use that view can
-  steer planning; the run and the apply confirmation mark such answers.
-  Starting, applying, recovering, discarding, comments on a plan or diff and
-  anything that starts more agent work are done on the computer itself. System
-  packages, local services and websites can only be denied there. This limits
-  Factory's view, not Studio's terminal. For a tunnel to save, `oc-box web --ssh
-  --port N` uses ports N and N+1.
+  Factory follows and steers runs. Approving a plan and resuming a paused run
+  work there, and both let agents start. A planner's question can be answered
+  there too, and the answer becomes part of the goal, so whoever can use that
+  view can steer planning; the run and the apply confirmation mark such answers.
+  Starting a run, applying, recovering, discarding, removing, retrying a failed
+  task, `fix`, `move`, `verify` and comments on a plan or diff are done on the
+  computer itself. System packages, local services and websites can only be
+  denied there. This limits Factory's view, not Studio's terminal. For a tunnel
+  to save, `oc-box web --ssh --port N` uses ports N and N+1.
 - A Factory run fails, and says which limit, over 20,000 changed files, 128 MiB
   of content in them, with a diff over 8 MiB, when the agents' commits unpack to
   over 512 MiB, or when Git needs over 2 GiB of memory to read them.
@@ -379,6 +385,10 @@ holds a one-use token.
   included) are running makes `oc-box` ask whether to wait (Enter) or stop (`s`).
   Closing the terminal window skips that question and the history sync, and
   `oc-box stop` from another terminal stops at once without syncing.
+- Quitting also waits, with no stop choice, while a Factory run is working or
+  waits for a plan approval, an answer or a decision on a failed task; `oc-box`
+  says that Factory is working. The user answers from another terminal, Studio
+  or the dashboard, or ends the wait with `oc-box stop`, which fails those runs.
 - After a closed window the container keeps running, on purpose, so it is not a
   fault: `oc-box stop` ends it, and fails working Factory runs. Those runs keep
   working until then; a reply that was being written does not.

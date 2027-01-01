@@ -100,19 +100,44 @@ distro dependency checks, or disposable test VMs.
     restore/reset stages reran.
 - **`tools/test_session_sync_podman.py`**: Focused history/readiness and
   post-stop recovery gates (baseline 42 checks with ordered exits
-  `[0,0,0,1,0,0,0,0]`, plus separate focused recovery gates). Run from a
-  separate harness checkout with `--source`/`--expect-commit` when validating a
-  frozen candidate.
+  `[0,0,0,1,0,0,0,0]`, plus separate focused recovery gates). It requires
+  `--source`, `--expect-commit`, `--work-dir` and `--opencode-v2`; run it from a
+  separate harness checkout when validating a frozen candidate.
 - **`tools/test_sharing_podman.py`**: Separate source-pinned host harness for
-  experimental host-file sharing (`docs/sharing-host-acceptance.md`). Keep host
+  experimental host-file sharing (`docs/sharing-host-acceptance.md`), which
+  requires `--source` and `--expect-commit`. Keep host
   guards, verified fresh private stores, controlling-PTY consent, unmodified
   production sharing/native transport, strict PASS/INCOMPLETE scopes, streaming
   encrypted-backup inspection, and original failure evidence.
 - **`tools/test_backup_podman.py`**: Isolated rootless-Podman full and portable
   encrypted backup/restore acceptance.
+- **`tools/test_v2_lifecycle_podman.py`** (V2-only): Synthetic history, vault,
+  provider/MCP and storage through production full and portable restores and
+  reset, from a clean candidate. No resume or retry.
+- **`tools/test_global_vault_edges_podman.py`**: Fresh-only global-vault edge
+  acceptance without provider inference.
+- **`tools/test_home_ownership_podman.py`**: Image-free probe of the shared
+  encrypted home component only; no container or image lifecycle.
+- **`tools/test_entrypoint_migration_podman.py`**: Entrypoint migration, only
+  inside a fresh disposable VM (`--fresh-isolated-guest`).
+- **`tools/test_interactive_podman.py`**: Manual observation of the dashboard,
+  TUI, web and persistent shell on a fresh synthetic owner; never automatic UI
+  acceptance.
 - **`tools/test_dependency_distro.py`**: Package/dependency mapping verification
   across all seven catalog images in `.github/workflows/distros.yml` (does not
   test nested/rootless Podman lifecycle).
+
+## 4. Factory sandbox checks
+
+- Run them from inside an `oc-box` workspace, with a `HOME` that is not below
+  `/tmp` (`docs/testing.md`, Factory orchestrator and agent sandbox).
+- Where new namespaces may not be used, the real-sandbox tests **skip instead of
+  failing**. Ubuntu's AppArmor rule does that to programs outside a container,
+  on a guest or a hosted runner: run them inside a workspace there, and read the
+  skip count before calling a run a pass.
+- The orchestrator smokes replace `podman exec`, the workspace owner and
+  container identity with local stand-ins. None of them is rootless-Podman
+  acceptance.
 
 ## References
 

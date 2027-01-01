@@ -2723,7 +2723,9 @@ no waiting: a resolver or fixer that fails, reaches a limit or leaves a conflict
 ends that round, and the result it started from is kept. A failing planner, a
 lost workspace container or engine, and `oc-box stop` still end the run, and so
 does a restart of Factory while it waits. Where the combined changes were
-already described, the run keeps them to be verified again (see
+already described, the run keeps them. They can be verified again only while the
+same Factory process still holds them, so not after `oc-box stop`, a lost
+workspace container or a restart of Factory (see
 `factory — moving and verifying again`).
 
 `delete-run RUN_ID --confirm` removes an applied, discarded, failed or stopped run
@@ -3339,9 +3341,9 @@ result needs your confirmation again, with the new head that `show` prints. If
 apply; commit or stash them.
 
 A result whose review cannot be read, or whose verification did not finish
-(a lost engine or container, a limit), is not thrown away: verify it again with
-`V` in the dashboard, `v` on the `/factory` screens, **Verify again** in Studio,
-or:
+(a lost engine, a limit), is not thrown away. While the same Factory process
+still holds it, verify it again with `V` in the dashboard, `v` on the `/factory`
+screens, **Verify again** in Studio, or:
 
 ```sh
 oc-box factory verify RUN_ID --confirm
@@ -3352,6 +3354,9 @@ again, so neither a check nor a reviewer can be asked for another answer. No
 round is offered while a check might still be running: Factory has to confirm
 first that its process has ended. Where the engine or container was lost before
 it could, the work stays readable, and `show` says why nothing more is offered.
+`oc-box stop`, a lost or replaced workspace container and a restart of Factory
+end the process that held the result. Work that still needed verifying can then
+only be read and discarded.
 
 Each move and each verification has an allowance of its own, 150 model requests
 and 4 million tokens, and none starts by itself; a program in the workspace can
@@ -3398,7 +3403,9 @@ one whose checks failed, so it cannot apply it. Goals, titles, plans, notes,
 questions, transcripts, check output and review findings are held in memory only,
 except in a saved run report that you turned on (see
 `factory — saved run reports`). Changes waiting to be applied, and those of runs
-whose checks failed, are kept in the workspace's private home.
+whose checks failed, are kept in the workspace's private home. A backup holds
+that home, but [restore](#restore) does not bring the list of runs, so they
+cannot be applied in a restored workspace.
 
 While the container keeps running, the coordinator stays as long as a run is
 unfinished or keeps work after failed checks, including one whose changes wait
@@ -4836,6 +4843,14 @@ arbitrary create commands or old host-archive paths. Then a full backup loads
 the captured OCI image; portable mode selects the original distro catalog image.
 Only after component restoration succeeds does atomic no-replace rename publish
 the project and record its actual destination identity with fresh IDs.
+
+Of [Factory](#factory)'s state, only the
+[required checks](#factory--required-checks) are activated. The restored
+workspace has no list of runs, so a result that was not applied before the
+backup cannot be applied there. Saved run reports do not come back and saving
+them is off again, and the MCP servers and local services you allowed are set
+again with `factory tool-keys` and `factory services`. Apply the results you
+want before you back up.
 
 The new environment is **created but not started**. Its resume selection keeps
 the original conversation IDs and complete container DB. Original private home

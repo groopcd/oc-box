@@ -67,8 +67,10 @@ Every agent working in this repository must always follow these rules:
 - **A stale skill or stale documentation blocks every release:** no stable or
   development release is published unless the `oc-box-guide` skill
   (`src/oc_box/agent_skill.md`), the project skills under `.opencode/skills/`,
-  `docs/`, the generated manuals and `README.md` describe the code being
-  released. A change to behaviour updates them in the same change. At freeze,
+  `docs/`, the generated manuals, `README.md`, `CONTRIBUTING.md`, `SECURITY.md`,
+  the website sources (`website/src`) and the installers (`install.py`,
+  `install.sh`) describe the code being released. A change to behaviour updates
+  them in the same change. At freeze,
   review everything since the last release against them, commit the fixes, then
   run `python3 tools/check_release_review.py --record` and commit the record.
   `publish.yml` refuses to publish when code or documents changed after it.

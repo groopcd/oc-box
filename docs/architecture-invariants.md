@@ -1242,9 +1242,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     the host (`web_manager_orch`, `AttachedStudioOwner._factory_access`): any
     access other than `"local"` is remote.
   - Remote writes are the list `_REMOTE_WRITES`: approve a plan, answer, message,
-    stop an agent, pause, resume, stop a run. Never apply, recover, discard,
-    delete, clear, shut down, start a run or anything else that starts agent work
-    (retry, fix, move, verify, ask for changes to a plan), and never start the
+    stop an agent, pause, resume, stop a run. Approval and resume let agents
+    start. Never apply, recover, discard, delete, clear, shut down, start a run,
+    retry, fix, move, verify or ask for changes to a plan, and never start the
     coordinator. A new action is refused until it is listed. Required checks and
     saved run reports are host commands: give Studio no action for them.
   - A remote answer is checked against the question as the coordinator holds it:

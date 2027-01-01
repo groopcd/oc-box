@@ -181,10 +181,12 @@ boundaries are in the [command reference](cli.md#factory).
 
 With `--ssh` and `--ssh-host` the view follows and steers runs: you can read them,
 approve a plan, answer or skip a planner's question (an answer becomes part of
-the goal), allow or deny other requests without granting them for the whole run,
-message or stop an agent, and pause, resume or stop a run. Starting, applying,
-recovering and discarding are left to the computer that runs oc-box; for a run's
-apply, recovery and discarding the page shows the command. It fits a phone's
-screen. See
+the goal), allow a command once, approve a Python or npm package, deny any
+request, message or stop an agent, and pause, resume or stop a run. System
+packages, local services and websites can only be denied there. Starting,
+applying, recovering, discarding, removing, retries, fix rounds, moves,
+verifications and plan changes are left to the computer that runs oc-box; for a
+run's apply, recovery, discarding, further agent work and plan changes the page
+shows the command. It fits a phone's screen. See
 [over SSH and from a phone](cli.md#factory--over-ssh-and-from-a-phone) for what
 this limits and how to reach Studio from one.

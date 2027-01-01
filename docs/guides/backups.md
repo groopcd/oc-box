@@ -54,7 +54,9 @@ Restore is non-overwriting and creates fresh workspace/container/volume IDs.
 It preserves conversation IDs, full live database/subagent history, source/Git
 edits, private home, and resource/credential modes and names-only policies. A
 restored default/global V2 workspace uses the restoring host's current vault,
-not the original vault or old host privileges.
+not the original vault or old host privileges. Of Factory's state only the
+required checks are carried over, so apply the results you want before backing
+up ([restore](../cli.md#restore)).
 
 Restore keeps the old **in-container** project/home paths and maps the new host
 project there, rather than rewriting database paths. Thus the host directory may

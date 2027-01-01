@@ -121,7 +121,8 @@ artifacts. Read
 - **Pre-freeze checks:**
   - **Mandatory pre-publication security audit:** Audit the exact release
     candidate before tagging or publishing — confirm CodeQL (Python, JS/TS,
-    Actions) and `pip-audit --gate` pass with zero blocking findings (see
+    Actions), `pip-audit --gate` and the plugin SDK `npm audit` pass with zero
+    blocking findings (see
     `docs/release-security.md`; while a maintainer-approved advisory acceptance
     is unexpired, the release notes must name its IDs), review the diff since the
     last release for
@@ -133,11 +134,12 @@ artifacts. Read
     failed, skipped, or incomplete security audit.
   - **Skill and documentation review (release blocker):** read the changes since
     the last release against `src/oc_box/agent_skill.md` (the `oc-box-guide`
-    skill), `.opencode/skills/`, `docs/` and `README.md`, and fix what is stale
-    or missing. Then run `python3 tools/check_release_review.py --record`, commit
-    the record and check it with `python3 tools/check_release_review.py` before
-    tagging. Any later change to code or documents needs a new review; never
-    record one that was not done.
+    skill), `.opencode/skills/`, `docs/`, `README.md`, `CONTRIBUTING.md`,
+    `SECURITY.md`, `website/src`, `install.py` and `install.sh`, and fix what is
+    stale or missing. Then run `python3 tools/check_release_review.py --record`,
+    commit the record and check it with `python3 tools/check_release_review.py`
+    before tagging. Any later change to code or documents needs a new review;
+    never record one that was not done.
   - If CLI behavior changed, update `docs/cli.md` and regenerate committed
     manuals with `python3 tools/build_docs.py` (requires GNU `makeinfo`).
   - Run required source, package, native, and distro checks on the exact clean
@@ -160,9 +162,9 @@ artifacts. Read
   - GitHub Immutable Releases are enabled on `groopcd/oc-box` and required by
     `.github/workflows/publish.yml`.
   - Always create the GitHub release as a **draft** first.
-  - Upload **all** release assets (`wheel`, `sdist`, `SHA256SUMS`,
-    `validated-identity.json`, and any other attachments) to the draft before
-    publishing.
+  - Upload exactly the four release assets (`wheel`, `sdist`, `SHA256SUMS`,
+    `validated-identity.json`) to the draft before publishing. `publish.yml`
+    refuses a draft with any other attachment.
   - **Then** publish the draft. Once published, GitHub locks the tag and assets;
     post-publish asset uploads or tag moves fail.
   - `publish.yml` run with `publish=true` on the release branch does both steps
