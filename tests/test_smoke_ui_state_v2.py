@@ -18,7 +18,9 @@ class NativeClientCloseTests(unittest.TestCase):
         self.client.process = Mock(pid=42)
         self.client.process.wait.return_value = 0
         self.client.master = 17
-        self.client.tail = "synthetic output"
+        self.client.reset_terminal()
+        self.client.watch()
+        self.client.feed(b"synthetic output")
         self.client.native = object()
         self.client.control = Mock()
         self.client.drain = Mock()
@@ -34,7 +36,7 @@ class NativeClientCloseTests(unittest.TestCase):
         self.client.drain.assert_called_once_with(0.05)
         self.system.killpg.assert_not_called()
         self.system.close.assert_called_once_with(self.client.master)
-        self.assertEqual(self.client.tail, "")
+        self.assertEqual("".join(map("".join, self.client.cells)).strip(), "")
 
     def test_nonzero_exit_fails_without_forced_cleanup(self):
         self.client.process.poll.side_effect = [None, 3, 3]

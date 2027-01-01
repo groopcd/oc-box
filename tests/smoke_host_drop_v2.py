@@ -523,7 +523,7 @@ class Client(PreferencesClient):
         finally:
             os.close(slave)
             os.close(send)
-        self.state = "text"
+        self.reset_terminal()
         self.watch("Ask anything", "Synthetic native host drop")
 
     def feed(self, data):
@@ -632,7 +632,7 @@ class Client(PreferencesClient):
             finally:
                 os.close(self.master)
                 os.close(self.observations)
-                self.tail = ""
+                self.reset_terminal()
                 self.query_tail = b""
         require(result == 0, "native-tui-clean-exit")
 
