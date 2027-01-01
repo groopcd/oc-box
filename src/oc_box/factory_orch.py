@@ -1635,7 +1635,11 @@ class Orchestrator:
         except Exception:  # nothing may leave a run looking unfinished
             self._fail(run, "engine")
         finally:
-            self._close_link(run, keep=_holds_results(run))
+            # The run reads ready before this: a round may have started by now,
+            # and holds an engine of its own. It retired this one as it took over.
+            with self.lock:
+                if not run.rounds:
+                    self._close_link(run, keep=_holds_results(run))
 
     def _explain(self, run, error):
         """Show the engine's fixed refusal text with the stage that failed, and
@@ -2146,6 +2150,7 @@ class Orchestrator:
                 },
             )
             with self.lock:
+                self._close_link(run, keep=True)  # the first pass's, if still here
                 run.link = link
                 if run.cancelled:
                     self._close_link(run, keep=True)

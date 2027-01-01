@@ -1029,7 +1029,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   - A `_Stages` context belongs to one pass or round (`run.epoch`): once the run
     moved on it is cancelled and writes nothing, since a stopped round's thread
     can still be in it. `stage-keep` never removes a readable slot, which may be
-    the only copy of the saved head.
+    the only copy of the saved head. A run reads finished before its first
+    pass's thread is over, so that thread never closes an engine once a round has
+    started: the round retires it as it takes over.
   - No round is offered while engine work that runs a check or writes the
     stored results is not known to be over (`run.unconfirmed`), since it goes on
     after the coordinator stops waiting: its reply, or an `end` that answers
