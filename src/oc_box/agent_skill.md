@@ -375,6 +375,10 @@ holds a one-use token.
   starts the workspace, not to a running one. Preferences saved with
   `oc-box preferences` apply to clients that connect afterwards.
 - `oc-box sync` stops the container afterwards, even if it was running.
+- On a very slow machine, `oc-box sync --persisted`, recovery after a disconnect
+  or a protected workspace's start can take over a minute to get the container
+  running, and an `oc-box stop` run meanwhile can return an error. Run it again
+  afterwards.
 - A new OpenCode release can change its database. `oc-box sync --persisted` and
   recovery after a disconnect then refuse with `database-schema` until `oc-box`
   knows the new layout: run `oc-box upgrade`. Plain `oc-box sync` reads a private

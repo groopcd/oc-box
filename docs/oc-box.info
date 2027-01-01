@@ -621,6 +621,12 @@ but may not override engine selectors or replace a different engine
 value.  Those conflicts are reported before starting the workspace or
 advancing its runtime floor.
 
+Guarded startup checks the stopped container within 20 seconds, then
+gives the ‘start’ 15 seconds and the check that it is running another
+30.  A slow check before the ‘start’ only refuses the launch.  A ‘start’
+or later check that fails or runs over leaves the transition uncertain:
+later guarded launches refuse, and the ‘start’ is not repeated.
+
 A guarded launch can keep already registered plain accelerator and
 render character devices (‘/dev/accel/accelN’ and ‘/dev/dri/renderDN’)
 and the exact ‘/dev/kvm:rw’ binding when local rootless Podman can
@@ -904,15 +910,18 @@ leaves it ‘removing’; oc-box does not repeat the removal itself but
 prints the ‘podman rm --force’ command that finishes it.
 
 For V2, this command records stop intent before waiting for a private
-transition lock (up to 45 seconds).  A same-version owning launcher then
-suppresses automatic post-stop history recovery rather than undoing the
-successful stop.  A start whose engine outcome could not be verified
-leaves a private uncertainty fence: stop is still attempted, but no
-successful-stop message is printed and the command returns nonzero.  Do
-not delete control files to bypass that refusal; verify the host state
-before repairing the control condition.  Older launchers or direct
-Podman commands do not participate in this coordination protocol.  V1
-stop behavior is unchanged.
+transition lock (up to 45 seconds).  On a very slow machine, a start
+that ‘sync --persisted’, recovery or guarded startup is still making can
+hold the lock longer; ‘stop’ then returns nonzero, so run it again after
+that command ends.  A same-version owning launcher suppresses automatic
+post-stop history recovery rather than undoing the successful stop.  A
+start whose engine outcome could not be verified leaves a private
+uncertainty fence: stop is still attempted, but no successful-stop
+message is printed and the command returns nonzero.  Do not delete
+control files to bypass that refusal; verify the host state before
+repairing the control condition.  Older launchers or direct Podman
+commands do not participate in this coordination protocol.  V1 stop
+behavior is unchanged.
 
 Stopping the container also fails Factory runs that are working or
 waiting for your approval or answer.  Factory changes already waiting to
@@ -1844,19 +1853,25 @@ checked before source or destination native history processing:
 image/unknown jobs, unknown recovery forms, legacy background state and
 incompatible schemas refuse rather than starting managed job recovery.
 Retained jobs, execution claims and queued input are not acknowledged,
-cleared or replayed.  The transition budget is 35 seconds.  The snapshot
-budget is 180 seconds, except for automatic recovery on ordinary 2.4 and
-later 2.x workspaces, which can take up to 600 seconds for large
-histories.  Each Reader export request, including its response transfer,
-has a separate 180-second cap.  Cleanup has its own budget.  The
-container is stopped again before exit.  An unresolved host archive
-write blocks recovery before it stops or restarts the container for a
-snapshot.  This is **one automatic attempt only**, not a fast reader
-followed by a second, unrestricted manual sync.  If the reader refuses
-or cannot finish, oc-box does not perform ordinary manual preparation,
-restart native work or replay requests to try again.  Manual ‘oc-box
-sync’ guidance remains for incomplete or unsafe automatic recovery,
-after resolving its refusal.
+cleared or replayed.  The transition budget is 35 seconds.  It covers
+the checks before the ‘start’ and, after a disconnect, the stop before
+it.  The ‘start’ and the check that the container is running then get up
+to 20 seconds each of their own, so checks that used most of the 35
+seconds on a slow machine do not cut them off and leave the [uncertainty
+fence](#stop) behind a start that worked.  A ‘start’ or check that fails
+or runs over its own 20 seconds still leaves the fence, and the ‘start’
+is not repeated.  The snapshot budget is 180 seconds, except for
+automatic recovery on ordinary 2.4 and later 2.x workspaces, which can
+take up to 600 seconds for large histories.  Each Reader export request,
+including its response transfer, has a separate 180-second cap.  Cleanup
+has its own budget.  The container is stopped again before exit.  An
+unresolved host archive write blocks recovery before it stops or
+restarts the container for a snapshot.  This is **one automatic attempt
+only**, not a fast reader followed by a second, unrestricted manual
+sync.  If the reader refuses or cannot finish, oc-box does not perform
+ordinary manual preparation, restart native work or replay requests to
+try again.  Manual ‘oc-box sync’ guidance remains for incomplete or
+unsafe automatic recovery, after resolving its refusal.
 
 The guarded post-stop copy reuses one private, pass-local Python export
 helper against the Reader's existing endpoint instead of starting a
@@ -9319,20 +9334,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7239
 Node: Commands13416
-Node: Options318016
-Node: Lifecycle and persistence428598
-Node: Distribution images432279
-Node: Sessions and recovery437938
-Node: Devices and host permissions445608
-Node: Resource reports447965
-Node: Configuration and environment450945
-Node: Files472136
-Node: Exit status483134
-Node: Examples484542
-Node: Troubleshooting486710
-Node: Installation and manuals502156
-Node: Authors and license512947
-Node: See also513554
+Node: Options319056
+Node: Lifecycle and persistence429638
+Node: Distribution images433319
+Node: Sessions and recovery438978
+Node: Devices and host permissions446648
+Node: Resource reports449005
+Node: Configuration and environment451985
+Node: Files473176
+Node: Exit status484174
+Node: Examples485582
+Node: Troubleshooting487750
+Node: Installation and manuals503196
+Node: Authors and license513987
+Node: See also514594
 
 End Tag Table
 

@@ -1316,6 +1316,17 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   already-stopped original container, with the same executable, source,
   destination, stop-intent, and cleanup fences. It neither prepares nor
   recreates resources and never falls through to ordinary sync on refusal.
+- **Our own time limit must not leave the uncertainty fence:** history recovery
+  and `Admission.start` set the fence immediately before `start` and clear it
+  only after verifying the pinned container running. Both the `start` and that
+  verification run under `history_recovery.fresh_budget`, never under what is
+  left for the checks before them: 20 s each for recovery; 15 s and 30 s for
+  guarded startup, whose verification makes one more engine read than those
+  checks. The checks keep their own budget, so running out there refuses with no
+  fence. A `start` or verification that fails, hangs or outlasts its own limit
+  keeps the fence, and nothing retries it. On a very slow engine the admission
+  lock can therefore be held longer than `stop`'s 45-second wait, and `stop`
+  then returns nonzero.
 - The ordinary quiet-source lease is separate. Its stock 2.4.0/2.4.1 admission
   requires positive pre-start stop evidence, the same immutable ordinary
   resource, and verified native process/cleanup. A missing database keeps the

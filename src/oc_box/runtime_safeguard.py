@@ -1046,30 +1046,34 @@ class Admission:
                         raise box.BoxError("The guarded start token changed.")
                 else:
                     workspace_control.mark_uncertain(self.path)
-                box.podman(
-                    *prefix,
-                    "start",
-                    self.record.container,
-                    capture=True,
-                    private=True,
-                    timeout=15,
-                    **engine_options,
-                )
-                info = box.inspect_owned(
-                    {**data, "container": self.record.container},
-                    **({"local_only": True} if local else {}),
-                    **engine_options,
-                )
-                self.require_live(box, data, running=True)
-                if (
-                    entrypoint_migration.RETIRE in data
-                    and not entrypoint_migration.running_replacement(info)
-                ):
-                    raise box.BoxError(
-                        "Could not verify the staged replacement running; the original is retained."
+                with history_recovery.fresh_budget(15):
+                    box.podman(
+                        *prefix,
+                        "start",
+                        self.record.container,
+                        capture=True,
+                        private=True,
+                        timeout=15,
+                        **engine_options,
                     )
-                if verify_transition is not None:
-                    verify_transition()
+                # One engine read more than the checks before the start, so a
+                # speed that passed those within 20 seconds also fits here.
+                with history_recovery.fresh_budget(30):
+                    info = box.inspect_owned(
+                        {**data, "container": self.record.container},
+                        **({"local_only": True} if local else {}),
+                        **engine_options,
+                    )
+                    self.require_live(box, data, running=True)
+                    if (
+                        entrypoint_migration.RETIRE in data
+                        and not entrypoint_migration.running_replacement(info)
+                    ):
+                        raise box.BoxError(
+                            "Could not verify the staged replacement running; the original is retained."
+                        )
+                    if verify_transition is not None:
+                        verify_transition()
                 workspace_control.finish_transition(self.path)
                 self._unchanged(box)
             # A restored base image may not have Python before bootstrap.
