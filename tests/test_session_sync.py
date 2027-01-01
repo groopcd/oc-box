@@ -906,6 +906,12 @@ class SessionSyncTests(unittest.TestCase):
                 side_effect=lambda: box.launch_environment(self.path, self.data, args),
             ),
             patch.object(box, "check_private_output"),
+            patch.object(box.dependencies, "require"),
+            patch.object(
+                box,
+                "detect_opencode_release",
+                return_value=self.data.get("opencode_version", "1.18.25"),
+            ),
             patch.object(box, "start_container", side_effect=remedy),
             patch.object(box, "stop_container", side_effect=remedy),
             contextlib.redirect_stdout(io.StringIO()),
