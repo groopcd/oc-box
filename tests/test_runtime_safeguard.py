@@ -379,24 +379,23 @@ class RuntimeSafeguardTests(unittest.TestCase):
             with guard.admit(box, self.path, self.data, self.args(), record):
                 pass
 
-    def test_a_legacy_replacement_continues_with_a_note(self):
-        data = {**self.data, guard.entrypoint_migration.RECEIPT: {}}
-        box.atomic_json(self.path, data)
-        output = io.StringIO()
-
-        class NextStep(Exception):
-            pass
-
-        with (
-            self.synthetic_admission(version=OLD),
-            patch.object(guard, "_candidate_digest", side_effect=NextStep),
-            patch.object(guard, "purge_blocker", return_value="Synthetic reason."),
-            contextlib.redirect_stderr(output),
-            self.assertRaises(NextStep),
-        ):
-            with guard.admit(box, self.path, data, self.args(), None):
-                pass
-        self.assertRegex(output.getvalue(), "cannot purge.*Synthetic reason")
+    def test_only_an_optional_enrollment_is_refused_for_want_of_a_way_out(self):
+        migration = guard.entrypoint_migration
+        with patch.object(guard, "purge_blocker", return_value="Synthetic reason."):
+            for data, converting in (
+                ({}, True),
+                ({migration.RETIRE: {}}, False),
+                ({migration.RECEIPT: {}}, False),
+            ):
+                output = io.StringIO()
+                with (
+                    self.subTest(data=data, converting=converting),
+                    contextlib.redirect_stderr(output),
+                ):
+                    guard._require_removable(box, data, converting)
+                    self.assertRegex(output.getvalue(), "cannot purge.*Synthetic")
+            with self.assertRaisesRegex(box.BoxError, "not switched on.*Synthetic"):
+                guard._require_removable(box, {}, False)
 
     def test_purge_blocker_names_why_the_store_cannot_be_opened(self):
         refused = guarded_discard.Refused("Guarded disposal requires another Podman.")
@@ -1399,6 +1398,7 @@ class RuntimeSafeguardTests(unittest.TestCase):
         error.legacy_entrypoint = CONTAINER
         with (
             patch.object(guard, "_inspect", side_effect=error),
+            patch.object(guard, "purge_blocker", return_value="Synthetic reason."),
             patch.object(sys.stdin, "isatty", return_value=False),
             patch.object(guard, "pinned_host") as preflight,
             patch.object(guard.entrypoint_migration, "convert") as convert,
@@ -2614,6 +2614,7 @@ class RuntimeSafeguardTests(unittest.TestCase):
         # 1. Fresh digest-slot workspace (ready=False, previous=None, command="start") IS admitted cleanly!
         with (
             self.synthetic_admission(OLD),
+            patch.object(guard, "purge_blocker", side_effect=AssertionError),
             patch.object(
                 box, "find_workspace", return_value=(self.path, fresh_slot_data)
             ),

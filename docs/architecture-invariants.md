@@ -489,7 +489,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   removal of a guarded workspace opens the audited Podman store. Optional
   enrollment refuses where that store cannot be opened (`purge_blocker`). Never
   apply the refusal to an enrolled workspace or to a legacy replacement, which
-  could then not start.
+  could then not start. Inspect Podman's runtime directory before running
+  Podman, which creates or repairs it even for `--version`.
 - **Plain purge never discards unsynced conversations on its own:** whenever no
   final sync can run or it fails, keep everything unless `--discard-unsynced`
   was given; an interrupt is never treated as a failed sync. A successful sync
