@@ -356,6 +356,57 @@ class VerifyTests(SeamFixture):
         self.assertEqual(git(self.project, "diff", "--cached", "--name-only"), "")
         self.assertEqual(git(self.project, "rev-parse", "HEAD"), self.base)
 
+    def test_a_folder_holding_a_file_with_a_legacy_mode_can_be_changed(self):
+        # Git no longer writes 100664: a builder's commit rewrites the folder
+        # with 100644, and that file did not change.
+        def blob(data):
+            (self.root / "blob").write_text(data)
+            return git(self.project, "hash-object", "-w", str(self.root / "blob"))
+
+        def raw_tree(*entries):
+            (self.root / "tree").write_bytes(
+                b"".join(
+                    f"{mode} {name}\0".encode() + bytes.fromhex(oid)
+                    for mode, oid, name in entries
+                )
+            )
+            written = ("hash-object", "-w", "-t", "tree", "--literally")
+            return git(self.project, *written, str(self.root / "tree"))
+
+        folder = raw_tree(
+            ("100664", blob("old\n"), "legacy.txt"),
+            ("100775", blob("#!/bin/sh\n"), "legacy.sh"),
+            ("100664", blob("mine\n"), "other.txt"),
+        )
+        listed = git(self.project, "ls-tree", "HEAD").split("\n")
+        top = [
+            (line.split()[0], line.split()[2], line.split("\t")[1]) for line in listed
+        ]
+        top = raw_tree(*sorted([*top, ("40000", folder, "old")], key=lambda e: e[2]))
+        commit = git(self.project, "commit-tree", top, "-p", "HEAD", "-m", "legacy")
+        git(self.project, "reset", "-q", "--hard", commit)
+        self.base = commit
+        raw = subprocess.run(
+            ["git", "-C", str(self.project), "cat-file", "tree", folder],
+            env=GIT_ENV,
+            check=True,
+            capture_output=True,
+        ).stdout
+        self.assertIn(b"100664 legacy.txt\0", raw)  # as recorded, not as shown
+
+        ctx = self.context({"old/legacy.txt": "new\n", "old/added.txt": "added\n"})
+        outcome = self.run_stages(ctx)
+
+        self.assertEqual((outcome.state, outcome.reason), ("ready", None))
+        self.assertEqual(
+            [(row["path"], row["status"]) for row in ctx.result["files"]],
+            [("old/added.txt", "A"), ("old/legacy.txt", "M")],
+        )
+        self.assertNotIn("old mode", ctx.diff)
+        self.assertEqual(stages.run_apply(ctx), ("applied", None, None))
+        self.assertEqual((self.project / "old/legacy.txt").read_text(), "new\n")
+        self.assertEqual((self.project / "old/other.txt").read_text(), "mine\n")
+
     def test_renames_merge_with_edits_to_the_old_name(self):
         def rename(clone):
             return f"cd {clone} && git mv app.py renamed.py && git commit -qm move"
