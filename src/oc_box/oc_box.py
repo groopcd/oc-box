@@ -2437,27 +2437,29 @@ def inspect_owned(data, *, env=None, local_only=False, private=False, timeout=No
         )
         if exists.returncode == 1:
             return None
-        listed = podman(
-            *prefix,
-            "ps",
-            "--all",
-            "--filter",
-            f"name=^{data['container']}$",
-            "--filter",
-            f"label={LABEL}={data['id']}",
-            "--format",
-            "{{.State}}",
-            capture=True,
-            check=False,
-            **options,
-        )
-        if str(listed.stdout).strip() == "removing":
-            raise BoxError(
-                "This workspace's container is still marked as being removed, which "
-                "an interrupted removal leaves behind. Finish it with "
-                f"'podman rm --force {data['container']}', then run "
-                f"'oc-box sync --workspace {data['id']}'."
+        # A guarded container is on a pinned engine and is not removed by hand.
+        if not private and runtime_safeguard.current() is None:
+            listed = podman(
+                *prefix,
+                "ps",
+                "--all",
+                "--filter",
+                f"name=^{data['container']}$",
+                "--filter",
+                f"label={LABEL}={data['id']}",
+                "--format",
+                "{{.State}}",
+                capture=True,
+                check=False,
+                **options,
             )
+            if str(listed.stdout).strip() == "removing":
+                raise BoxError(
+                    "This workspace's container is still marked as being removed, which "
+                    "an interrupted removal leaves behind. Finish it with "
+                    f"'podman rm --force {data['container']}', then run "
+                    f"'oc-box sync --workspace {data['id']}'."
+                )
         raise BoxError(f"Cannot inspect container: {result.stderr.strip()}")
     info = json.loads(result.stdout)[0]
     if info.get("Config", {}).get("Labels", {}).get(LABEL) != data["id"]:
