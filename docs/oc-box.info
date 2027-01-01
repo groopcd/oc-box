@@ -7013,6 +7013,15 @@ admission; there is no switch to delete the version fence.  This option
 is not a request for rollback, and does not apply to attach-only clients
 or ‘reset’.
 
+Because the guard cannot be switched off, enrolling a workspace needs a
+computer where ‘oc-box’ could later purge it: a local rootless Podman
+6.2.0 or 6.2.1 overlay/SQLite store, and host Python 3.11 or later.
+Elsewhere the start is refused, names the reason and leaves the guard
+off.  A workspace enrolled by an earlier release keeps starting.
+Replacing a legacy container switches the guard on too; that still runs
+elsewhere, with a note, because the workspace could not start without
+it.
+
 5.82 -runtime-slots
 ===================
 
@@ -9279,19 +9288,19 @@ Node: Synopsis930
 Node: Description7239
 Node: Commands13416
 Node: Options315793
-Node: Lifecycle and persistence425950
-Node: Distribution images429631
-Node: Sessions and recovery435290
-Node: Devices and host permissions442960
-Node: Resource reports445317
-Node: Configuration and environment448297
-Node: Files469488
-Node: Exit status480486
-Node: Examples481894
-Node: Troubleshooting484062
-Node: Installation and manuals499725
-Node: Authors and license510516
-Node: See also511123
+Node: Lifecycle and persistence426446
+Node: Distribution images430127
+Node: Sessions and recovery435786
+Node: Devices and host permissions443456
+Node: Resource reports445813
+Node: Configuration and environment448793
+Node: Files469984
+Node: Exit status480982
+Node: Examples482390
+Node: Troubleshooting484558
+Node: Installation and manuals500221
+Node: Authors and license511012
+Node: See also511619
 
 End Tag Table
 
