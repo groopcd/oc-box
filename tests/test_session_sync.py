@@ -887,6 +887,33 @@ class SessionSyncTests(unittest.TestCase):
                 if diagnostic:
                     self.assertEqual(errors.getvalue().count("native-stop-error"), 1)
 
+    def test_an_interrupted_removal_keeps_its_remedy_when_cleanup_repeats_it(self):
+        args = argparse.Namespace(
+            command="sync",
+            resume=False,
+            new=False,
+            import_session=None,
+            model=None,
+            opencode_args=[],
+        )
+        remedy = box.InterruptedRemoval("run 'podman rm --force fixture'")
+        errors = io.StringIO()
+        with (
+            patch.object(sys, "argv", ["oc-box", "sync"]),
+            patch.object(
+                box,
+                "main",
+                side_effect=lambda: box.launch_environment(self.path, self.data, args),
+            ),
+            patch.object(box, "check_private_output"),
+            patch.object(box, "start_container", side_effect=remedy),
+            patch.object(box, "stop_container", side_effect=remedy),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(errors),
+        ):
+            self.assertEqual(box.entrypoint(), 1)
+        self.assertIn("podman rm --force fixture", errors.getvalue())
+
     def test_inventory_pages_include_children_and_archived_sessions(self):
         root = self.session("ses_root")
         child = self.session("ses_child", parent="ses_root")
