@@ -2413,6 +2413,27 @@ class PodmanReleaseFenceTests(unittest.TestCase):
         ):
             self.engine._verify_version(None)
 
+    def test_another_release_is_named_before_its_store_is_read(self):
+        self.engine.path = "/usr/bin/env"
+        executable = discard.SimpleNamespace(
+            stamp=(0, 0, 0, 0, 0o100755), recheck=lambda: None
+        )
+        with (
+            patch.object(discard.workspace_podman, "_pin", return_value=executable),
+            patch.object(
+                discard.workspace_podman, "_read_pin", return_value=b"\x7fELF"
+            ),
+            patch.object(
+                discard.workspace_podman,
+                "_capture_pinned",
+                return_value=(0, b"podman version 5.7.0\n"),
+            ),
+            patch.object(discard, "_sealed_config", return_value=0),
+            patch.object(discard, "_engine_config", side_effect=AssertionError),
+            self.assertRaisesRegex(discard.Refused, "Podman 6.2"),
+        ):
+            self.engine.__enter__()
+
     def scope(self, reported):
         info = {
             "host": {
