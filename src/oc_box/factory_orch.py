@@ -3892,6 +3892,9 @@ class Orchestrator:
             quoted = _quoted_lines(run.diff, comments)
             picked = _picked_findings(run.result, findings)
             instruction = _instruction(message, comments, findings)
+            shown = protocol.visible(instruction, prose=True)
+            if len(shown.encode()) > protocol.INSTRUCTION_BYTES:
+                raise FactoryError("fix-too-long")  # "asked" would cut it
             previous = _fix_material(run, instruction)
             if comments or findings:
                 previous["requested_changes"] = picked
@@ -5413,9 +5416,14 @@ def _via(ssh):
 
 
 def _told(run, text):
-    """Keep what a builder was given in the user's name, to list it with a result."""
+    """Keep what a builder was given in the user's name, to list it with a result.
+    Each is kept whole: where they are too many or too long for one reply, the
+    oldest go and are counted."""
     run.told.append(protocol.clip(text, protocol.TOLD_BYTES, lines=True, prose=True))
-    if len(run.told) > protocol.MESSAGES:
+    while (
+        len(run.told) > protocol.MESSAGES
+        or sum(len(entry.encode()) for entry in run.told) > protocol.TOLD_TOTAL
+    ):
         del run.told[0]
         run.untold += 1
 

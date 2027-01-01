@@ -3039,7 +3039,8 @@ by the failed check.
 
 A result also lists what agents were given as yours: the comments on the plan and
 the answers to the planner's questions, and what builders were sent with a
-message, with an answer to a request or with a retry (the newest 32 of those).
+message, with an answer to a request or with a retry. Each is listed whole: the
+newest 32 of those, fewer where they are very long, and the rest are counted.
 Some can have come from inside the workspace, or from Studio over SSH, which is
 listed as from the SSH view. Check that they are yours before you apply. The list
 is gone after a Factory restart.
@@ -3348,7 +3349,9 @@ result that is still wrong, and then only you can say what to change. The fixer
 gets your message, and so do the reviewers of this and later rounds, as your
 instruction, so that they do not object to what you asked for. Every result and
 apply screen lists those messages, since a program in the workspace can start
-rounds too; after a Factory restart only with saved run reports on. A run can have two fix rounds, and each has an allowance of its own:
+rounds too; after a Factory restart only with saved run reports on. A message and
+comments that would take over 16 KiB once their unusual characters are written
+out are refused, as they could not be listed whole. A run can have two fix rounds, and each has an allowance of its own:
 150 model requests and 4 million tokens. Nothing starts a round by itself: you
 start it, or a program in the workspace does through the `/factory` channel.
 

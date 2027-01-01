@@ -3359,10 +3359,11 @@ blocked by the failed check.
 
 A result also lists what agents were given as yours: the comments on the
 plan and the answers to the planner's questions, and what builders were
-sent with a message, with an answer to a request or with a retry (the
-newest 32 of those).  Some can have come from inside the workspace, or
-from Studio over SSH, which is listed as from the SSH view.  Check that
-they are yours before you apply.  The list is gone after a Factory
+sent with a message, with an answer to a request or with a retry.  Each
+is listed whole: the newest 32 of those, fewer where they are very long,
+and the rest are counted.  Some can have come from inside the workspace,
+or from Studio over SSH, which is listed as from the SSH view.  Check
+that they are yours before you apply.  The list is gone after a Factory
 restart.
 
 Two reviewer agents then read the project as it was before the changes,
@@ -3694,10 +3695,13 @@ can say what to change.  The fixer gets your message, and so do the
 reviewers of this and later rounds, as your instruction, so that they do
 not object to what you asked for.  Every result and apply screen lists
 those messages, since a program in the workspace can start rounds too;
-after a Factory restart only with saved run reports on.  A run can have
-two fix rounds, and each has an allowance of its own: 150 model requests
-and 4 million tokens.  Nothing starts a round by itself: you start it,
-or a program in the workspace does through the ‘/factory’ channel.
+after a Factory restart only with saved run reports on.  A message and
+comments that would take over 16 KiB once their unusual characters are
+written out are refused, as they could not be listed whole.  A run can
+have two fix rounds, and each has an allowance of its own: 150 model
+requests and 4 million tokens.  Nothing starts a round by itself: you
+start it, or a program in the workspace does through the ‘/factory’
+channel.
 
 A run can have at most six rounds in all: fix rounds, moves and
 verifications together, however they are started, also when they fail or
@@ -9372,20 +9376,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7239
 Node: Commands13416
-Node: Options321540
-Node: Lifecycle and persistence432168
-Node: Distribution images435849
-Node: Sessions and recovery441508
-Node: Devices and host permissions449178
-Node: Resource reports451535
-Node: Configuration and environment454515
-Node: Files475706
-Node: Exit status486704
-Node: Examples488112
-Node: Troubleshooting490280
-Node: Installation and manuals505726
-Node: Authors and license516517
-Node: See also517124
+Node: Options321766
+Node: Lifecycle and persistence432394
+Node: Distribution images436075
+Node: Sessions and recovery441734
+Node: Devices and host permissions449404
+Node: Resource reports451761
+Node: Configuration and environment454741
+Node: Files475932
+Node: Exit status486930
+Node: Examples488338
+Node: Troubleshooting490506
+Node: Installation and manuals505952
+Node: Authors and license516743
+Node: See also517350
 
 End Tag Table
 

@@ -4256,6 +4256,43 @@ class SafetyTests(OrchestratorCase):
         self.assertIn("8 earlier messages are not listed", said[0])
         self.assertEqual(said[1], "Message to t1: Note 8.")
 
+    def test_no_message_is_cut_however_its_characters_are_written_out(self):
+        # U+00A0 grows most: two bytes become twelve, "\u27e6U+00A0\u27e7".
+        def padded(size, tail="TAIL"):
+            return "\u00a0" * ((size - len(tail)) // 2) + tail
+
+        run_id = self.building()
+        message = padded(protocol.MESSAGE_BYTES)
+        self.call("orch_message", run_id=run_id, agent_id="t1", text=message)
+        self.ask("per_1", ["rm -rf build"])
+        reply = padded(protocol.ANSWER_BYTES, "END")
+        self.refuse(run_id, self.question(run_id), reply)
+        self.finish_builders(run_id)
+        self.in_state(run_id, "ready")
+        run = self.call("orch_run", run_id=run_id, messages=True)["run"]
+        said = run["result"]["said"]
+        self.assertFalse(run["truncated"])
+        for entry, sent in zip(said, (message, reply), strict=True):
+            self.assertTrue(entry.endswith(sent.lstrip("\u00a0")), entry[-20:])
+            self.assertEqual(entry.count("U+00A0"), sent.count("\u00a0"))
+
+    def test_long_messages_are_listed_whole_or_counted(self):
+        run_id = self.building()
+        sent = 20
+        for number in range(sent):
+            text = f"{number:02} " + "\u00a0" * 996 + "TAIL"
+            self.call("orch_message", run_id=run_id, agent_id="t1", text=text)
+        self.finish_builders(run_id)
+        self.in_state(run_id, "ready")
+        run = self.call("orch_run", run_id=run_id, messages=True)["run"]
+        note, *listed = run["result"]["said"]
+        self.assertFalse(run["truncated"])
+        self.assertTrue(all(entry.endswith("TAIL") for entry in listed))
+        self.assertIn(f"{sent - len(listed)} earlier messages are not listed", note)
+        self.assertTrue(listed[-1].startswith(f"Message to t1: {sent - 1} "))
+        self.assertLess(len(listed), sent)
+        self.assertGreater(len(listed), 3)
+
     def test_what_was_said_never_makes_a_reply_too_large_to_send(self):
         run_id = self.building()
         self.finish_builders(run_id)
@@ -5548,6 +5585,23 @@ class FixCommentTests(FixRoundCase):
 
     def comment(self, line=2, side="new", path="app.py", text="Use the old one."):
         return {"path": path, "side": side, "line": line, "text": text}
+
+    def test_a_fix_instruction_that_could_not_be_listed_whole_is_refused(self):
+        # Shown, U+034F takes six times its bytes, and is no space to strip.
+        message = "\u034f" * 998 + "TAIL"
+        padded = self.comment(text="\u034f" * 248 + "END")
+        run_id = self.done()
+        with self.assertRaisesRegex(
+            factory_client.FactoryError, "written out"
+        ) as refused:
+            self.fix(run_id, message=message, comments=[padded] * 6)
+        self.assertEqual(refused.exception.code, "fix-too-long")
+        self.assertNotIn("round", {k for k, v in self.viewed(run_id).items() if v})
+        # What fits is listed to its end.
+        run = self.fixed_run(run_id, message=message, comments=[padded])
+        asked = run["result"]["asked"][0]
+        self.assertTrue(asked.endswith("END"), asked[-20:])
+        self.assertEqual(asked.count("U+034F"), 998 + 248)
 
     def test_the_fixer_and_reviewers_get_what_was_said_and_picked(self):
         run_id = self.done()

@@ -1269,10 +1269,12 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     (`via`; the `/factory` gateway refuses it). The timeline and the result's
     `said` list name the SSH view for it.
   - Whatever reaches an agent in the user's name is listed in `said`: a new such
-    path calls `_told`. Its entries are clipped (`TOLD_BYTES`) and only the
-    newest `MESSAGES` kept, so that they always fit one reply. One with words is also the run's `ssh-answer`
-    warning, on the run and apply screens, and `ssh-answered-v1.json` keeps that
-    fact, not the words, across a restart.
+    path calls `_told`. An entry is never cut: `TOLD_BYTES` holds the longest
+    a request may carry once `visible` has escaped it, and what must be left out,
+    over `MESSAGES` or `TOLD_TOTAL`, goes whole, oldest first, and is counted.
+    A fix instruction that `asked` could not hold whole is refused. One with
+    words is also the run's `ssh-answer` warning, on the run and apply screens,
+    and `ssh-answered-v1.json` keeps that fact, not the words, across a restart.
   - The profile limits this view, not full Studio, and a hand-made tunnel to a
     local launch is not limited: never document it as access control.
   - `--ssh --port N` without `--ssh-host`'s port hints binds N and N+1 or

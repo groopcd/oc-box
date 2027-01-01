@@ -65,6 +65,8 @@ ERRORS = {
     "message-required": "No check failed and no reviewer asked for changes, so say "
     "what to change.",
     "rounds-used": "This run has had both of its fix rounds.",
+    "fix-too-long": "That is too long once its unusual characters are written out, "
+    "so it could not be shown whole. Shorten it.",
     "bad-comment": "A comment names a file or line that is not in this result's diff, or a finding that is not in its reviews. Read the result again.",
     "no-rounds-left": "This run has had all 6 rounds, so no more can be started.",
     "not-stoppable": "This Factory run or agent cannot be stopped or removed now.",
