@@ -3828,7 +3828,9 @@ and names the remedy when:
 Sync covers the project folder and, on 2.x, its git repository. After the final
 sync, plain purge also looks in the workspace for main conversations sync did
 not cover: from any other folder, or left in the database of the other OpenCode
-major after a version change. If it finds some, or cannot look, it deletes
+major after a version change unless a complete host copy made while that major was in use still holds all of
+it. If it
+finds some, or cannot look, it deletes
 nothing and lists them. `oc-box backup` keeps all of them. Those from other
 folders can also be saved as files in `oc-box terminal`: with the workspace open,
 run `opencode session export ID > FILE`; on 1.x, with the workspace closed, run

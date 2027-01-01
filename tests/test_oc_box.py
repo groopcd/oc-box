@@ -1,6 +1,7 @@
 import argparse
 import errno
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 from oc_box import oc_box as box
@@ -1283,8 +1285,10 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaisesRegex(box.BoxError, "Nothing was deleted"):
             self.purge_with_container(None, left=failure)
         self.remove.assert_not_called()
-        self.purge_with_container(None, left=failure, discard_unsynced=True)
+        output = self.purge_with_container(None, left=failure, discard_unsynced=True)
         self.remove.assert_called_once()
+        self.assertIn("could not be checked", output)
+        self.assertNotIn("history retained", output)
 
     def conversations(self, major, rows):
         """A container database: (id, parent, message type or None)."""
@@ -1370,6 +1374,87 @@ class WorkspaceTests(unittest.TestCase):
                     },
                 )
                 self.assertEqual(self.uncopied(), ["ses_only"])
+
+    def copied_database(self, major, changed, parts=()):
+        """The other major's database, with the time each message last changed."""
+        name = "opencode.db" if major == 2 else "oc-box-v2.db"
+        database = Path(self.data["home"]) / ".local/share/opencode" / name
+        database.unlink(missing_ok=True)
+        sessions, messages = (
+            ("session", "message") if major == 2 else ("session_v2", "session_message")
+        )
+        with contextlib.closing(sqlite3.connect(database)) as db, db:
+            db.execute(f"CREATE TABLE {sessions} (id TEXT, parent_id TEXT)")
+            db.execute(
+                f"CREATE TABLE {messages} "
+                "(session_id TEXT, type TEXT, time_updated INTEGER)"
+            )
+            db.execute("CREATE TABLE part (session_id TEXT, time_updated INTEGER)")
+            for ident, when in changed.items():
+                db.execute(f"INSERT INTO {sessions} VALUES (?, NULL)", (ident,))
+                db.execute(
+                    f"INSERT INTO {messages} VALUES (?, 'user', ?)", (ident, when)
+                )
+            db.executemany("INSERT INTO part VALUES (?, ?)", parts)
+
+    def test_only_complete_and_current_copies_from_the_other_major_count(self):
+        past, future = 1000, int(time.time() * 1000) + 10_000_000
+        names = ("ses_copied", "ses_partial", "ses_continued", "ses_rewritten",
+                 "ses_lost", "ses_listed", "ses_part")
+        for major in (1, 2):
+            with self.subTest(major=major):
+                self.conversations(major, [("ses_here", None, "user")])
+                self.record()
+                changed = dict.fromkeys(names, past)
+                changed["ses_continued"] = future
+                self.copied_database(major, changed, parts=[("ses_part", future)])
+                history = self.path.parent / "history"
+                history.mkdir(exist_ok=True)
+                synced, hosts = {}, {}
+                for ident in names:
+                    if ident == "ses_listed":
+                        continue
+                    copy = history / f"{ident}_host.json"
+                    copy.write_text(ident)
+                    hosts[ident] = f"{ident}_host"
+                    synced[ident] = hashlib.sha256(ident.encode()).hexdigest()
+                del synced["ses_partial"]  # a write that changed the host, then failed
+                (history / "ses_rewritten_host.json").write_text("newer, refused")
+                (history / "ses_lost_host.json").unlink()
+                current = box.session_file(self.path)
+                other = self.path.with_name(
+                    "sessions.json" if major == 2 else "sessions-v2.json"
+                )
+                box.atomic_json(current, {"sessions": ["ses_here"], "last": None})
+                box.atomic_json(
+                    other,
+                    {
+                        "sessions": list(names),
+                        "synced": synced,
+                        "host_sessions": hosts,
+                        "last": None,
+                    },
+                )
+                kept = sorted(set(names) - {"ses_copied"})
+                if major == 1:
+                    kept.remove("ses_part")  # 2.x keeps no separate parts
+                self.assertEqual(self.uncopied(), kept)
+                for damaged in ([], {"synced": None, "host_sessions": []}):
+                    box.atomic_json(other, damaged)
+                    self.assertEqual(self.uncopied(), sorted(names))
+
+    def test_a_copy_cannot_be_called_current_without_message_times(self):
+        self.conversations(1, [])
+        self.record()
+        self.other_database(1, ["ses_old"])
+        history = self.path.parent / "history"
+        history.mkdir(exist_ok=True)
+        (history / "ses_old.json").write_text("x")
+        box.atomic_json(
+            self.path.with_name("sessions-v2.json"),
+            {"synced": {"ses_old": hashlib.sha256(b"x").hexdigest()}},
+        )
+        self.assertEqual(self.uncopied(), ["ses_old"])
 
     def test_an_empty_other_database_is_ignored_and_a_broken_one_is_not(self):
         self.conversations(2, [])

@@ -8436,20 +8436,65 @@ def read(path, current_major=None):
     v2 = current_major == "2" if current_major else "session_v2" in tables
     sessions, messages = ("session_v2", "session_message") if v2 else ("session", "message")
     if not current_major and sessions not in tables:
-        return [], []
+        return [], [], None
     kinds = ("AND m.type NOT IN ('agent-switched', 'model-switched', "
              "'location-switched', 'idle')") if v2 else ""
     main = db.execute(
         f"SELECT s.id FROM {sessions} s WHERE s.parent_id IS NULL AND EXISTS "
         f"(SELECT 1 FROM {messages} m WHERE m.session_id = s.id {kinds})"
     )
-    return [r[0] for r in main], [r[0] for r in db.execute(f"SELECT id FROM {sessions}")]
+    known = [r[0] for r in db.execute(f"SELECT id FROM {sessions}")]
+    parts = [("part", "")] if not v2 and "part" in tables else []
+    return [r[0] for r in main], known, (db, [(messages, kinds), *parts])
+
+def changed(source, ident):
+    # When its content last changed, or None if the database does not say.
+    db, tables = source
+    times = []
+    for table, only in tables:
+        columns = {r[1] for r in db.execute(f"PRAGMA table_info({table})")}
+        if "time_updated" not in columns:
+            return None
+        times.append(db.execute(
+            f"SELECT max(m.time_updated) FROM {table} m WHERE m.session_id = ? {only}",
+            (ident,),
+        ).fetchone()[0])
+    return max((t for t in times if isinstance(t, int)), default=None)
 
 database, other, major = sys.argv[1:]
-current, known = read(database, major)
-left = read(other)[0] if os.path.exists(other) else []
-print(json.dumps({"current": current, "other": sorted(set(left) - set(known))}))
+current, known, _ = read(database, major)
+left = []
+if os.path.exists(other):
+    found, _, source = read(other)
+    left = [[i, changed(source, i)] for i in sorted(set(found) - set(known))]
+print(json.dumps({"current": current, "other": left}))
 """
+
+
+def _still_on_host(path, record, ident, changed):
+    """Whether a complete host copy in ``record`` holds all there is to ``ident``.
+
+    ``synced`` is the digest of the last completed copy. A later write that failed
+    removes it; one that was refused rewrites the file and leaves it behind.
+    """
+    synced = record.get("synced") if isinstance(record, dict) else None
+    if changed is None or not isinstance(synced, dict):
+        return False
+    hosts = record.get("host_sessions")
+    archive = hosts.get(ident, ident) if isinstance(hosts, dict) else ident
+    if not valid_session_id(archive):
+        return False
+    digest = hashlib.sha256()
+    try:
+        with (path.parent / "history" / f"{archive}.json").open("rb") as stream:
+            # Anything changed after the copy was written is only in the workspace.
+            if os.fstat(stream.fileno()).st_mtime_ns // 1_000_000 < changed:
+                return False
+            for chunk in iter(lambda: stream.read(1 << 20), b""):
+                digest.update(chunk)
+    except OSError:
+        return False
+    return digest.hexdigest() == synced.get(ident)
 
 
 def _uncopied_conversations(path, data):
@@ -8484,14 +8529,34 @@ def _uncopied_conversations(path, data):
         isinstance(found, dict)
         and set(found) == {"current", "other"}
         and all(isinstance(part, list) for part in found.values())
-        and all(valid_session_id(i) for part in found.values() for i in part)
+        and all(map(valid_session_id, found["current"]))
+        and all(
+            isinstance(entry, list)
+            and len(entry) == 2
+            and valid_session_id(entry[0])
+            and (entry[1] is None or type(entry[1]) is int)
+            for entry in found["other"]
+        )
     ):
         raise BoxError("Could not check which conversations are on the host.")
     recorded = session_state(path)
     covered = set(recorded.get("sessions", []))
-    # What the other version held was copied while that version was in use.
     ever = covered.union(recorded.get("synced", {}), recorded.get("host_sessions", {}))
-    return sorted((set(found["current"]) - covered) | (set(found["other"]) - ever))
+    left = set(found["current"]) - covered
+    others = [entry for entry in found["other"] if entry[0] not in ever]
+    if others:
+        # The other version may have copied them while it was in use.
+        current = session_file(path).name
+        earlier = path.with_name(
+            "sessions.json" if current == "sessions-v2.json" else "sessions-v2.json"
+        )
+        record = read_json(earlier) if earlier.is_file() else {}
+        left.update(
+            ident
+            for ident, changed in others
+            if not _still_on_host(path, record, ident, changed)
+        )
+    return sorted(left)
 
 
 def _why_sync_cannot_rebuild(data, project):
@@ -8758,7 +8823,7 @@ def purge(path, data, args, *, before_effects=None):
             sync_source = None
     # Keep default purge history-preserving even if the previous exit was
     # interrupted. A failed sync leaves the volume intact for manual recovery.
-    synced, left = False, []
+    synced, left, unchecked = False, [], False
     try:
         if sync_source:
             try:
@@ -8785,6 +8850,7 @@ def purge(path, data, args, *, before_effects=None):
             except BoxError as exc:
                 if not discard:
                     raise BoxError(f"{exc} Nothing was deleted. {discard_hint}") from exc
+                unchecked = True
                 startup_output.line(
                     f"oc-box: {exc} Continuing, as requested.",
                     file=sys.stderr,
@@ -8846,6 +8912,9 @@ def purge(path, data, args, *, before_effects=None):
             else " Project files retained. Conversations that sync does not cover"
             " were deleted; the rest of the history is on the host."
             if left
+            else " Project files retained. The final history sync ran, but what it"
+            " covered could not be checked; anything else was deleted."
+            if unchecked
             else " Project files and OpenCode history retained."
             if synced
             else " Project files retained. There was no final history sync: only"
