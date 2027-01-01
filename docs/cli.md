@@ -777,6 +777,14 @@ Its processes stop, and the active client may disconnect or report tool errors.
 Exit that launcher before starting another instance or resetting the workspace.
 Use `sync` afterward if a final history export was missed.
 
+Podman can be left unable to use a container whose start or removal was cut off.
+oc-box therefore lets that one step finish before Ctrl-C or a closed terminal
+takes effect, for up to a minute if Podman hangs. Should a start be cut off
+anyway, Podman reports the container as `initialized`: `stop`, `sync`, `purge`,
+`terminal` and the next start stop it and carry on, keeping the container. A
+removal cut off anyway leaves it `removing`; oc-box does not repeat the removal
+itself but prints the `podman rm --force` command that finishes it.
+
 For V2, this command records stop intent before waiting for a private transition
 lock (up to 45 seconds). A same-version owning launcher then suppresses automatic
 post-stop history recovery rather than undoing the successful stop. A start whose

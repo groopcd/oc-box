@@ -8,11 +8,13 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import signal
 import sqlite3
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 from oc_box import oc_box as box
@@ -1385,6 +1387,120 @@ class WorkspaceTests(unittest.TestCase):
         output = self.purge_without_container(volume=0, delete_sessions=True)
         self.remove.assert_called_once()
         self.assertNotIn("final history sync", output)
+
+
+class HalfStartedContainerTests(unittest.TestCase):
+    """Ctrl+C while podman starts or removes a container must not wedge it."""
+
+    data = {"id": "a" * 32, "container": "oc-box-" + "a" * 32}
+
+    def podman_calls(self, action, *args, **kwargs):
+        calls = []
+
+        def podman(*argv, **options):
+            calls.append((argv, box._UNINTERRUPTIBLE.get()))
+            return subprocess.CompletedProcess([], 0, "", "")
+
+        with patch.object(box, "podman", side_effect=podman):
+            action(*args, **kwargs)
+        return calls
+
+    def info(self, status, running=False):
+        return {"State": {"Status": status, "Running": running}}
+
+    def test_stop_also_stops_a_container_whose_start_was_cut_off(self):
+        for status, stopped in (("initialized", True), ("exited", False)):
+            with (
+                self.subTest(status=status),
+                patch.object(box, "inspect_owned", return_value=self.info(status)),
+            ):
+                calls = self.podman_calls(box.stop_container, dict(self.data))
+                self.assertEqual([c[0][0] for c in calls], ["stop"] * stopped)
+
+    def test_a_cut_off_start_is_cleared_before_starting_again(self):
+        name = self.data["container"]
+        calls = self.podman_calls(
+            box._start_existing_container, self.data, self.info("initialized")
+        )
+        self.assertEqual(
+            calls,
+            [(("stop", "--time", "10", name), False), (("start", name), True)],
+        )
+        calls = self.podman_calls(
+            box._start_existing_container, self.data, self.info("exited"), "other"
+        )
+        self.assertEqual(calls, [(("start", "other"), True)])
+
+    def test_containers_are_removed_without_interruption(self):
+        labels = json.dumps([{"Config": {"Labels": {box.LABEL: self.data["id"]}}}])
+        calls = []
+
+        def podman(*argv, **options):
+            calls.append((argv[:2], box._UNINTERRUPTIBLE.get()))
+            return subprocess.CompletedProcess([], 0, labels, "")
+
+        with (
+            patch.object(box, "podman", side_effect=podman),
+            patch.object(
+                box,
+                "resource_ids",
+                side_effect=lambda kind, ident: ["x"] if kind == "container" else [],
+            ),
+        ):
+            box.remove_resources(dict(self.data))
+        self.assertIn((("container", "rm"), True), calls)
+
+    def test_an_interrupted_removal_says_how_to_finish_it(self):
+        def podman(*argv, **options):
+            if argv[:2] == ("container", "inspect"):
+                return subprocess.CompletedProcess([], 125, "", "container not known")
+            out = listed if argv[0] == "ps" else ""
+            return subprocess.CompletedProcess([], 0, out, "")
+
+        with patch.object(box, "podman", side_effect=podman):
+            listed = "removing\n"
+            with self.assertRaises(box.BoxError) as refused:
+                box.inspect_owned(self.data)
+            for expected in (
+                f"podman rm --force {self.data['container']}",
+                f"oc-box sync --workspace {self.data['id']}",
+            ):
+                self.assertIn(expected, str(refused.exception))
+            listed = "exited\n"
+            with self.assertRaisesRegex(box.BoxError, "Cannot inspect container"):
+                box.inspect_owned(self.data)
+
+    def test_signals_wait_for_the_step_to_finish(self):
+        for number in (signal.SIGINT, signal.SIGHUP):
+            seen, done = [], []
+            previous = signal.signal(number, lambda n, frame: seen.append(n))
+            try:
+                with box._finish_despite_interrupt():
+                    signal.raise_signal(number)
+                    self.assertEqual(seen, [])
+                    done.append(True)
+                self.assertEqual((seen, done), ([number], [True]))
+            finally:
+                signal.signal(number, previous)
+        with self.assertRaises(KeyboardInterrupt):
+            with box._finish_despite_interrupt():
+                signal.raise_signal(signal.SIGINT)
+        self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+
+    def test_a_step_that_never_finishes_can_still_be_interrupted(self):
+        started = time.monotonic()
+        with self.assertRaises(KeyboardInterrupt):
+            with box._finish_despite_interrupt(limit=0.2):
+                signal.raise_signal(signal.SIGINT)
+                time.sleep(20)
+        self.assertLess(time.monotonic() - started, 10)
+
+    def test_the_step_runs_where_the_terminal_cannot_signal_it(self):
+        command = [sys.executable, "-c", "import os; print(os.getsid(0))"]
+        with box._finish_despite_interrupt():
+            shielded = int(box.run(command, capture=True).stdout)
+        self.assertNotEqual(shielded, os.getsid(0))
+        self.assertEqual(int(box.run(command, capture=True).stdout), os.getsid(0))
 
 
 if __name__ == "__main__":

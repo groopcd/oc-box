@@ -894,6 +894,15 @@ client may disconnect or report tool errors.  Exit that launcher before
 starting another instance or resetting the workspace.  Use ‘sync’
 afterward if a final history export was missed.
 
+Podman can be left unable to use a container whose start or removal was
+cut off.  oc-box therefore lets that one step finish before Ctrl-C or a
+closed terminal takes effect, for up to a minute if Podman hangs.
+Should a start be cut off anyway, Podman reports the container as
+‘initialized’: ‘stop’, ‘sync’, ‘purge’, ‘terminal’ and the next start
+stop it and carry on, keeping the container.  A removal cut off anyway
+leaves it ‘removing’; oc-box does not repeat the removal itself but
+prints the ‘podman rm --force’ command that finishes it.
+
 For V2, this command records stop intent before waiting for a private
 transition lock (up to 45 seconds).  A same-version owning launcher then
 suppresses automatic post-stop history recovery rather than undoing the
@@ -9278,20 +9287,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7239
 Node: Commands13416
-Node: Options315793
-Node: Lifecycle and persistence425950
-Node: Distribution images429631
-Node: Sessions and recovery435290
-Node: Devices and host permissions442960
-Node: Resource reports445317
-Node: Configuration and environment448297
-Node: Files469488
-Node: Exit status480486
-Node: Examples481894
-Node: Troubleshooting484062
-Node: Installation and manuals499725
-Node: Authors and license510516
-Node: See also511123
+Node: Options316364
+Node: Lifecycle and persistence426521
+Node: Distribution images430202
+Node: Sessions and recovery435861
+Node: Devices and host permissions443531
+Node: Resource reports445888
+Node: Configuration and environment448868
+Node: Files470059
+Node: Exit status481057
+Node: Examples482465
+Node: Troubleshooting484633
+Node: Installation and manuals500296
+Node: Authors and license511087
+Node: See also511694
 
 End Tag Table
 

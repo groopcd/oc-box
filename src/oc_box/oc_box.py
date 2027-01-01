@@ -22,6 +22,7 @@ import posixpath
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -1590,6 +1591,56 @@ def _capture_limited(
     return result
 
 
+_UNINTERRUPTIBLE = ContextVar("oc_box_uninterruptible", default=False)
+
+
+@contextlib.contextmanager
+def _finish_despite_interrupt(limit=60):
+    """Let one Podman step finish before Ctrl+C or a closed terminal acts.
+
+    A start or removal that is cut off can leave a container Podman cannot use.
+    The step runs in its own session, so the terminal cannot signal it. A signal
+    that arrived meanwhile is delivered afterwards, or after ``limit`` seconds
+    if the step is still running.
+    """
+    received, previous, timer = {}, {}, None
+
+    def hold(number, frame):
+        nonlocal timer
+        since = received.setdefault(number, time.monotonic())
+        if time.monotonic() - since >= limit:
+            del received[number]
+            if callable(previous[number]):
+                previous[number](number, frame)
+            else:
+                signal.signal(number, previous[number])
+                signal.raise_signal(number)
+        elif timer is None:
+            timer = threading.Timer(
+                limit, signal.pthread_kill, (threading.get_ident(), number)
+            )
+            timer.daemon = True
+            timer.start()
+
+    if threading.current_thread() is threading.main_thread():
+        for number in (signal.SIGINT, signal.SIGHUP):
+            handler = signal.getsignal(number)
+            if handler not in (signal.SIG_IGN, None):
+                previous[number] = handler
+                signal.signal(number, hold)
+    token = _UNINTERRUPTIBLE.set(True)
+    try:
+        yield
+    finally:
+        _UNINTERRUPTIBLE.reset(token)
+        if timer is not None:
+            timer.cancel()
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+        for number in sorted(received):  # a hangup before an interrupt
+            signal.raise_signal(number)
+
+
 def run(
     argv,
     *,
@@ -1609,6 +1660,8 @@ def run(
         kwargs["timeout"] = min(requested, remaining) if requested else remaining
     if getattr(argv, "environment", None) is not None:
         kwargs.setdefault("env", argv.environment)
+    if _UNINTERRUPTIBLE.get():
+        kwargs.setdefault("start_new_session", True)
     if kwargs.get("cwd"):
         kwargs["env"] = {
             **kwargs.get("env", os.environ),
@@ -2368,6 +2421,27 @@ def inspect_owned(data, *, env=None, local_only=False, private=False, timeout=No
         )
         if exists.returncode == 1:
             return None
+        listed = podman(
+            *prefix,
+            "ps",
+            "--all",
+            "--filter",
+            f"name=^{data['container']}$",
+            "--filter",
+            f"label={LABEL}={data['id']}",
+            "--format",
+            "{{.State}}",
+            capture=True,
+            check=False,
+            **options,
+        )
+        if str(listed.stdout).strip() == "removing":
+            raise BoxError(
+                "This workspace's container is still marked as being removed, which "
+                "an interrupted removal leaves behind. Finish it with "
+                f"'podman rm --force {data['container']}', then run "
+                f"'oc-box sync --workspace {data['id']}'."
+            )
         raise BoxError(f"Cannot inspect container: {result.stderr.strip()}")
     info = json.loads(result.stdout)[0]
     if info.get("Config", {}).get("Labels", {}).get(LABEL) != data["id"]:
@@ -2997,6 +3071,22 @@ def container_create_args(data, project, *, conversion=None, slot_volume=None):
     )
 
 
+def _half_started(info):
+    """Podman's "initialized": a process was set up and never started."""
+    state = info.get("State") if isinstance(info, dict) else None
+    return isinstance(state, dict) and state.get("Status") == "initialized"
+
+
+def _start_existing_container(data, info, name=None, *, prefix=(), **options):
+    """Start a stopped container, first clearing a start that was cut off."""
+    name = name or data["container"]
+    if _half_started(info):
+        with _live_limit_transition_gate(data):
+            podman(*prefix, "stop", "--time", "10", name, capture=True, **options)
+    with _finish_despite_interrupt():
+        podman(*prefix, "start", name, capture=True, **options)
+
+
 def start_container(path, data):
     project = validate_project(data["project"])
     current_path, _ = find_workspace(project)
@@ -3062,11 +3152,11 @@ def start_container(path, data):
         raise BoxError("Container workspace mount does not match the host registry.")
     if binding is not None:
         binding.start_requested = True
-        podman(
-            *local_prefix,
-            "start",
+        _start_existing_container(
+            data,
+            info,
             binding.container,
-            capture=True,
+            prefix=local_prefix,
             private=True,
             timeout=20,
             **local_env_kw,
@@ -3074,11 +3164,11 @@ def start_container(path, data):
         _verify_quiet_sync_source(data, binding)
         binding.start_verified = True
     elif not info["State"]["Running"]:
-        podman(
-            *local_prefix,
-            "start",
+        _start_existing_container(
+            data,
+            info,
             reset_container or data["container"],
-            capture=True,
+            prefix=local_prefix,
             **local_env_kw,
         )
     if not data.get("ready"):
@@ -3264,7 +3354,7 @@ def stop_container(data, *, env=None, local_only=False, timeout=None):
         info = inspect_owned(data, local_only=True, **options)
     else:
         info = inspect_owned(data, **options)
-    if info and info["State"]["Running"]:
+    if info and (info["State"]["Running"] or _half_started(info)):
         with _live_limit_transition_gate(data):
             podman(
                 *(("--remote=false",) if local_only else ()),
@@ -3793,13 +3883,7 @@ def maintenance_terminal(path, data):
             with loading_stage(
                 "Starting existing container for maintenance", stage="container"
             ):
-                podman(
-                    "start",
-                    data["container"],
-                    capture=True,
-                    env=environment,
-                    timeout=60,
-                )
+                _start_existing_container(data, info, env=environment, timeout=60)
         print(
             f"oc-box: Maintenance terminal in {data['container']} at {data['project']}.\n"
             "Host credentials are not forwarded; startup files and shell history are disabled. Type 'exit' to leave.",
@@ -8532,10 +8616,13 @@ def remove_resources(data, *, keep_home=False):
             )
             if labels.get(LABEL) != data["id"]:
                 raise BoxError(f"Ownership mismatch for {kind} {ident}")
+            container = kind == "container"
             with (
                 _live_limit_transition_gate(data)
-                if kind == "container"
+                if container
                 else contextlib.nullcontext()
+            ), (
+                _finish_despite_interrupt() if container else contextlib.nullcontext()
             ):
                 podman(
                     kind,
@@ -8763,7 +8850,7 @@ def purge(path, data, args, *, before_effects=None):
         if sync_source:
             try:
                 if not sync_source["State"]["Running"]:
-                    podman("start", data["container"], capture=True)
+                    _start_existing_container(data, sync_source)
                 sync_sessions(path, data)
                 synced = True
             except Exception as exc:
