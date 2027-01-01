@@ -5206,6 +5206,14 @@ can write to, and prints the ‘chmod’ command.  Write access by your own
 personal group is accepted, by the same [rule as for
 history](#-live-history-sync).
 
+Because the guard cannot be switched off, enrolling a workspace needs a
+computer where ‘oc-box’ could later purge it: a local rootless Podman
+6.2.0 overlay/SQLite store, and host Python 3.11 or later.  Elsewhere
+the start is refused, names the reason and leaves the guard off.  A
+workspace enrolled by an earlier release keeps starting.  Replacing a
+legacy container switches the guard on too; that still runs elsewhere,
+with a note, because the workspace could not start without it.
+
 5.80 -runtime-slots
 ===================
 
@@ -7289,19 +7297,19 @@ Node: Synopsis930
 Node: Description6797
 Node: Commands12777
 Node: Options216897
-Node: Lifecycle and persistence319274
-Node: Distribution images321757
-Node: Sessions and recovery327413
-Node: Devices and host permissions335041
-Node: Resource reports337398
-Node: Configuration and environment339738
-Node: Files358845
-Node: Exit status369755
-Node: Examples371163
-Node: Troubleshooting373331
-Node: Installation and manuals386829
-Node: Authors and license397413
-Node: See also398020
+Node: Lifecycle and persistence319763
+Node: Distribution images322246
+Node: Sessions and recovery327902
+Node: Devices and host permissions335530
+Node: Resource reports337887
+Node: Configuration and environment340227
+Node: Files359334
+Node: Exit status370244
+Node: Examples371652
+Node: Troubleshooting373820
+Node: Installation and manuals387318
+Node: Authors and license397902
+Node: See also398509
 
 End Tag Table
 
