@@ -485,6 +485,12 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
 
 ## Guarded lifecycle, devices, migration, and cleanup
 
+- **Never cut a Podman start or container removal off:** run it inside
+  `_finish_despite_interrupt` (own session; Ctrl+C and hangup held, bounded).
+  Ordinary starts go through `_start_existing_container`, which first stops an
+  `initialized` container; `stop_container` stops one too, because it holds a
+  live process while not reporting Running. Never repeat an interrupted removal
+  automatically: name the command that finishes it.
 - **Plain purge never discards unsynced conversations on its own:** whenever no
   final sync can run or it fails, keep everything unless `--discard-unsynced`
   was given; an interrupt is never treated as a failed sync. A successful sync
