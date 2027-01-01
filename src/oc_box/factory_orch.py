@@ -5118,6 +5118,24 @@ def saved_rows(directory):
     ]
 
 
+def held_runs(directory):
+    """``(unfinished, waiting)`` of the saved runs: the IDs whose apply did not
+    finish, and ``(ID, checks failed)`` of those whose results are still kept."""
+    replaced = _read_replaced(directory)
+    runs = [
+        _restored(facts, order, replaced, {})
+        for order, facts in enumerate(_read_state(directory) or ())
+    ]
+    return (
+        [run.id for run in runs if _recoverable(run)],
+        [
+            (run.id, run.keeps_work)
+            for run in runs
+            if _holds_results(run) and not _recoverable(run)
+        ],
+    )
+
+
 def _summary(run, unloaded):
     """One line about a run; ``unloaded`` for results not read yet."""
     state = run.state

@@ -855,6 +855,24 @@ def _read_journal(git_fd):
     return journal
 
 
+def unfinished(git_dir):
+    """The staging folder of an apply that ``git_dir`` keeps unfinished, or None.
+
+    Only reads, for the host too. An OSError means that it cannot be told.
+    """
+    staging = os.path.join(git_dir, _STAGE)
+    try:
+        with _open(git_dir) as git_fd:
+            journal = _read_journal(git_fd)
+    except FileNotFoundError:
+        return None
+    except ApplyError:  # a journal that cannot be understood
+        return staging
+    if journal is None or journal["state"] == "committed":
+        return None
+    return staging
+
+
 def _preserve(git_fd, folder_fd, name):
     """Move something that must not be deleted to a lasting place."""
     with contextlib.suppress(FileExistsError):
