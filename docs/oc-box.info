@@ -7611,9 +7611,11 @@ OpenCode questions or bypass permissions on other commands.  Example:
 =======================
 
 Purge-only, without ‘--delete-sessions’ or ‘--all’.  Remove the
-workspace even though its conversations cannot be copied to the host
-first: the container or project directory is missing or unrecognised, or
-the final sync fails.  A final sync is still attempted when one is
+workspace even though conversations may be missing from the host: they
+cannot be copied first (the container or project directory is missing or
+unrecognised, host OpenCode is missing or a different major version, or
+the final sync fails), sync does not cover some of them, or purge cannot
+check which it covered.  A final sync is still attempted when one is
 possible.  What is not already on the host is permanently lost; host
 copies and project files are kept.  It does not apply to runtime-guarded
 workspaces.  See [purge](#purge).
@@ -9279,19 +9281,19 @@ Node: Synopsis930
 Node: Description7239
 Node: Commands13416
 Node: Options315793
-Node: Lifecycle and persistence425950
-Node: Distribution images429631
-Node: Sessions and recovery435290
-Node: Devices and host permissions442960
-Node: Resource reports445317
-Node: Configuration and environment448297
-Node: Files469488
-Node: Exit status480486
-Node: Examples481894
-Node: Troubleshooting484062
-Node: Installation and manuals499725
-Node: Authors and license510516
-Node: See also511123
+Node: Lifecycle and persistence426099
+Node: Distribution images429780
+Node: Sessions and recovery435439
+Node: Devices and host permissions443109
+Node: Resource reports445466
+Node: Configuration and environment448446
+Node: Files469637
+Node: Exit status480635
+Node: Examples482043
+Node: Troubleshooting484211
+Node: Installation and manuals499874
+Node: Authors and license510665
+Node: See also511272
 
 End Tag Table
 

@@ -82,9 +82,10 @@ the project directory.** A copy whose last write was not verified, that holds me
 written on your computer or that has child conversations there is kept. Host archives hold
 main conversations only, so every purge deletes subagent transcripts with the private home.
 Plain purge removes nothing when it cannot copy the history first, for example
-when the container or project folder is missing or the final sync fails. It names
-the remedy; `--discard-unsynced` removes the workspace anyway and permanently
-loses what was not copied ([when it cannot sync](../cli.md#purge)).
+when the container or project folder is missing or the final sync fails, or when
+it finds conversations that sync does not cover, such as ones from another folder.
+It names the remedy; `--discard-unsynced` removes the workspace anyway and
+permanently loses what was not copied ([when it cannot sync](../cli.md#purge)).
 Shared image caches and unrelated resources remain.
 Take an [encrypted backup](backups.md) before destructive work when needed.
 

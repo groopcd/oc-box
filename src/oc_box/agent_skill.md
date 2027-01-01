@@ -46,17 +46,19 @@ If that says *a source checkout*, oc-box runs straight from a git checkout:
 
 Host copies hold main conversations only, not the ones subagents ran (their
 reports are part of the main conversation), so **every `purge`, plain too,
-discards subagent transcripts**. On OpenCode 2.x in a git project, main
-conversations moved to other folders, such as worktrees, are copied too.
+discards subagent transcripts**. Sync copies only the project folder's own
+conversations, except on OpenCode 2.x in a git project, where those in the
+repository's other folders, such as worktrees and subfolders, are copied too.
 
-Conversations started in folders unrelated to the project are never copied; plain
-`purge` lists them (and any left by the other OpenCode major) and deletes nothing.
-`oc-box backup` keeps them all; unrelated-folder ones can also be exported with
+Conversations from any other folder are never copied; plain `purge` lists them
+(and any left by the other OpenCode major) and deletes nothing.
+`oc-box backup` keeps them all; other-folder ones can also be exported with
 `opencode session export ID > FILE` in `oc-box terminal` while the workspace is open
 (1.x: `opencode export`, while it is closed).
 It likewise refuses when it cannot copy the history first:
 the container or project folder is missing, the folder is no longer recognised
-as the workspace's, or the final sync fails. Have the user follow the remedy it
+as the workspace's, host OpenCode is missing or a different major version, or
+the final sync fails. Have the user follow the remedy it
 prints (usually `oc-box sync`, or `oc-box repair` and then `sync`).
 `oc-box purge --discard-unsynced` removes the workspace anyway and permanently
 loses what is not on the host: suggest it only after saying so, and only if the

@@ -734,7 +734,8 @@ project identity. Type the full workspace-specific confirmation. The same pinned
 runtime then uses normal CLI purge checks and its exclusive lock. Existing owners
 and attached clients must exit first; no forced shutdown or lock bypass is added.
 Plain purge can briefly start the existing container for final history sync, and
-removes nothing if it cannot copy the history. The dashboard does not offer
+removes nothing if it cannot copy the history or finds conversations that sync
+does not cover. The dashboard does not offer
 [`--discard-unsynced`](cli.md#purge); use the command line for that.
 Project files, host conversations and verified archive recovery provenance are
 retained; the UI never adds the project/history deletion flags. It does not prune

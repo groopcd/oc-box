@@ -6913,10 +6913,12 @@ questions or bypass permissions on other commands. Example:
 ### --discard-unsynced
 
 Purge-only, without `--delete-sessions` or `--all`. Remove the workspace even
-though its conversations cannot be copied to the host first: the container or
-project directory is missing or unrecognised, or the final sync fails. A final
-sync is still attempted when one is possible. What is not already on the host is
-permanently lost; host copies and project files are kept. It does not apply to
+though conversations may be missing from the host: they cannot be copied first
+(the container or project directory is missing or unrecognised, host OpenCode is
+missing or a different major version, or the final sync fails), sync does not
+cover some of them, or purge cannot check which it covered. A final sync is still
+attempted when one is possible. What is not already on the host is permanently
+lost; host copies and project files are kept. It does not apply to
 runtime-guarded workspaces. See [purge](#purge).
 
 ### --discard-guarded
