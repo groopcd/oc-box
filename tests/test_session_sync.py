@@ -27,6 +27,7 @@ from oc_box import (
     history_sync_reporting,
     host_archive_service,
     lifecycle_output,
+    live_history_sync,
     oc_box as box,
     opencode_v2_io as v2,
     workspace_service,
@@ -512,6 +513,185 @@ class SessionSyncTests(unittest.TestCase):
                 self.assertIn(f"private history source refused ({reason})", line)
                 self.assertIn("Inspect the native state before retrying.", line)
                 self.assertNotIn("'oc-box sync", line)
+
+    def test_only_an_unclosed_wait_helper_is_reported_as_a_sync_that_did_not_run(self):
+        new = (
+            "History not synced: oc-box could not confirm that the read-only helper "
+            "waiting for OpenCode closed cleanly. The sync at exit did not run, so "
+            "it wrote nothing to the host. Container data retained. "
+            "Run 'oc-box sync'."
+        )
+        old = (
+            "History sync cleanup could not be verified. Container data retained. "
+            "Inspect the workspace on the host "
+        )
+        retry, no_retry = "before retrying with 'oc-box sync'.", "before any retry."
+        # A workspace stop ends the server with a signal status.
+        cases = {
+            "workspace-stopped": ({"server": 137}, new),
+            "slow-exit": ({}, new),
+            "interrupted": ({"interrupted": True}, new),
+            "background-helper-killed-too": (
+                {"server": 137, "background": {"write_clean": True}},
+                new,
+            ),
+            "other-cleanup": ({"helper": False}, old + retry),
+            "server-not-reaped": ({"server": None}, old + retry),
+            "clients-left": ({"clients": 1}, old + retry),
+            "stop-failed": ({"stop_fails": True}, old + retry),
+            "stop-failed-after-interrupt": (
+                {"interrupted": True, "stop_fails": True},
+                old + retry,
+            ),
+            "lease-close-failed": ({"close_fails": True}, old + retry),
+            "background-write-unverified": (
+                {"background": {"write_clean": False}},
+                old + retry,
+            ),
+            "background-still-running": (
+                {"background": {"write_clean": True}, "alive": True},
+                old + retry,
+            ),
+            "recovery-cleanup-failed": ({"recovery": True}, old + no_retry),
+        }
+        for name, (case, expected) in cases.items():
+            release = "2.3.0" if case.get("recovery") else "2.2.6"
+            args = SimpleNamespace(
+                command="start",
+                import_session=None,
+                _opencode_release=release,
+                resume=True,
+                new=False,
+                model=None,
+            )
+            server = case.get("server", 0)
+
+            class Owner:
+                def __init__(self, *_args, **_kwargs):
+                    self.connection = {"url": "http://127.0.0.1:7777"}
+                    self.ready, self._guest_stop_token = True, None
+                    self._named_stop_token = None
+                    self.clients = case.get("clients", 0)
+                    self.child = SimpleNamespace(returncode=server, poll=lambda: server)
+                    self.publish = self.wait_clients = Mock()
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_):
+                    if case.get("close_fails"):
+                        raise box.BoxError("private-lease-error")
+
+            def wait(*_args, **_kwargs):
+                error = (
+                    KeyboardInterrupt()
+                    if case.get("interrupted")
+                    else box.HistoryWaitTimeout("private", recovery_eligible=True)
+                )
+                error.history_source_cleanup_failed = True
+                if case.get("helper", True):
+                    error.history_wait_helper_unconfirmed = True
+                raise error
+
+            def recover(*_args, **_kwargs):
+                box.history_recovery.REPORT.get().reason = "cleanup-unverified"
+                return False
+
+            background = case.get("background")
+            live_sync = Mock(touched_sessions=None, host_uncertain_sessions=None)
+            live_sync.is_alive.return_value = case.get("alive", False)
+            live_sync.stop.return_value = {**(background or {}), "clean_stop": False}
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with contextlib.ExitStack() as fixture:
+                for mock in (
+                    lifecycle_output.invocation("start", self.root / "state"),
+                    contextlib.redirect_stdout(stdout),
+                    contextlib.redirect_stderr(stderr),
+                    patch.dict(
+                        os.environ, {"XDG_STATE_HOME": str(self.root / "host-state")}
+                    ),
+                    patch.object(
+                        box, "loading_stage", return_value=contextlib.nullcontext()
+                    ),
+                    patch.object(box, "check_private_output"),
+                    patch.object(box, "start_container"),
+                    patch.object(box, "prepare_runtime"),
+                    patch.object(box, "run_native_tui", return_value=0),
+                    patch.object(box, "list_container_sessions", return_value=[]),
+                    patch.object(
+                        box,
+                        "stop_container",
+                        side_effect=box.BoxError("private-stop-error")
+                        if case.get("stop_fails")
+                        else None,
+                    ),
+                    patch.object(
+                        box,
+                        "effective_live_history_sync",
+                        return_value=background is not None,
+                    ),
+                    patch.object(workspace_service, "Owner", Owner),
+                    patch.object(workspace_service, "client_command", return_value=[]),
+                    patch.object(
+                        workspace_service,
+                        "api",
+                        return_value={"data": {"id": "ses_new"}},
+                    ),
+                    patch.object(
+                        workspace_service, "live_worker_eligible", return_value=True
+                    ),
+                    patch.object(workspace_service, "wait_history", side_effect=wait),
+                    patch.object(
+                        host_archive_service, "_can_pin_child", return_value=True
+                    ),
+                    patch.object(
+                        live_history_sync,
+                        "LiveBackgroundSync",
+                        return_value=live_sync,
+                    ),
+                    patch.object(
+                        box.history_recovery,
+                        "capture",
+                        return_value=SimpleNamespace(container_id="a" * 64)
+                        if case.get("recovery")
+                        else None,
+                    ),
+                    patch.object(box.history_recovery, "recover", side_effect=recover),
+                ):
+                    fixture.enter_context(mock)
+                journal = fixture.enter_context(
+                    patch.object(lifecycle_output, "record")
+                )
+                raised = (
+                    box.BoxError
+                    if case.get("stop_fails") or case.get("close_fails")
+                    else KeyboardInterrupt
+                    if case.get("interrupted")
+                    else None
+                )
+                with self.subTest(name):
+                    if raised:
+                        with self.assertRaises(raised):
+                            box.launch_environment(self.path, self.data, args)
+                    else:
+                        self.assertEqual(
+                            box.launch_environment(self.path, self.data, args), 1
+                        )
+                    said = [
+                        line
+                        for line in stderr.getvalue().splitlines()
+                        if line.startswith("History ")
+                    ]
+                    self.assertEqual(said, [expected])
+                    (result,) = [
+                        call.kwargs
+                        for call in journal.call_args_list
+                        if call.args == ("history.result",)
+                    ]
+                    self.assertEqual(
+                        (result["level"], result["reason"], result["outcome"]),
+                        ("error", "cleanup-unverified", "failure"),
+                    )
 
     def test_concise_outcome_waits_for_native_verification_source_and_final_stop(self):
         cases = {
