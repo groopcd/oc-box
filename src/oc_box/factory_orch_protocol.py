@@ -94,7 +94,6 @@ REVISIONS = 5  # of a plan, at the user's comments
 DROPPED = 16  # commands of the planner's checks that revisions removed
 QUESTIONS = 4  # the planner may ask before its plan, shown as pending requests
 MESSAGES = 32  # to builders, the newest listed with a result
-TOLD_BYTES = 2200  # of one as listed: small enough that all of them fit a reply
 ARGS = 16
 PREPARE_COMMANDS = 4
 PENDING_REQUESTS = 4  # shown at once; more wait their turn
@@ -115,6 +114,11 @@ TRANSCRIPT_ENTRIES = 500
 GOAL_BYTES = 4000
 ANSWER_BYTES = 1000
 MESSAGE_BYTES = 2000
+# ``visible`` makes at most this many bytes of one that a request may hold: two,
+# such as U+00A0, become twelve.
+SHOWN_GROWTH = 6
+TOLD_BYTES = SHOWN_GROWTH * MESSAGE_BYTES + 100  # of one listed, which is whole
+TOLD_TOTAL = 70_000  # of all listed messages, so that they fit a reply
 NOTE_BYTES = 500
 TITLE_BYTES = 80
 SUMMARY_BYTES = 80  # one line about a run
