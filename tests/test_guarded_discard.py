@@ -2413,12 +2413,22 @@ class PodmanReleaseFenceTests(unittest.TestCase):
         ):
             self.engine._verify_version(None)
 
-    def test_another_release_is_named_before_its_store_is_read(self):
+    @contextlib.contextmanager
+    def entering(self, runtime_mode=0o41700, missing=False):
         self.engine.path = "/usr/bin/env"
+        self.engine.environment = {"XDG_RUNTIME_DIR": "/run/user/synthetic"}
         executable = discard.SimpleNamespace(
             stamp=(0, 0, 0, 0, 0o100755), recheck=lambda: None
         )
+
+        @contextlib.contextmanager
+        def runtime_directory(*_, **__):
+            if missing:
+                raise FileNotFoundError
+            yield 0, discard.SimpleNamespace(st_uid=os.geteuid(), st_mode=runtime_mode)
+
         with (
+            patch.object(discard.workspace_podman, "_path_fd", runtime_directory),
             patch.object(discard.workspace_podman, "_pin", return_value=executable),
             patch.object(
                 discard.workspace_podman, "_read_pin", return_value=b"\x7fELF"
@@ -2430,9 +2440,29 @@ class PodmanReleaseFenceTests(unittest.TestCase):
             ),
             patch.object(discard, "_sealed_config", return_value=0),
             patch.object(discard, "_engine_config", side_effect=AssertionError),
-            self.assertRaisesRegex(discard.Refused, "Podman 6.2"),
         ):
+            yield
+
+    def test_another_release_is_named_before_its_store_is_read(self):
+        with self.entering(), self.assertRaisesRegex(discard.Refused, "Podman 6.2"):
             self.engine.__enter__()
+
+    def test_the_runtime_directory_is_checked_before_podman_runs(self):
+        for changes, refusal in (
+            ({"runtime_mode": 0o40755}, "not initialized privately"),
+            ({"missing": True}, "Run 'podman info'"),
+        ):
+            with (
+                self.subTest(changes=changes),
+                self.entering(**changes),
+                patch.object(
+                    discard.workspace_podman,
+                    "_capture_pinned",
+                    side_effect=AssertionError,
+                ),
+                self.assertRaisesRegex(discard.Refused, refusal),
+            ):
+                self.engine.__enter__()
 
     def scope(self, reported):
         info = {

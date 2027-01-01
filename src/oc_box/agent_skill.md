@@ -294,9 +294,11 @@ holds a one-use token.
 
 **The runtime guard** (`--runtime-guard`, `--runtime-slots`)
 
-- It cannot be switched off, and removing a guarded workspace needs Podman
-  6.2.0 or 6.2.1 (check with `podman --version`).
-  `oc-box` refuses to switch it on elsewhere; do not suggest it there.
+- It cannot be switched off. Removing a guarded workspace needs a local
+  rootless Podman 6.2.0 or 6.2.1 overlay/SQLite store and host Python 3.11 or
+  later (check with `podman --version`). `--runtime-guard` is refused
+  elsewhere; do not suggest it there. Replacing a legacy container still
+  switches the guard on, with a note.
 - A workspace guarded by an earlier release on another Podman still starts, but
   `purge`, `purge --discard-guarded` and `purge --cleanup` refuse it. Keep its
   data: back it up, and do not delete containers, volumes or registry files by

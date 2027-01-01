@@ -1316,6 +1316,30 @@ def bind_client(box, path, data, connection, *, engine_env=None):
     return engine_env
 
 
+def _require_removable(box, data, converting):
+    """Refuse an optional enrollment that this computer could never purge."""
+    reason = purge_blocker(box)
+    if not reason:
+        return
+    if (
+        converting
+        or entrypoint_migration.RETIRE in data
+        or entrypoint_migration.RECEIPT in data
+    ):
+        # Refusing would leave a legacy workspace with no way to start.
+        print(
+            "oc-box: Note: this replacement switches on the runtime guard, and "
+            f"oc-box cannot purge a guarded workspace on this computer. {reason}",
+            file=sys.stderr,
+        )
+        return
+    raise box.BoxError(
+        "The runtime guard was not switched on, because oc-box could not "
+        f"purge a guarded workspace on this computer. {reason} "
+        "Start without --runtime-guard."
+    )
+
+
 @contextlib.contextmanager
 def admit(
     box,
@@ -1484,27 +1508,6 @@ def admit(
             source_id = exc.legacy_entrypoint
             resources = None
     converting = pending or source_id is not None
-    if previous is None and target_layout != native_runtime_guard.SLOT_LAYOUT:
-        # Slot workspaces were checked when their resources were created.
-        reason = purge_blocker(box)
-        legacy = (
-            converting
-            or entrypoint_migration.RETIRE in data
-            or entrypoint_migration.RECEIPT in data
-        )
-        if reason and not legacy:
-            raise box.BoxError(
-                "The runtime guard was not switched on, because oc-box could not "
-                f"purge a guarded workspace on this computer. {reason} "
-                "Start without --runtime-guard."
-            )
-        if reason:
-            # Refusing would leave a legacy workspace with no way to start.
-            print(
-                "oc-box: Note: this replacement switches on the runtime guard, and "
-                f"oc-box cannot purge a guarded workspace on this computer. {reason}",
-                file=sys.stderr,
-            )
     if converting and (
         previous is not None
         or any(
@@ -1533,6 +1536,9 @@ def admit(
         raise box.BoxError(
             "Container OS rebuild is available only after a verified snapshot failure."
         )
+    if previous is None and target_layout != native_runtime_guard.SLOT_LAYOUT:
+        # Slot workspaces were checked when their resources were created.
+        _require_removable(box, data, converting)
     if previous and (previous.container, previous.volume) != (
         resources[0],
         data["home_volume"],
