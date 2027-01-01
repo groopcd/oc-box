@@ -1,5 +1,6 @@
 import contextlib
 import copy
+from dataclasses import replace
 import io
 import itertools
 import json
@@ -22,6 +23,7 @@ from oc_box import (
     resource_monitor,
     workspace_control,
 )
+from slow_engine import slow_engine
 
 
 class HistoryRecoveryTests(unittest.TestCase):
@@ -1317,6 +1319,80 @@ for line in sys.stdin.buffer:
                     final.finish(box, self.path, self.data)
                 ambient_stop.assert_not_called()
                 native.assert_called_once()
+
+    def recover_on_slow_engine(self, costs, *, already_stopped=True):
+        """Recover against calls taking ``costs`` seconds; return what was dispatched."""
+        self.running = not already_stopped
+        source = (
+            replace(self.source, strict_resources=True)
+            if already_stopped
+            else self.source
+        )
+        dispatched = []
+
+        def seconds(args):
+            name = args[0] if args[0] in ("start", "stop", "volume") else "inspect"
+            if name == "inspect" and "start" in dispatched and self.running:
+                name = "verify"
+            dispatched.append(name)
+            return costs.get(name, costs.get("default", 0))
+
+        with (
+            slow_engine(lambda args: json.dumps(self.resource_response(args)), seconds),
+            patch.object(recovery.history_reader, "Reader", return_value=self.reader),
+            patch.object(box, "sync_sessions"),
+            contextlib.redirect_stdout(self.output),
+            contextlib.redirect_stderr(self.output),
+        ):
+            result = recovery.recover(
+                box,
+                self.path,
+                self.data,
+                source,
+                already_stopped=already_stopped,
+            )
+        return result, dispatched
+
+    def assert_fence(self, *, kept):
+        if not kept:
+            workspace_control.require_certain(self.path)
+            return
+        with self.assertRaisesRegex(
+            workspace_control.ControlError, "uncertain-control"
+        ):
+            workspace_control.require_certain(self.path)
+
+    def test_slow_checks_do_not_leave_the_fence_behind_a_start_that_worked(self):
+        for case, already_stopped, costs in (
+            ("every call slow", True, {"default": 9}),
+            ("checks used most of their time", True, {"default": 12, "start": 15}),
+            ("after the automatic stop", False, {"default": 6}),
+        ):
+            with self.subTest(case):
+                self.setUp()
+                result, dispatched = self.recover_on_slow_engine(
+                    costs, already_stopped=already_stopped
+                )
+                self.assertTrue(result, self.output.getvalue())
+                self.assertEqual(dispatched.count("start"), 1)
+                self.assertFalse(self.running)
+                self.assert_fence(kept=False)
+
+    def test_start_or_its_check_over_its_own_limit_keeps_the_fence(self):
+        for slow in ("start", "verify"):
+            with self.subTest(slow):
+                self.setUp()
+                result, dispatched = self.recover_on_slow_engine({slow: 21})
+                self.assertFalse(result)
+                self.assertEqual(dispatched.count("start"), 1)
+                self.assertIn("could not be verified", self.output.getvalue())
+                self.assert_fence(kept=True)
+
+    def test_checks_over_their_budget_refuse_before_any_start_or_fence(self):
+        result, dispatched = self.recover_on_slow_engine({"default": 19})
+        self.assertFalse(result)
+        self.assertNotIn("start", dispatched)
+        self.assert_fence(kept=False)
 
     def test_missing_transition_fence_prevents_start(self):
         with patch.object(

@@ -21,6 +21,7 @@ from oc_box import native_preflight, native_runtime_guard, native_tabs
 from oc_box import oc_box as box
 from oc_box import runtime_safeguard as guard
 from oc_box import uninstall_tty, workspace_control, workspace_service
+from slow_engine import slow_engine
 
 
 OLD = "2.3.2"
@@ -967,6 +968,94 @@ class RuntimeSafeguardTests(unittest.TestCase):
             workspace_control.ControlError, "uncertain-control"
         ):
             workspace_control.require_certain(self.path)
+
+    def start_on_slow_engine(self, costs):
+        """Guarded start against calls taking ``costs`` seconds."""
+        token = workspace_control.capture(self.path)
+        signature = ("project", "work", "/synthetic/mountpoint", "home")
+        dispatched = []
+        volume = {
+            "Name": VOLUME,
+            "Driver": "local",
+            "Labels": {box.LABEL: self.data["id"]},
+            "Mountpoint": signature[2],
+        }
+
+        def respond(args):
+            if args[:2] == ["volume", "inspect"]:
+                return json.dumps([volume])
+            if args[:2] != ["container", "inspect"]:
+                return ""
+            running = "start" in dispatched
+            state = {
+                "Status": "running" if running else "exited",
+                "Running": running,
+                "Pid": 123 if running else 0,
+                "ConmonPid": 123 if running else 0,
+                "Paused": False,
+                "Restarting": False,
+            }
+            info = {
+                "Id": CONTAINER,
+                "Config": {"Labels": {box.LABEL: self.data["id"]}},
+                "Mounts": [{}, {}],
+                "State": state,
+            }
+            return json.dumps([info])
+
+        def seconds(args):
+            name = args[0] if args[0] in ("start", "volume", "exec") else "inspect"
+            if name in ("inspect", "volume") and "start" in dispatched:
+                name = "verify"
+            dispatched.append(name)
+            return costs.get(name, costs.get("default", 0))
+
+        scope = guard.Admission(
+            self.path,
+            self.binary,
+            None,
+            self.record,
+            (CONTAINER, signature),
+            token,
+            transition=True,
+            engine_env={"PATH": "/usr/bin"},
+        )
+        with (
+            slow_engine(respond, seconds),
+            patch.object(box, "validate_project", return_value=self.project),
+            patch.object(box, "find_workspace", return_value=(self.path, self.data)),
+            patch.object(guard.workspace_identity, "same_project", return_value=True),
+            patch.object(
+                guard.history_recovery,
+                "passive_workspace_mounts",
+                return_value=signature,
+            ),
+            patch.object(box, "check_resource_controllers"),
+        ):
+            try:
+                scope.start(box, self.data)
+            except box.BoxError as error:
+                return error, dispatched
+        return None, dispatched
+
+    def test_slow_checks_do_not_leave_guarded_start_uncertain(self):
+        # Two reads before the start use 18 of their 20 seconds; three after it.
+        error, dispatched = self.start_on_slow_engine({"default": 9})
+        self.assertIsNone(error)
+        self.assertEqual(dispatched.count("start"), 1)
+        workspace_control.require_certain(self.path)
+
+    def test_guarded_start_or_its_check_over_its_own_limit_stays_uncertain(self):
+        for slow in ("start", "verify"):
+            with self.subTest(slow):
+                self.setUp()
+                error, dispatched = self.start_on_slow_engine({slow: 16})
+                self.assertIsNotNone(error)
+                self.assertEqual(dispatched.count("start"), 1)
+                with self.assertRaisesRegex(
+                    workspace_control.ControlError, "uncertain-control"
+                ):
+                    workspace_control.require_certain(self.path)
 
     def test_v2_staged_stop_does_not_dispatch_without_admission(self):
         data = {**self.data, guard.entrypoint_migration.RETIRE: {}}

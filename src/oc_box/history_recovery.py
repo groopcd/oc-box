@@ -51,6 +51,7 @@ PASSIVE_COMMAND = "exec /bin/sleep infinity"
 TRANSITION_BUDGET = 35
 SNAPSHOT_BUDGET = 180
 CLEANUP_BUDGET = 30
+COMMAND_LIMIT = 20
 CAPTURE_REFUSALS = frozenset(
     (
         "control-unavailable",
@@ -198,6 +199,22 @@ def budget(seconds):
     token = DEADLINE.set(min(previous, deadline) if previous is not None else deadline)
     try:
         yield
+    finally:
+        DEADLINE.reset(token)
+
+
+@contextlib.contextmanager
+def fresh_budget(seconds):
+    """Start a deadline that an enclosing budget does not shorten.
+
+    Only for a start behind the uncertainty fence, and for verifying it. Time
+    spent on earlier checks must not cut off either one, which would leave the
+    fence set although the engine did what was asked.
+    """
+    token = DEADLINE.set(None)
+    try:
+        with budget(seconds):
+            yield
     finally:
         DEADLINE.reset(token)
 
@@ -833,7 +850,7 @@ def _command(box, arguments, *, engine_env=None, local=False):
         env=box.maintenance_host_env() if engine_env is None else engine_env,
         capture=True,
         private=True,
-        timeout=min(20, remaining()),
+        timeout=min(COMMAND_LIMIT, remaining()),
     )
 
 
@@ -1162,8 +1179,10 @@ def _recover(
             transitioned = True
             if final_stop is not None:
                 final_stop.stopped = False
-            _source_command(box, source, ["start", source.container_id])
-            _inspect(box, path, data, source, running=True)
+            with fresh_budget(COMMAND_LIMIT):
+                _source_command(box, source, ["start", source.container_id])
+            with fresh_budget(COMMAND_LIMIT):
+                _inspect(box, path, data, source, running=True)
             workspace_control.finish_transition(path)
             transition_verified = True
             _unchanged(path, source)
