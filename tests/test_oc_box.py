@@ -1244,8 +1244,10 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaisesRegex(box.BoxError, "Nothing was deleted"):
             self.purge_with_container(None, left=failure)
         self.remove.assert_not_called()
-        self.purge_with_container(None, left=failure, discard_unsynced=True)
+        output = self.purge_with_container(None, left=failure, discard_unsynced=True)
         self.remove.assert_called_once()
+        self.assertIn("could not be checked", output)
+        self.assertNotIn("history retained", output)
 
     def conversations(self, major, rows):
         """A container database: (id, parent, message type or None)."""
