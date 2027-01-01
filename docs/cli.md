@@ -734,8 +734,9 @@ anyway leaves it `removing`; oc-box does not repeat the removal itself but
 prints the `podman rm --force` command that finishes it.
 
 None of this covers a [runtime-guarded](#--runtime-guard) workspace yet. A start
-cut off there can need stopping by hand: find the container with
-`podman ps --all`, then run `podman stop NAME`.
+cut off there may need stopping by hand: find the container with
+`podman ps --all`, then try `podman stop NAME`. That has not been tried on a
+guarded workspace.
 
 For V2, this command records stop intent before waiting for a private transition
 lock (up to 45 seconds). A same-version owning launcher then suppresses automatic

@@ -849,8 +849,9 @@ it ‘removing’; oc-box does not repeat the removal itself but prints the
 ‘podman rm --force’ command that finishes it.
 
 None of this covers a [runtime-guarded](#-runtime-guard) workspace yet.
-A start cut off there can need stopping by hand: find the container with
-‘podman ps --all’, then run ‘podman stop NAME’.
+A start cut off there may need stopping by hand: find the container with
+‘podman ps --all’, then try ‘podman stop NAME’.  That has not been tried
+on a guarded workspace.
 
 For V2, this command records stop intent before waiting for a private
 transition lock (up to 45 seconds).  A same-version owning launcher then
@@ -7311,20 +7312,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6797
 Node: Commands12777
-Node: Options217820
-Node: Lifecycle and persistence320686
-Node: Distribution images323169
-Node: Sessions and recovery328825
-Node: Devices and host permissions336453
-Node: Resource reports338810
-Node: Configuration and environment341150
-Node: Files360257
-Node: Exit status371167
-Node: Examples372575
-Node: Troubleshooting374743
-Node: Installation and manuals388241
-Node: Authors and license398825
-Node: See also399432
+Node: Options217869
+Node: Lifecycle and persistence320735
+Node: Distribution images323218
+Node: Sessions and recovery328874
+Node: Devices and host permissions336502
+Node: Resource reports338859
+Node: Configuration and environment341199
+Node: Files360306
+Node: Exit status371216
+Node: Examples372624
+Node: Troubleshooting374792
+Node: Installation and manuals388290
+Node: Authors and license398874
+Node: See also399481
 
 End Tag Table
 
