@@ -1222,18 +1222,30 @@ with unrelated host clients.
 An active oc-box launcher holds a workspace lock, so exit it before
 ordinary ‘sync’.  Use this after an OpenCode crash, missed exit-time
 sync, or host restart.  Sync failure preserves container data; retry
-after resolving the error.  For a quiet native 2.3.0 source, manual sync
-can reuse one private, unregistered source runtime for the pass instead
-of starting one for every export.  Read-only preflight excludes durable
-jobs of every status, schedules, queued input and execution claims;
-execution-denial configuration and fresh discovery roots prevent
-integrations from being used by this optimization.  Known pre-start
-incompatibilities keep the existing slower per-session path.  Unsafe
-stores, unexpected startup/activity or unverified cleanup remain
-failures, not permission to replay an uncertain pass.  The optimized
-source has a ten-minute active-lease budget with separate bounded
-startup/cleanup; verified per-session progress is retained if a later
-operation fails.
+after resolving the error.
+
+At exit, an OpenCode 2.x window first waits for OpenCode to settle,
+using a read-only helper.  When oc-box cannot confirm that this helper
+closed cleanly, for example after ‘oc-box stop’ from another terminal,
+Ctrl-C on a slow host or a very slow exit, the window may say ‘History
+not synced: oc-box could not confirm that the read-only helper waiting
+for OpenCode closed cleanly.’ The sync at exit did not run, so it wrote
+nothing to the host: run ‘oc-box sync’.  Background history sync may
+have copied some messages earlier.  ‘History sync cleanup could not be
+verified’ is different: other cleanup is in doubt, so inspect the
+workspace on the host before retrying.
+
+For a quiet native 2.3.0 source, manual sync can reuse one private,
+unregistered source runtime for the pass instead of starting one for
+every export.  Read-only preflight excludes durable jobs of every
+status, schedules, queued input and execution claims; execution-denial
+configuration and fresh discovery roots prevent integrations from being
+used by this optimization.  Known pre-start incompatibilities keep the
+existing slower per-session path.  Unsafe stores, unexpected
+startup/activity or unverified cleanup remain failures, not permission
+to replay an uncertain pass.  The optimized source has a ten-minute
+active-lease budget with separate bounded startup/cleanup; verified
+per-session progress is retained if a later operation fails.
 
 On canonical stable OpenCode 2.x (‘>= 2.4.0’), the reusable source
 requires a previously ready workspace whose original container was
@@ -9307,20 +9319,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7239
 Node: Commands13416
-Node: Options317330
-Node: Lifecycle and persistence427912
-Node: Distribution images431593
-Node: Sessions and recovery437252
-Node: Devices and host permissions444922
-Node: Resource reports447279
-Node: Configuration and environment450259
-Node: Files471450
-Node: Exit status482448
-Node: Examples483856
-Node: Troubleshooting486024
-Node: Installation and manuals501470
-Node: Authors and license512261
-Node: See also512868
+Node: Options318016
+Node: Lifecycle and persistence428598
+Node: Distribution images432279
+Node: Sessions and recovery437938
+Node: Devices and host permissions445608
+Node: Resource reports447965
+Node: Configuration and environment450945
+Node: Files472136
+Node: Exit status483134
+Node: Examples484542
+Node: Troubleshooting486710
+Node: Installation and manuals502156
+Node: Authors and license512947
+Node: See also513554
 
 End Tag Table
 

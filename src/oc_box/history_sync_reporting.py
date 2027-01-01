@@ -204,7 +204,7 @@ def _name_held_host_copies(box, report):
             )
 
 
-def _report_history_result(box, report, *, recovered, error):
+def _report_history_result(box, report, *, recovered, error, wait_helper_only=False):
     """Emit the final archive outcome after required cleanup."""
     concise = lifecycle_output.concise()
     reason = report.reason
@@ -220,7 +220,15 @@ def _report_history_result(box, report, *, recovered, error):
         if report.orphaned_jobs_cleared > 0
         else ""
     )
-    if reason == "cleanup-unverified":
+    if reason == "cleanup-unverified" and wait_helper_only:
+        level, outcome = "error", "failure"
+        message = (
+            "History not synced: oc-box could not confirm that the read-only helper "
+            "waiting for OpenCode closed cleanly. The sync at exit did not run, so "
+            f"it wrote nothing to the host.{interruption} Container data retained. "
+            "Run 'oc-box sync'."
+        )
+    elif reason == "cleanup-unverified":
         level, outcome = "error", "failure"
         retry = (
             "before any retry."
