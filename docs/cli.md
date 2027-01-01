@@ -518,6 +518,12 @@ setting may reuse an identical engine value, such as `USER`, but may not
 override engine selectors or replace a different engine value. Those conflicts
 are reported before starting the workspace or advancing its runtime floor.
 
+Guarded startup checks the stopped container within 20 seconds, then gives the
+`start` 15 seconds and the check that it is running another 30. A slow check
+before the `start` only refuses the launch. A `start` or later check that fails
+or runs over leaves the transition uncertain: later guarded launches refuse, and
+the `start` is not repeated.
+
 A guarded launch can keep already registered plain accelerator and render
 character devices (`/dev/accel/accelN` and `/dev/dri/renderDN`) and the exact
 `/dev/kvm:rw` binding when local rootless Podman can verify both the saved and
@@ -739,8 +745,11 @@ cut off there may need stopping by hand: find the container with
 guarded workspace.
 
 For V2, this command records stop intent before waiting for a private transition
-lock (up to 45 seconds). A same-version owning launcher then suppresses automatic
-post-stop history recovery rather than undoing the successful stop. A start whose
+lock (up to 45 seconds). On a very slow machine, a start that `sync --persisted`,
+recovery or guarded startup is still making can hold the lock longer; `stop` then
+returns nonzero, so run it again after that command ends. A same-version owning
+launcher suppresses automatic post-stop history recovery rather than undoing the
+successful stop. A start whose
 engine outcome could not be verified leaves a private uncertainty fence: stop is
 still attempted, but no successful-stop message is printed and the command returns
 nonzero. Do not delete control files to bypass that refusal; verify the host state
@@ -1543,7 +1552,13 @@ or destination native history processing: image/unknown jobs, unknown recovery
 forms, legacy background state and incompatible schemas refuse rather than
 starting managed job recovery. Retained jobs, execution claims and queued input
 are not acknowledged, cleared or replayed.
-The transition budget is 35 seconds. The snapshot budget is 180 seconds, except
+The transition budget is 35 seconds. It covers the checks before the `start`
+and, after a disconnect, the stop before it. The `start` and the check that the
+container is running then get up to 20 seconds each of their own, so checks that
+used most of the 35 seconds on a slow machine do not cut them off and leave the
+[uncertainty fence](#stop) behind a start that worked. A `start` or check that
+fails or runs over its own 20 seconds still leaves the fence, and the `start` is
+not repeated. The snapshot budget is 180 seconds, except
 for automatic recovery on ordinary 2.4.x and 2.5.x workspaces, which can take up
 to 600 seconds for large histories. Each Reader export request, including its
 response transfer, has a separate 180-second cap. Cleanup has its own budget.
