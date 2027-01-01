@@ -154,6 +154,10 @@ class BoxError(Exception):
     pass
 
 
+class InterruptedRemoval(BoxError):
+    """Names the command that finishes a removal, so it must always be shown."""
+
+
 class HostImportUnavailable(BoxError):
     """Fixed preflight guidance from the host terminal or clipboard helper."""
 
@@ -2454,7 +2458,7 @@ def inspect_owned(data, *, env=None, local_only=False, private=False, timeout=No
                 **options,
             )
             if str(listed.stdout).strip() == "removing":
-                raise BoxError(
+                raise InterruptedRemoval(
                     "This workspace's container is still marked as being removed, which "
                     "an interrupted removal leaves behind. Finish it with "
                     f"'podman rm --force {data['container']}', then run "
@@ -7674,8 +7678,10 @@ def launch_environment(path, data, args, *, image_preview_snapshot=None):
                             reason="cleanup-unverified",
                             outcome="failure",
                         )
-                        if concise and isinstance(
-                            error, (BoxError, OSError, ValueError)
+                        if (
+                            concise
+                            and isinstance(error, (BoxError, OSError, ValueError))
+                            and not isinstance(error, InterruptedRemoval)
                         ):
                             error.history_outcome_reported = True
                         with contextlib.suppress(OSError, ValueError):
