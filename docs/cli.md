@@ -3087,6 +3087,8 @@ or a link leaving the project fails the run. So does a result over one of these
 limits, and the run says which:
 
 * more than 20,000 changed files, or 100,000 changed folders;
+* a changed path more than 256 folders deep or over 4,096 bytes long. `apply`
+  takes 64 folders and 2,048 bytes, and shows what is between as blocked;
 * more than 128 MiB of content in the changed files, counted before the changes
   and apart from that after them;
 * a diff over 8 MiB. Text files up to 1 MiB are shown in full, so a large change

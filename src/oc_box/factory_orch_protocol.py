@@ -313,6 +313,7 @@ RESULT_LIMITS = {
     "unpacked": "The agents' commits hold more than 512 MiB unpacked.",
     "objects": "The agents' commits hold more than 400,000 Git objects.",
     "folders": "The changes touch more than 100,000 folders.",
+    "path": "A changed path is over 256 folders deep or 4,096 bytes long.",
     "history": "The agents' commit history lists more than 400,000 changes.",
     "memory": "Git needed more than 2 GiB of memory on the agents' work.",
     "time": "Reading the agents' work took longer than Factory allows.",

@@ -571,7 +571,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     outside a sandbox goes through `bounded_run` or `limit_memory`. Both name a
     refusal. It is the backstop, not the limit: trees of agent commits are walked
     by `differences` in the scripts, never listed by `diff-tree`, `log --raw` or
-    a captured `status`, because Git queues a listing before it prints.
+    a captured `status`, because Git queues a listing before it prints. The walk
+    also bounds each changed path (`WALK_DEPTH`, `WALK_PATH`): what lists a
+    path's folders, in the engine too, costs the square of its depth.
   - A result can hold `MAX_CONTENT` of new content and as much old. The derive
     script writes it to a file entry by entry and the stages read it that way:
     nothing outside the script holds more than one entry, plus the new content

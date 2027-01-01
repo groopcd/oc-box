@@ -3414,6 +3414,9 @@ link leaving the project fails the run.  So does a result over one of
 these limits, and the run says which:
 
    • more than 20,000 changed files, or 100,000 changed folders;
+   • a changed path more than 256 folders deep or over 4,096 bytes long.
+     ‘apply’ takes 64 folders and 2,048 bytes, and shows what is between
+     as blocked;
    • more than 128 MiB of content in the changed files, counted before
      the changes and apart from that after them;
    • a diff over 8 MiB. Text files up to 1 MiB are shown in full, so a
@@ -9376,20 +9379,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7239
 Node: Commands13416
-Node: Options321766
-Node: Lifecycle and persistence432394
-Node: Distribution images436075
-Node: Sessions and recovery441734
-Node: Devices and host permissions449404
-Node: Resource reports451761
-Node: Configuration and environment454741
-Node: Files475932
-Node: Exit status486930
-Node: Examples488338
-Node: Troubleshooting490506
-Node: Installation and manuals505952
-Node: Authors and license516743
-Node: See also517350
+Node: Options321935
+Node: Lifecycle and persistence432563
+Node: Distribution images436244
+Node: Sessions and recovery441903
+Node: Devices and host permissions449573
+Node: Resource reports451930
+Node: Configuration and environment454910
+Node: Files476101
+Node: Exit status487099
+Node: Examples488507
+Node: Troubleshooting490675
+Node: Installation and manuals506121
+Node: Authors and license516912
+Node: See also517519
 
 End Tag Table
 
