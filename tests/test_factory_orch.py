@@ -5261,6 +5261,37 @@ class FixRoundTests(FixRoundCase):
         self.assertEqual(run["state"], "failed")
         self.assertIn(protocol.RESULT_LIMITS["history"], run["round"]["text"])
 
+    def test_a_round_started_before_the_first_pass_is_over_keeps_its_engine(self):
+        # The run reads ready or failed before the thread that made it is over,
+        # and that thread's last step closes an engine: never the round's.
+        phases = factory_orch.Orchestrator._phases
+        for name, made in (("ready", {"findings": True}), ("check", {"check": "failed"})):
+            with self.subTest(name):
+                release, self.engines.hold = threading.Event(), set()
+
+                def held(orchestrator, run):
+                    phases(orchestrator, run)
+                    release.wait(10)
+
+                with patch.object(factory_orch.Orchestrator, "_phases", held):
+                    run_id = self.done(**made)
+                    run = self.orchestrator.runs[run_id]
+                    first, its_engine = self.orchestrator._drivers[-1], run.link
+                    # A failed run has closed it already.
+                    self.assertEqual(its_engine is not None, name == "ready")
+                    self.engines.hold.add("resolver")
+                    self.fix(run_id)
+                    key = run_id, "resolver"
+                    self.until(lambda: self.engines.agents.get(key, [0, 0, 0])[2])
+                    release.set()
+                    first.join(10)
+                    self.engines.idle("resolver", run=run_id)
+                    self.until(lambda: not run.driving)
+                self.assertEqual(self.viewed(run_id)["round"]["outcome"], "adopted")
+                if its_engine is not None:  # and it is not left open
+                    self.until(lambda: its_engine.closed)
+                self.call("orch_discard", run_id=run_id)
+
     def test_a_failing_check_becomes_appliable_after_one_fix_the_user_starts(self):
         run_id = self.done(check="failed")
         self.assertIn("fix", self.offered(run_id))
