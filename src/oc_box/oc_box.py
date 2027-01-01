@@ -6821,10 +6821,14 @@ _HISTORY_FAILURE_DETAILS = history_sync_reporting._HISTORY_FAILURE_DETAILS
 _HISTORY_SOURCE_INSPECT_FIRST = history_sync_reporting._HISTORY_SOURCE_INSPECT_FIRST
 
 
-def _report_history_result(report, *, recovered, error):
+def _report_history_result(report, *, recovered, error, wait_helper_only=False):
     "Emit the final archive outcome after required cleanup."
     return history_sync_reporting._report_history_result(
-        sys.modules[__name__], report, recovered=recovered, error=error
+        sys.modules[__name__],
+        report,
+        recovered=recovered,
+        error=error,
+        wait_helper_only=wait_helper_only,
     )
 
 
@@ -7328,6 +7332,8 @@ def launch_environment(path, data, args, *, image_preview_snapshot=None):
         {**data, "container": quiet_binding.container} if quiet_binding else None
     )
     manual_closing_source = client_returned = owner_closed = False
+    # Doubts about cleanup beyond the read-only helper that waits at exit.
+    other_cleanup_unverified = False
     error, owner, pressure_monitor = None, None, None
     stop_token, source, cleanup_data = None, None, data
     recovery_stop = None
@@ -7577,6 +7583,13 @@ def launch_environment(path, data, args, *, image_preview_snapshot=None):
                 or owner_code != 0
             ):
                 report.reason = "cleanup-unverified"
+            # Stopping the container ends the server with an error status, so
+            # a reaped server alone does not add to an unclosed wait helper.
+            other_cleanup_unverified = (
+                type(clients) is not int
+                or clients != 0
+                or type(owner_code) is not int
+            )
         failure = None
         if owner:
             failure = getattr(owner, "_history_failure", None) or getattr(
@@ -7649,6 +7662,7 @@ def launch_environment(path, data, args, *, image_preview_snapshot=None):
                 owner and client_returned and not owner_closed
             ):
                 report.reason = "cleanup-unverified"
+                other_cleanup_unverified = True
             elif report.reason != "cleanup-unverified":
                 report.reason = _history_failure_reason(exc)
         if (
@@ -7699,6 +7713,7 @@ def launch_environment(path, data, args, *, image_preview_snapshot=None):
                 except BaseException as exc:
                     error = exc
                     report.reason = "cleanup-unverified"
+                    other_cleanup_unverified = True
                     if not report.attempted:
                         lifecycle_output.record(
                             "lifecycle.notice",
@@ -7782,7 +7797,16 @@ def launch_environment(path, data, args, *, image_preview_snapshot=None):
             _IDLE_HISTORY_SOURCE.reset(idle_token)
             try:
                 if report.attempted:
-                    _report_history_result(report, recovered=recovered, error=error)
+                    _report_history_result(
+                        report,
+                        recovered=recovered,
+                        error=error,
+                        wait_helper_only=(
+                            getattr(owner, "_history_wait_helper_unconfirmed", False)
+                            and not report.recovery_attempted
+                            and not other_cleanup_unverified
+                        ),
+                    )
                     if (
                         not concise
                         and not recovered
@@ -8371,15 +8395,24 @@ def launch_client(path, data, args, version, exported, owner=None):
                 and cancel_status.get("supported") is True
                 and workspace_service.wait_history is _DEFAULT_WAIT_HISTORY
             )
-            with loading_stage(
-                "Waiting for OpenCode activity to settle", stage="history-wait"
-            ):
-                workspace_service.wait_history(
-                    sys.modules[__name__],
-                    data,
-                    owner.connection,
-                    **({"after_exit_cancel": True} if allow_fast_fail else {}),
-                )
+            try:
+                with loading_stage(
+                    "Waiting for OpenCode activity to settle", stage="history-wait"
+                ):
+                    workspace_service.wait_history(
+                        sys.modules[__name__],
+                        data,
+                        owner.connection,
+                        **({"after_exit_cancel": True} if allow_fast_fail else {}),
+                    )
+            except BaseException as exc:
+                # Background sync writes to the host, so its own doubt wins.
+                if (
+                    getattr(exc, "history_wait_helper_unconfirmed", False)
+                    and handoff.force_full is not _QUIT_FORCE_ALL
+                ):
+                    owner._history_wait_helper_unconfirmed = True
+                raise
             source_ready = True
         if standalone:
             # Standalone workspaces keep all conversations inside the container

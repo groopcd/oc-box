@@ -406,6 +406,11 @@ holds a one-use token.
   waits for a plan approval, an answer or a decision on a failed task; `oc-box`
   says that Factory is working. The user answers from another terminal, Studio
   or the dashboard, or ends the wait with `oc-box stop`, which fails those runs.
+- A window that ends with `History not synced: oc-box could not confirm that the
+  read-only helper waiting for OpenCode closed cleanly` (after `oc-box
+  stop`, Ctrl-C on a slow host or a very slow exit) skipped only its sync at
+  exit: run `oc-box sync`. `History sync cleanup could not be verified` is
+  different: the workspace needs a look on the host before a retry.
 - After a closed window the container keeps running, on purpose, so it is not a
   fault: `oc-box stop` ends it, and fails working Factory runs. Those runs keep
   working until then; a reply that was being written does not.
