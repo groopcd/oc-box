@@ -1427,6 +1427,8 @@ class HalfStartedContainerTests(unittest.TestCase):
                 f"oc-box sync --workspace {self.data['id']}",
             ):
                 self.assertIn(expected, str(refused.exception))
+            with self.assertRaisesRegex(box.BoxError, "Cannot inspect container"):
+                box.inspect_owned(self.data, private=True)
             listed = "exited\n"
             with self.assertRaisesRegex(box.BoxError, "Cannot inspect container"):
                 box.inspect_owned(self.data)
