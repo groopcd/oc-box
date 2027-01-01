@@ -1,6 +1,7 @@
 """History-preserving purge on one pinned local store, never label-wide."""
 
 import contextlib
+import functools
 from dataclasses import dataclass, replace
 import hashlib
 import json
@@ -1234,12 +1235,19 @@ def purge(box, path, selected, args, *, before_effects=None):
                 before_effects()
                 marker[0]()
 
+            keep_factory_work = functools.partial(
+                disposal._require_no_factory_work,
+                path,
+                data,
+                getattr(args, "discard_factory_results", False),
+            )
             recheck()
             _require(
                 disposal._registered(box, path, ident) == (registration, data, guard),
                 "The guarded purge registration changed.",
             )
             _archive_snapshot(box, path, data)
+            keep_factory_work()
             if (
                 not args.yes
                 and input(
@@ -1262,6 +1270,7 @@ def purge(box, path, selected, args, *, before_effects=None):
                     and proof.plan.guard == guard,
                     "The guarded purge registration changed before removal.",
                 )
+                keep_factory_work()
                 _dispose_verified(
                     box,
                     path,
