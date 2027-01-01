@@ -405,7 +405,7 @@ class Client(PreferencesClient):
             raise
         finally:
             os.close(slave)
-        self.state = "text"
+        self.reset_terminal()
         self.watch("Ask anything", "Connect a provider", "UIProbe")
 
     def control(self, native, action, session=None):
@@ -448,7 +448,7 @@ class Client(PreferencesClient):
                         self.process.wait(timeout=5)
             finally:
                 os.close(self.master)
-                self.tail = ""
+                self.reset_terminal()
 
 
 def exercise(binary, root):

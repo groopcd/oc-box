@@ -12,6 +12,7 @@ the public npm registry without running package scripts.
 """
 
 import argparse
+import codecs
 import fcntl
 import hashlib
 import io
@@ -28,6 +29,7 @@ import tarfile
 import tempfile
 import termios
 import time
+import unicodedata
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -36,8 +38,11 @@ from smoke_session_sync_v2 import FixtureFailure, bounded, private_environment, 
 from oc_box import opencode_compat, opencode_v2_io as bridge, sync_config
 
 
+ROWS, COLUMNS = 40, 140
+
+
 class Client:
-    """Owned bounded PTY; only fixed-label flags and 128 transient ASCII bytes."""
+    """Owned bounded PTY; only fixed-label flags and one transient screen."""
 
     def __init__(
         self,
@@ -66,7 +71,7 @@ class Client:
             }
         self.preferences = preferences
         self.master, slave = pty.openpty()
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 140, 0, 0))
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLUMNS, 0, 0))
         terminal = (
             "import fcntl,termios,os,sys;"
             "fcntl.ioctl(0,termios.TIOCSCTTY,0);"
@@ -97,41 +102,137 @@ class Client:
             raise
         finally:
             os.close(slave)
-        self.state = "text"
+        self.reset_terminal()
         self.watch("Ask anything", "Connect a provider")
+
+    def reset_terminal(self):
+        self.state = "text"
+        self.parameters = ""
+        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self.cells = [[" "] * COLUMNS for _ in range(ROWS)]
+        self.row = self.column = 0
+        self.synchronized = False
+        self.written, self.changed_rows = set(), set()
 
     def watch(self, *labels):
         self.labels = dict.fromkeys(labels, False)
-        self.tail = ""
+        self.written.clear()
+        self.changed_rows.clear()
 
     def feed(self, data):
-        # Ignore terminal control strings and ANSI formatting without retaining
-        # output. Split sequences are carried only as a finite parser state.
-        for value in data:
+        # The TUI redraws only changed cells, so a phrase need not arrive
+        # contiguously. Match labels on the resulting screen, not the bytes.
+        for value in self.decoder.decode(data):
             if self.state == "escape":
+                self.parameters = ""
                 self.state = (
-                    "csi"
-                    if value == ord("[")
-                    else "string"
-                    if value in b"]P_^"
-                    else "text"
+                    "csi" if value == "[" else "string" if value in "]P_^" else "text"
                 )
             elif self.state == "csi":
-                if 0x40 <= value <= 0x7E:
+                if "@" <= value <= "~":
                     self.state = "text"
+                    self.apply_csi(self.parameters, value)
+                elif len(self.parameters) < 64:
+                    self.parameters += value
             elif self.state == "string":
-                if value == 7:
+                if value == "\x07":
                     self.state = "text"
-                elif value == 27:
+                elif value == "\x1b":
                     self.state = "string-escape"
             elif self.state == "string-escape":
-                self.state = "text" if value == ord("\\") else "string"
-            elif value == 27:
+                self.state = "text" if value == "\\" else "string"
+            elif value == "\x1b":
                 self.state = "escape"
-            elif 0x20 <= value < 0x7F or value in (9, 10, 13):
-                self.tail = (self.tail + (chr(value) if value >= 0x20 else " "))[-128:]
-                for label in self.labels:
-                    self.labels[label] |= label in self.tail
+            elif value == "\r":
+                self.column = 0
+            elif value == "\n":
+                self.line_feed()
+            elif value == "\b":
+                self.column = max(0, self.column - 1)
+            elif value.isprintable():
+                self.put(value)
+        if not self.synchronized:
+            self.match()
+
+    def put(self, value):
+        if unicodedata.category(value) in ("Mn", "Me"):
+            return
+        width = 2 if unicodedata.east_asian_width(value) in ("W", "F") else 1
+        if self.column + width > COLUMNS:
+            self.column = 0
+            self.line_feed()
+        glyph = [value, "\0"][:width]
+        self.cells[self.row][self.column : self.column + width] = glyph
+        self.written.update((self.row, self.column + i) for i in range(width))
+        self.changed_rows.add(self.row)
+        self.column += width
+
+    def line_feed(self):
+        if self.row < ROWS - 1:
+            self.row += 1
+        else:
+            self.cells = self.cells[1:] + [[" "] * COLUMNS]
+            self.written = {(row - 1, column) for row, column in self.written if row}
+
+    def apply_csi(self, parameters, final):
+        if parameters.startswith("?"):
+            if parameters == "?2026" and final in "hl":
+                self.synchronized = final == "h"
+                if not self.synchronized:
+                    self.match()
+            elif parameters == "?1049" and final in "hl":
+                self.erase(0, ROWS * COLUMNS)
+            return
+        if final not in "ABCDGHJKXdf" or parameters.strip("0123456789;"):
+            return
+        values = [int(value or 0) for value in parameters.split(";")]
+        count = values[0] or 1
+        if final in "Hf":
+            self.row = count - 1
+            self.column = (values[1] if len(values) > 1 and values[1] else 1) - 1
+        elif final in "AB":
+            self.row += count if final == "B" else -count
+        elif final in "CD":
+            self.column += count if final == "C" else -count
+        elif final == "G":
+            self.column = count - 1
+        elif final == "d":
+            self.row = count - 1
+        self.row = max(0, min(ROWS - 1, self.row))
+        self.column = max(0, min(COLUMNS, self.column))
+        here = self.row * COLUMNS + self.column
+        line = self.row * COLUMNS
+        if final == "X":
+            self.erase(here, min(here + count, line + COLUMNS))
+        elif final in "JK":
+            first, last = (
+                (line, line + COLUMNS) if final == "K" else (0, ROWS * COLUMNS)
+            )
+            if values[0] == 0:
+                first = here
+            elif values[0] == 1:
+                last = here + 1
+            self.erase(first, last)
+
+    def erase(self, first, last):
+        for position in range(first, min(last, ROWS * COLUMNS)):
+            row, column = divmod(position, COLUMNS)
+            self.cells[row][column] = " "
+
+    def match(self):
+        # A label counts once it is on screen and something in it was drawn
+        # after watch(); text merely left over from before does not.
+        for row in self.changed_rows:
+            text = "".join(self.cells[row])
+            for label, found in self.labels.items():
+                start = -1 if found else text.find(label)
+                while start >= 0 and not self.labels[label]:
+                    self.labels[label] = any(
+                        (row, column) in self.written
+                        for column in range(start, start + len(label))
+                    )
+                    start = text.find(label, start + 1)
+        self.changed_rows.clear()
 
     def drain(self, duration):
         deadline = time.monotonic() + duration
@@ -212,7 +313,7 @@ class Client:
                 os.killpg(self.process.pid, signal.SIGKILL)
             self.process.wait(timeout=5)
             os.close(self.master)
-            self.tail = ""
+            self.reset_terminal()
         require(result == 0, "Native preferences TUI did not exit normally.")
 
 
