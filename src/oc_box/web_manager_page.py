@@ -18,8 +18,6 @@ LOGS_COPY_PATH = b"/oc-box/studio/web_manager_logs_copy.mjs"
 SESSION_PANEL_PATH = b"/oc-box/studio/web_manager_session_panel.mjs"
 SETTINGS_PANEL_PATH = b"/oc-box/studio/web_manager_settings_panel.mjs"
 FRAME_PATH = b"/oc-box/studio/frame-bootstrap.mjs"
-ORIGINAL_PATH = b"/oc-box/studio/original-frame"
-ORIGINAL_SCRIPT_PATH = b"/oc-box/studio/original-bootstrap.mjs"
 CHAT_TRANSCRIPT_PATH = b"/oc-box/studio/web_studio_transcript.mjs"
 CHAT_COMPOSER_PATH = b"/oc-box/studio/web_studio_composer.mjs"
 STUDIO_STYLE_PATH = b"/oc-box/studio/web_manager_studio.css"
@@ -351,14 +349,6 @@ class _Page:
             b":slot:", base64.urlsafe_b64encode(slot).rstrip(b"=")
         )
         return reply(body, b"text/html; charset=utf-8", policy=self.frame_policy)
-
-    def original(self, nonce):
-        body = self.frame_template.replace(
-            b'data-slot=":slot:"',
-            b'data-original="' + base64.urlsafe_b64encode(nonce).rstrip(b"=") + b'"',
-        ).replace(FRAME_PATH, ORIGINAL_SCRIPT_PATH)
-        return reply(body, b"text/html; charset=utf-8", policy=self.frame_policy)
-
 
 def load(
     pair,

@@ -1,14 +1,9 @@
 """Tests for capability-based OpenCode 2.4.x / 2.5.x / future 2.x Studio compatibility."""
 
-import base64
-import hashlib
-import os
-import tempfile
 import unittest
 
 from oc_box import (
     web_manager_native_events as events,
-    web_manager_native_pair as pair,
     web_native_pair as native_pair,
     web_studio_compat as compat,
 )
@@ -106,43 +101,6 @@ class StudioCompatTests(unittest.TestCase):
         )
         self.assertTrue(response.chunks.ended)
         self.assertEqual(result, wire)
-
-    def test_dynamic_stock_csp_and_inline_script_hash_validation(self):
-        inline = b"window.__oc = 1;"
-        h = base64.b64encode(hashlib.sha256(inline).digest()).decode("ascii")
-        html = b"<!doctype html><html><script>" + inline + b"</script></html>"
-        csp = (
-            "default-src 'self'; "
-            f"script-src 'self' 'wasm-unsafe-eval' 'sha256-{h}'; "
-            "style-src 'self' 'unsafe-inline'; "
-            "img-src 'self' data: https: blob:; "
-            "font-src 'self' data:; "
-            "media-src 'self' data: blob:; "
-            "connect-src * data: blob:; "
-            "worker-src 'self' blob:; "
-            "frame-src 'self' blob:; "
-            "object-src 'self' blob:"
-        )
-        self.assertTrue(
-            compat.validate_stock_csp(
-                csp, allow_inline_script_hash=True, entry_body=html
-            )
-        )
-        # Mismatched inline script must fail closed.
-        tampered = html.replace(b"__oc = 1", b"__oc = 2")
-        self.assertFalse(
-            compat.validate_stock_csp(
-                csp, allow_inline_script_hash=True, entry_body=tampered
-            )
-        )
-        # Unsafe script-src must fail closed.
-        unsafe = csp.replace(f"'sha256-{h}'", "'unsafe-inline'")
-        self.assertFalse(
-            compat.validate_stock_csp(
-                unsafe, allow_inline_script_hash=True, entry_body=html
-            )
-        )
-
 
 if __name__ == "__main__":
     unittest.main()

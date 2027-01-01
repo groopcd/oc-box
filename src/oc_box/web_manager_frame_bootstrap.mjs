@@ -57,9 +57,8 @@ async function nonce(response, path, check) {
 async function mount() {
   const original = document, origin = location.origin;
   const manager = notice?.dataset.managerOrigin, slot = notice?.dataset.slot;
-  const originalNonce = notice?.dataset.original;
   const own = originPattern.exec(origin), parentSite = originPattern.exec(manager);
-  const framePath = `${origin}/oc-box/studio/${originalNonce === undefined ? "frame" : "original-frame"}`;
+  const framePath = `${origin}/oc-box/studio/frame`;
   const mountPath = notice?.dataset.mountPath;
   const route = `/server/${encode(new TextEncoder().encode(origin))}/session/`;
   const root = mountPath?.slice(route.length);
@@ -69,7 +68,7 @@ async function mount() {
       window.parent === window || window.parent !== window.top || location.href !== framePath ||
       (mountPath !== "/" && (!mountPath?.startsWith(route) ||
         /^ses[A-Za-z0-9_-]{1,125}$/u.exec(root)?.[0] !== root)) ||
-      (originalNonce === undefined ? !word(slot) : !word(originalNonce) || mountPath === "/") ||
+      !word(slot) ||
       navigator.serviceWorker?.controller) throw new TypeError();
   const parent = window.parent;
   const controller = new AbortController();
@@ -91,28 +90,6 @@ async function mount() {
     });
   };
   try {
-    if (originalNonce !== undefined) {
-      const proof = await new Promise((resolve, reject) => {
-        function clean() {
-          window.removeEventListener("message", hear);
-          controller.signal.removeEventListener("abort", cancel);
-        }
-        function cancel() { clean(); reject(new TypeError()); }
-        function hear(event) {
-          if (event.isTrusted && event.source === parent && event.origin === manager &&
-              event.data?.originalNonce === originalNonce && word(event.data?.originalProof)) {
-            clean();
-            resolve(event.data.originalProof);
-          }
-        }
-        window.addEventListener("message", hear);
-        controller.signal.addEventListener("abort", cancel, { once: true });
-        parent.postMessage({ originalNonce }, manager);
-      });
-      check();
-      submit(`${origin}${mountPath}`, [["challenge", originalNonce], ["proof", proof]]);
-      return;
-    }
     const opening = crypto.getRandomValues(new Uint8Array(32)), slotBytes = decode(slot);
     let openingWord, key, commitment;
     try {
