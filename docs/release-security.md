@@ -21,8 +21,11 @@ GitHub triggers the changelog workflow; the package workflow also dispatches
 it after verifying a release it published with `GITHUB_TOKEN`, since that
 publication does not start a second release-event workflow. Both paths build
 Pages from `master` and verify the triggering tag in the public immutable
-release catalogue. The build embeds notes for both channels and passes CodeQL
-and npm audit before deployment. An unavailable or unverified release fails
+release catalogue. A step of its own reads that catalogue with the run's
+read-only token, because shared runners exhaust GitHub's anonymous rate limit,
+and hands the notes to the site build as a file; the build, which runs the
+site's dependencies, is given no token. The build embeds notes for both channels
+and passes CodeQL and npm audit before deployment. An unavailable or unverified release fails
 the refresh without replacing the current site; re-run the failed Pages build
 once the release is public. Changelog refresh does not block the PyPI upload.
 

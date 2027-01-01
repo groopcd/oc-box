@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { fetchReleaseSnapshot, latestRelease, newerRelease } from "../src/release-notes.mjs";
+import { buildRequest, fetchReleaseSnapshot, latestRelease, newerRelease } from "../src/release-notes.mjs";
 
 const api = "https://api.github.com/repos/groopcd/oc-box/releases";
 
@@ -95,4 +95,24 @@ test("Pages waits for a verified public tag and fails before deploying unverifie
     fetchReleaseSnapshot("v2.0.96.dev0", () => assert.fail("Requested invalid tag")),
     /Invalid changelog release tag/,
   );
+});
+
+test("the build token goes only to this repository's release API", async () => {
+  const sent = [];
+  const logged = [];
+  const answer = async (url, options) => {
+    sent.push(options.headers.Authorization);
+    return new Response("[]", { status: url.endsWith("/latest") ? 403 : 200, headers: { "x-ratelimit-remaining": "0" } });
+  };
+  const options = { headers: { Accept: "application/vnd.github+json" } };
+  const request = buildRequest("synthetic-token", answer, (line) => logged.push(line));
+  await request(`${api}?per_page=100&page=1`, options);
+  await request(`${api}/latest`, options);
+  await request(`${api}-elsewhere/latest`, options);
+  await request("https://example.invalid/releases", options);
+  await buildRequest(undefined, answer, () => {})(`${api}/latest`, options);
+  assert.deepEqual(sent, ["Bearer synthetic-token", "Bearer synthetic-token", undefined, undefined, undefined]);
+  assert.equal(options.headers.Authorization, undefined);
+  assert.equal(logged[0], "Release API answered 403 (requests left: 0)");
+  assert.ok(logged.every((line) => !line.includes("synthetic-token")));
 });

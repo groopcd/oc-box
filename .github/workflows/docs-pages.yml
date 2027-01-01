@@ -58,13 +58,19 @@ jobs:
       - name: Test release changelog selection
         working-directory: website
         run: node --test tests/release-notes.test.mjs
+      - name: Fetch public release notes for the changelog
+        working-directory: website
+        env:
+          # Read-only; shared runners exhaust GitHub's anonymous rate limit.
+          OC_BOX_CHANGELOG_TOKEN: ${{ github.token }}
+          OC_BOX_CHANGELOG_RELEASE: ${{ inputs.release_tag }}
+        run: node scripts/fetch-release-snapshot.mjs "$RUNNER_TEMP/release-notes.json"
       - name: Build Astro + Starlight site
         working-directory: website
         env:
           SITE_URL: ${{ steps.pages.outputs.origin }}
           SITE_BASE: ${{ steps.pages.outputs.base_path }}
-          OC_BOX_BUILD_CHANGELOG: '1'
-          OC_BOX_CHANGELOG_RELEASE: ${{ inputs.release_tag }}
+          OC_BOX_CHANGELOG_SNAPSHOT: ${{ runner.temp }}/release-notes.json
         run: npm run build
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
