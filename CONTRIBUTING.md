@@ -468,8 +468,9 @@ publish one commit. Dependency audits run again. See
 
 **A stale skill or stale documentation blocks every release.** At freeze, review
 everything since the last release against the `oc-box-guide` skill
-(`src/oc_box/agent_skill.md`, on branches that have it), the project skills, `docs/`, `README.md`, this file
-and the website's own pages, and commit the fixes. Then record the review with
+(`src/oc_box/agent_skill.md`, on branches that have it), the project skills, `docs/`, `README.md`, this
+file, `SECURITY.md`, `install.py`, `install.sh` and the website's own pages, and
+commit the fixes. Then record the review with
 `python3 tools/check_release_review.py --record` and commit the record.
 Publishing fails if there is no record or if code or documents changed after it.
 
