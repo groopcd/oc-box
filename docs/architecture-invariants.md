@@ -496,7 +496,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   Ordinary starts go through `_start_existing_container`, which first stops an
   `initialized` container; `stop_container` stops one too, because it holds a
   live process while not reporting Running. Never repeat an interrupted removal
-  automatically: name the command that finishes it.
+  automatically: name the command that finishes it. Guarded (pinned-engine)
+  starts, stops and removals do not do any of this yet.
 - **Plain purge never discards unsynced conversations on its own:** whenever no
   final sync can run or it fails, keep everything unless `--discard-unsynced`
   was given; an interrupt is never treated as a failed sync. A successful sync
