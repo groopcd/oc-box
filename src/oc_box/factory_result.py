@@ -171,6 +171,15 @@ def read(kind, oid):
     return data
 
 
+def canonical(mode):
+    # A recorded mode as Git reads it (its canon_mode): old histories hold
+    # others, such as 100664, which Git shows and writes as 100644.
+    kind = mode & 0o170000
+    if kind == 0o100000:
+        return "100755" if mode & 0o100 else "100644"
+    return {0o120000: "120000", 0o040000: "040000"}.get(kind, "160000")
+
+
 def entries(tree):
     # {name, a folder's with "/", which gives Git's order: (mode, object)}
     if tree is None:
@@ -179,10 +188,10 @@ def entries(tree):
     while at < len(data):
         space = data.index(b" ", at)
         nul = data.index(b"\0", space)
-        mode = data[at:space]
+        mode = canonical(int(data[at:space], 8))
         at = nul + 1 + size
-        key = data[space + 1 : nul] + (b"/" if mode == b"40000" else b"")
-        found[key] = mode.decode("ascii").zfill(6), data[nul + 1 : at].hex()
+        key = data[space + 1 : nul] + (b"/" if mode == "040000" else b"")
+        found[key] = mode, data[nul + 1 : at].hex()
     return found
 
 
