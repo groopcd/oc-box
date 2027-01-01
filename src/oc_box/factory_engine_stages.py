@@ -22,7 +22,6 @@ import json
 import os
 import secrets
 import stat
-import subprocess
 import tempfile
 
 if __package__:
@@ -42,6 +41,7 @@ if __package__:
         OBJECT as _OBJECT,
         WriteSet,
         blocked_reason,
+        canonical_mode,
         listed_flags,
         parents,
         section as _section,
@@ -68,6 +68,7 @@ else:
         OBJECT as _OBJECT,
         WriteSet,
         blocked_reason,
+        canonical_mode,
         listed_flags,
         parents,
         section as _section,
@@ -882,7 +883,9 @@ def _changes(stream, base, count, contents=True):
                 blob.update(data)
                 if blob.hexdigest() != oid:
                     raise StageError("artifact")
-            sides.append(None if mode == "000000" else (mode, oid, data or b""))
+            sides.append(
+                None if mode == "000000" else (canonical_mode(mode), oid, data or b"")
+            )
         yield path, *sides, parts[2]
 
 
@@ -1612,16 +1615,16 @@ def _write_result(engine, args):
                 modified.append(path)
             data = new[2] if new else b""
             entries[path] = old and (old[0], old[1]), new and new[0], data
-    # What the host builds from the export, so the digest is the confirmed one.
-    listed = _git(project, "ls-tree", "-r", "-z", "--full-tree", base)
-    gitlinks = frozenset(
-        record.partition("\t")[2]
-        for record in listed.split("\0")
-        if record.startswith("160000 ")
-    )
-    crlf = frozenset(_converted(project, modified)) if modified else frozenset()
-    writeset = WriteSet(base, entries, gitlinks, crlf)
-    try:
+    try:  # a Git that ran out of memory or time here leaves nothing written
+        # What the host builds from the export, so the digest is the confirmed one.
+        listed = _git(project, "ls-tree", "-r", "-z", "--full-tree", base)
+        gitlinks = frozenset(
+            record.partition("\t")[2]
+            for record in listed.split("\0")
+            if record.startswith("160000 ")
+        )
+        crlf = frozenset(_converted(project, modified)) if modified else frozenset()
+        writeset = WriteSet(base, entries, gitlinks, crlf)
         filemode = _config(project, "core.filemode", "bool") != "false"
         crlf = line_endings(project, writeset, filemode=False)  # as the host asked
         if writeset.digest(crlf) != args["write_set"]:

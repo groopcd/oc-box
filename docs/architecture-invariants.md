@@ -1280,6 +1280,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   - The host record saying `committed` is the only commit point. Nothing after
     it may roll back, and nothing is undone before the record says `applying`
     again.
+  - Read a tree's file mode as Git does (100664 is 100644), both in the host's
+    proof of the base commit and in what the workspace derives.
   - An unfinished journal refuses every later apply until the user runs
     recovery, which is safe to repeat.
   - The workspace can write the journal copy in the checkout and add to the

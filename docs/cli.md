@@ -3038,8 +3038,10 @@ Each Git and helper process that reads what agents wrote, in their sandboxes or 
 your checkout, may also use 2 GiB of memory and as long as its step allows. One
 that needs more fails, and the run says which it was.
 
-Reading back and applying the largest results takes a few minutes and up to about
-650 MiB of the workspace's memory.
+Reading back and applying the largest results takes a few minutes, up to about
+650 MiB of the workspace's memory and 400 MiB of your computer's. While Factory
+runs, your computer also keeps the new content of each result you can still
+apply, up to 128 MiB for one.
 
 Your computer writes the result, not the workspace, on any filesystem that lets
 it do so safely (see below for one that does not). The workspace only hands

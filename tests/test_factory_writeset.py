@@ -239,6 +239,30 @@ class ReadExportTests(unittest.TestCase):
         finally:
             tracemalloc.stop()
 
+    def test_a_mode_an_old_git_wrote_is_read_as_git_reads_it(self):
+        files = {"a": ("100664", b"a\n"), "b": ("100775", b"b\n")}
+        repository = Repository(files)
+        data = repository.export([("a", b"2\n"), ("b", None)])
+        writeset = read(data, repository.base)[0]
+        modes = [old[0] for old, _, _ in writeset.entries.values()]
+        self.assertEqual(modes, ["100644", "100755"])
+        # Written as Git writes it now, the same content is no change.
+        self.refused(repository.export([("a", b"a\n")]), repository.base)
+
+    def test_trees_are_no_more_than_a_result_can_need(self):
+        repository = Repository(FILES)
+        data = repository.export([("app.py", b"value = 2\n")])
+        trees = sum(kind == "tree" for kind, _ in repository.objects)
+        commits = 1
+        with unittest.mock.patch.object(
+            writesets.factory_result, "FOLDER_LIMIT", trees + commits - 2
+        ):
+            read(data, repository.base)
+        with unittest.mock.patch.object(
+            writesets.factory_result, "FOLDER_LIMIT", trees + commits - 3
+        ):
+            self.refused(data, repository.base)
+
     def test_malformed_results_are_refused(self):
         repository = Repository(FILES)
         good = [("app.py", b"value = 2\n")]

@@ -3361,8 +3361,10 @@ sandboxes or on your checkout, may also use 2 GiB of memory and as long
 as its step allows.  One that needs more fails, and the run says which
 it was.
 
-Reading back and applying the largest results takes a few minutes and up
-to about 650 MiB of the workspace's memory.
+Reading back and applying the largest results takes a few minutes, up to
+about 650 MiB of the workspace's memory and 400 MiB of your computer's.
+While Factory runs, your computer also keeps the new content of each
+result you can still apply, up to 128 MiB for one.
 
 Your computer writes the result, not the workspace, on any filesystem
 that lets it do so safely (see below for one that does not).  The
@@ -9355,20 +9357,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7239
 Node: Commands13416
-Node: Options320785
-Node: Lifecycle and persistence430942
-Node: Distribution images434623
-Node: Sessions and recovery440282
-Node: Devices and host permissions447952
-Node: Resource reports450309
-Node: Configuration and environment453289
-Node: Files474480
-Node: Exit status485478
-Node: Examples486886
-Node: Troubleshooting489054
-Node: Installation and manuals504717
-Node: Authors and license515508
-Node: See also516115
+Node: Options320933
+Node: Lifecycle and persistence431090
+Node: Distribution images434771
+Node: Sessions and recovery440430
+Node: Devices and host permissions448100
+Node: Resource reports450457
+Node: Configuration and environment453437
+Node: Files474628
+Node: Exit status485626
+Node: Examples487034
+Node: Troubleshooting489202
+Node: Installation and manuals504865
+Node: Authors and license515656
+Node: See also516263
 
 End Tag Table
 

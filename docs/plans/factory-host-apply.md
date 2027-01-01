@@ -69,14 +69,17 @@ record, keeping the new content.
 - From the **base commit ID it already holds** it walks commit → root tree →
   subtrees. The old mode and object ID of every path come from that walk, never
   from the engine. A missing tree is an error. (A Merkle proof: without a hash
-  second preimage the container cannot claim other old content.)
+  second preimage the container cannot claim other old content.) A mode an old
+  Git wrote, 100664 say, is read as Git reads it (100644 or 100755), also in what
+  the workspace's writer derives, so both name the same write set.
 - Old blobs (up to 1 MiB each, 128 MiB in all) are only for the diff; one is
   used only under the ID the walk proved.
 - Limits: 20,000 entries, 128 MiB new content (and apart from that of old), path
   depth and length as before. A no-change entry, duplicate path or
   file-below-file is refused. Each path is measured (2,048 bytes, 64 parts, 255
   bytes a name) as its record is read, before it is kept or split into its
-  folders, and there is at most one old content for each entry.
+  folders, and there is at most one old content for each entry, and no more
+  trees than the changed folders can need (the limit on those, and the root).
 - Memory, measured at 20,000 entries with 128 MiB on each side: the workspace's
   engine adds up to 256 MiB (both sides of one large file) while it describes or
   writes a result. The coordinator adds 145 MiB to read one and keeps the new

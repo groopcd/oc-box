@@ -76,6 +76,14 @@ def unsafe_path(path):
     )
 
 
+def canonical_mode(mode):
+    """A tree's mode as Git reads it: old releases of Git recorded files as
+    100664, say, which is 100644 in the index and on checkout."""
+    if mode.startswith("100"):
+        return "100755" if int(mode, 8) & 0o100 else "100644"
+    return mode
+
+
 def link_target(path, data):
     """Path parts an in-tree relative link leads to, or None."""
     if len(data) > 4 * _PATH_BYTES:  # too long in any encoding, so not decoded
@@ -194,7 +202,9 @@ class _Base:
             if entry is None:
                 return None
             if index == len(parts) - 1:
-                return None if entry[0] == _TREE else entry
+                if entry[0] == _TREE:
+                    return None
+                return canonical_mode(entry[0]), entry[1]
             if entry[0] != _TREE:
                 if entry[0] == "160000":
                     gitlinks.add("/".join(parts[: index + 1]))
@@ -253,7 +263,7 @@ def read_export(stream, base):
         if not OBJECT.fullmatch(base) or _header(stream) != _EXPORT:
             raise ResultError("shape")
         algorithm = "sha1" if len(base) == 40 else "sha256"
-        objects, trees, shown, blobs = {}, 0, 0, 0
+        objects, trees, shown, blobs, others = {}, 0, 0, 0, 0
         items, crlf, total = [], set(), 0
         while (head := _header(stream)) != ["end"]:
             if head[0] == "object":
@@ -261,8 +271,10 @@ def read_export(stream, base):
                 if kind not in ("commit", "tree", "blob"):
                     raise ResultError("object")
                 blob = kind == "blob"
-                blobs += blob
-                if blobs > MAX_ENTRIES:  # one old content for each entry
+                blobs, others = blobs + blob, others + (not blob)
+                # One old content for each entry; the commit, the root tree and
+                # a tree for each changed folder.
+                if blobs > MAX_ENTRIES or others > factory_result.FOLDER_LIMIT + 2:
                     raise ResultError("object")
                 room = MAX_CONTENT - shown if blob else OBJECT_LIMIT - trees
                 content = _content(stream, size, room)

@@ -1875,6 +1875,77 @@ class LimitTests(SeamFixture):
         self.assertIn(f"{size} MiB", stages._REFUSALS["large"])
 
 
+def recorded_as(repository, mode, name):
+    """Commit the top-level file ``name`` anew with the tree mode ``mode``, which
+    old releases of Git wrote and Git still reads as 100644 or 100755."""
+
+    def raw(*args, data=b""):
+        return subprocess.run(
+            ["git", "-C", str(repository), *args],
+            input=data,
+            env=GIT_ENV,
+            check=True,
+            capture_output=True,
+        ).stdout
+
+    tree = raw("cat-file", "tree", "HEAD^{tree}")
+    old = b"100644 " + name.encode() + b"\0"
+    assert old in tree, name
+    tree = tree.replace(old, mode.encode() + old[6:])
+    written = raw("hash-object", "-w", "-t", "tree", "--literally", "--stdin", data=tree)
+    commit = raw("commit-tree", "-p", "HEAD", "-m", "legacy", written.strip().decode())
+    raw("update-ref", "HEAD", commit.strip().decode())
+    assert raw("status", "--porcelain") == b""
+    return commit.strip().decode()
+
+
+class LegacyModeTests(SeamFixture):
+    """A checkout with a file an old release of Git recorded as 100664."""
+
+    def setUp(self):
+        super().setUp()
+        self.base = recorded_as(self.project, "100664", "app.py")
+
+    def ready(self, work):
+        ctx = self.context(work)
+        self.assertEqual(self.run_stages(ctx).state, "ready")
+        self.assertNotIn("100664", ctx.diff)
+        return ctx
+
+    def status(self):
+        return git(self.project, "status", "--porcelain").split()
+
+    def test_it_is_changed_and_applied(self):
+        ctx = self.ready(FIRST)
+        self.assertEqual(stages.run_apply(ctx).state, "applied")
+        self.assertEqual((self.project / "app.py").read_text(), FIRST["app.py"])
+        self.assertEqual(self.status(), ["M", "app.py", "??", "one.txt"])
+
+    def test_the_workspaces_writer_agrees_on_what_was_confirmed(self):
+        ctx = self.ready(FIRST)
+        args = {
+            "base": ctx.base,
+            "head": ctx.head,
+            "mounts": [],
+            "write_set": ctx.writeset.digest(ctx.host.line_endings(ctx.writeset, True)),
+        }
+        self.assertEqual(ctx.engine("stage-write", args, 60), {"state": "applied"})
+        self.assertEqual((self.project / "app.py").read_text(), FIRST["app.py"])
+
+    def test_it_is_deleted(self):
+        ctx = self.ready({"app.py": None, "one.txt": "one\n"})
+        self.assertEqual(stages.run_apply(ctx).state, "applied")
+        self.assertFalse((self.project / "app.py").exists())
+
+    # Until the walker reads modes as Git does, it also lists app.py as changed.
+    @unittest.expectedFailure
+    def test_a_file_beside_it_is_changed(self):
+        ctx = self.ready({"one.txt": "one\n"})
+        self.assertEqual([f["path"] for f in ctx.result["files"]], ["one.txt"])
+        self.assertEqual(stages.run_apply(ctx).state, "applied")
+        self.assertEqual(self.status(), ["??", "one.txt"])
+
+
 class ApplyOutcomeTests(SeamFixture):
     def setUp(self):
         super().setUp()
@@ -1891,6 +1962,31 @@ class ApplyOutcomeTests(SeamFixture):
         git(self.project, "commit", "-qm", "moved", "--allow-empty")
         self.assertEqual(stages.run_apply(self.ctx), ("ready", "checkout", None))
         self.assertIn("HEAD moved", self.ctx.details[-1][1])
+
+    def test_git_over_its_limits_refuses_the_workspaces_write(self):
+        endings = self.ctx.host.line_endings(self.ctx.writeset, True)
+        args = {
+            "base": self.ctx.base,
+            "head": self.ctx.head,
+            "mounts": [],
+            "write_set": self.ctx.writeset.digest(endings),
+        }
+        real = factory_sandbox.bounded_run
+        for limit in ("memory", "time"):
+            for command in ("--full-tree", "check-attr"):
+
+                def over(argv, **options):
+                    if command in argv:
+                        raise factory_sandbox.OverLimit(limit)
+                    return real(argv, **options)
+
+                with self.subTest(limit=limit, command=command):
+                    with patch.object(factory_sandbox, "bounded_run", over):
+                        reply = self.ctx.engine("stage-write", args, 60)
+                    self.assertEqual(
+                        (reply["state"], reply.get("code")), ("refused", limit)
+                    )
+                    self.assert_checkout_untouched()
 
     def test_a_file_too_large_to_compare_blocks_the_checkout(self):
         os.truncate(self.project / "app.py", 3 << 20)

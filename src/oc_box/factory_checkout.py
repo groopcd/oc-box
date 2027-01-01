@@ -115,6 +115,8 @@ REASONS = {
     "large": "A file to be changed is over 256 MiB in your checkout, too large to "
     "compare.",
     "busy": "Another apply is running on this checkout.",
+    "memory": "Git needed more memory on the checkout than Factory allows it.",
+    "time": "Git took longer on the checkout than Factory allows it.",
     "interrupted": "An earlier apply did not finish. Recover it first.",
     "failed": "The changes could not be written. The checkout was left as it was.",
     "kept": "Files changed during apply were kept. Compare them with HEAD.",

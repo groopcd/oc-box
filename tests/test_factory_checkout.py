@@ -1,12 +1,13 @@
+import base64
 import contextlib
 import errno
 import fcntl
-import resource
 import functools
 import hashlib
 import io
 import json
 import os
+import resource
 import shutil
 import signal
 import stat
@@ -732,12 +733,14 @@ class ApplyTests(CheckoutFixture):
             self.assertEqual(ignored(), set(paths))
             self.assertEqual(len(asked), 2)
 
-    def test_git_over_its_memory_on_the_checkout_is_named(self):
+    def test_a_large_file_of_the_users_own_is_refused_without_asking_git(self):
+        # Git would load the whole file to say how its lines end, and could run
+        # out of memory: the host reads it itself, in pieces.
         payload = self.payload(("app.py", b"value = 2\n"))
-        # Git loads the whole file to see how its lines end.
         self.write("app.py", b"a line of the user's own\r\n" * (3 << 20))
-        with unittest.mock.patch.object(factory_sandbox, "MEMORY_LIMIT", 48 << 20):
-            self.assert_refused("memory", payload)
+        with unittest.mock.patch.object(factory_sandbox, "bounded_run") as asked:
+            self.assert_refused("dirty", payload)
+        asked.assert_not_called()
 
     def test_a_second_apply_on_the_same_checkout_is_busy(self):
         payload = self.payload(("app.py", b"value = 2\n"))
