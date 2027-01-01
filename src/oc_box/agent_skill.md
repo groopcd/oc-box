@@ -51,8 +51,8 @@ conversations, except on OpenCode 2.x in a git project, where those in the
 repository's other folders, such as worktrees and subfolders, are copied too.
 
 Conversations from any other folder are never copied; plain `purge` lists them
-(and any the other OpenCode major left without ever copying them) and deletes
-nothing.
+(and any in the other OpenCode major's database without a complete, current host
+copy) and deletes nothing.
 `oc-box backup` keeps them all; other-folder ones can also be exported with
 `opencode session export ID > FILE` in `oc-box terminal` while the workspace is open
 (1.x: `opencode export`, while it is closed).

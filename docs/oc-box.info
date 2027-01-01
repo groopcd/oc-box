@@ -4247,14 +4247,15 @@ deletes nothing and names the remedy when:
 Sync covers the project folder and, on 2.x, its git repository.  After
 the final sync, plain purge also looks in the workspace for main
 conversations sync did not cover: from any other folder, or left in the
-database of the other OpenCode major after a version change and never
-copied while that major was in use.  If it finds some, or cannot look,
-it deletes nothing and lists them.  ‘oc-box backup’ keeps all of them.
-Those from other folders can also be saved as files in ‘oc-box
-terminal’: with the workspace open, run ‘opencode session export ID >
-FILE’; on 1.x, with the workspace closed, run ‘opencode export ID >
-FILE’.  Export cannot see the other major's database.  Then purge with
-‘--discard-unsynced’.  Empty conversations and subagents' do not count.
+database of the other OpenCode major after a version change unless a
+complete host copy made while that major was in use still holds all of
+it.  If it finds some, or cannot look, it deletes nothing and lists
+them.  ‘oc-box backup’ keeps all of them.  Those from other folders can
+also be saved as files in ‘oc-box terminal’: with the workspace open,
+run ‘opencode session export ID > FILE’; on 1.x, with the workspace
+closed, run ‘opencode export ID > FILE’.  Export cannot see the other
+major's database.  Then purge with ‘--discard-unsynced’.  Empty
+conversations and subagents' do not count.
 
 A workspace whose first setup never created a container holds no
 conversations and is removed without the option.  So is an unfinished
@@ -9280,20 +9281,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7239
 Node: Commands13416
-Node: Options315837
-Node: Lifecycle and persistence426143
-Node: Distribution images429824
-Node: Sessions and recovery435483
-Node: Devices and host permissions443153
-Node: Resource reports445510
-Node: Configuration and environment448490
-Node: Files469681
-Node: Exit status480679
-Node: Examples482087
-Node: Troubleshooting484255
-Node: Installation and manuals499918
-Node: Authors and license510709
-Node: See also511316
+Node: Options315876
+Node: Lifecycle and persistence426182
+Node: Distribution images429863
+Node: Sessions and recovery435522
+Node: Devices and host permissions443192
+Node: Resource reports445549
+Node: Configuration and environment448529
+Node: Files469720
+Node: Exit status480718
+Node: Examples482126
+Node: Troubleshooting484294
+Node: Installation and manuals499957
+Node: Authors and license510748
+Node: See also511355
 
 End Tag Table
 
