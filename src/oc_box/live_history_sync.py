@@ -3259,12 +3259,20 @@ def probe_activity_worker(
         caught = exc
         raise
     finally:
+        # This helper only reads OpenCode's activity, so its failed cleanup is
+        # marked apart from cleanup that may leave a history writer behind.
         try:
             worker.close()
         except LiveWorkerError:
             if caught is not None:
                 caught.history_source_cleanup_failed = True
+                caught.history_wait_helper_unconfirmed = True
             else:
                 cleanup_err = box.BoxError("OpenCode 2.x history wait cleanup failed.")
                 cleanup_err.history_source_cleanup_failed = True
+                cleanup_err.history_wait_helper_unconfirmed = True
                 raise cleanup_err from None
+        except BaseException as interrupted:
+            if getattr(interrupted, "history_source_cleanup_failed", False):
+                interrupted.history_wait_helper_unconfirmed = True
+            raise

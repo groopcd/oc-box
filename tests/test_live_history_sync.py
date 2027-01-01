@@ -2861,6 +2861,67 @@ class ProbeActivityWorkerTests(unittest.TestCase):
         )
         self.assertFalse(raised.exception.history_retryable)
 
+    def test_a_wait_helper_killed_underneath_the_wait_is_marked_as_such(self):
+        # Stopping the workspace kills the helper while it waits.
+        made = []
+
+        def make():
+            made.append(self._factory()())
+            return made[0]
+
+        self.srv.active = {"ses_busy": {"type": "running"}}
+        self.srv.activity_hook = lambda _n: made[0]._child.kill()
+        with self.assertRaises(box.BoxError) as raised:
+            lhs.probe_activity_worker(
+                box,
+                self.data,
+                self.srv.endpoint,
+                timeout=5.0,
+                interval=0.02,
+                worker_factory=make,
+            )
+        self.assertTrue(raised.exception.history_source_cleanup_failed)
+        self.assertTrue(raised.exception.history_wait_helper_unconfirmed)
+
+    def test_every_unclosed_wait_helper_is_marked_and_other_failures_are_not(self):
+        quiet = {"active": {"data": {}}, "jobs": {"data": []}}
+
+        def unclosed():
+            raise lhs.LiveWorkerError("cleanup", history_source_cleanup_failed=True)
+
+        def interrupted_close():
+            error = KeyboardInterrupt()
+            error.history_source_cleanup_failed = True
+            raise error
+
+        for name, activity, close, expected in (
+            ("after-a-quiet-wait", quiet, unclosed, box.BoxError),
+            ("during-an-interrupt", KeyboardInterrupt(), unclosed, KeyboardInterrupt),
+            ("interrupted-close", quiet, interrupted_close, KeyboardInterrupt),
+            ("closed", KeyboardInterrupt(), lambda: None, KeyboardInterrupt),
+        ):
+            worker = SimpleNamespace(
+                start=lambda: None,
+                activity=MagicMock(
+                    side_effect=[activity, activity]
+                    if isinstance(activity, dict)
+                    else activity
+                ),
+                close=close,
+            )
+            with self.subTest(name), self.assertRaises(expected) as raised:
+                lhs.probe_activity_worker(
+                    box,
+                    self.data,
+                    self.srv.endpoint,
+                    interval=0.02,
+                    worker_factory=lambda: worker,
+                )
+            self.assertEqual(
+                getattr(raised.exception, "history_wait_helper_unconfirmed", False),
+                name != "closed",
+            )
+
 
 class LauncherWiringTests(unittest.TestCase):
     def setUp(self):

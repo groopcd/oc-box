@@ -1024,6 +1024,16 @@ preflight and replacement are not an atomic transaction with unrelated host clie
 An active oc-box launcher holds a workspace lock, so exit it before ordinary `sync`.
 Use this after an OpenCode crash, missed exit-time sync, or host restart.
 Sync failure preserves container data; retry after resolving the error.
+
+At exit, an OpenCode 2.x window first waits for OpenCode to settle, using a
+read-only helper. When oc-box cannot confirm that this helper closed cleanly,
+for example after `oc-box stop` from another terminal, Ctrl-C on a slow host or
+a very slow exit, the window may say `History not synced: oc-box could not
+confirm that the read-only helper waiting for OpenCode closed cleanly.` The sync
+at exit did not run, so it wrote nothing to the host: run `oc-box sync`. Background history sync may have copied some messages earlier. `History
+sync cleanup could not be verified` is different: other cleanup is in doubt, so
+inspect the workspace on the host before retrying.
+
 For a quiet native 2.3.0 source, manual sync can reuse one private, unregistered
 source runtime for the pass instead of starting one for every export. Read-only
 preflight excludes durable jobs of every status, schedules, queued input and
