@@ -4287,6 +4287,12 @@ deletes nothing and names the remedy when:
      that is not mounted): put it back first;
    • the container is missing and the directory now belongs to another
      workspace: it cannot be recreated;
+   • a ‘--runtime-slots’ workspace is recorded as never having finished
+     its setup, but its private home volume holds OpenCode data or
+     cannot be checked.  To keep the history, run ‘oc-box start’, which
+     finishes the setup and copies it to the host on exit, then remove
+     the workspace with ‘purge --discard-guarded’, because plain purge
+     does not support that layout;
    • the final sync fails.
 
 Sync covers the project folder and, on 2.x, its git repository.  After
@@ -9335,20 +9341,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7239
 Node: Commands13416
-Node: Options319148
-Node: Lifecycle and persistence429730
-Node: Distribution images433411
-Node: Sessions and recovery439070
-Node: Devices and host permissions446740
-Node: Resource reports449097
-Node: Configuration and environment452077
-Node: Files473268
-Node: Exit status484266
-Node: Examples485674
-Node: Troubleshooting487842
-Node: Installation and manuals503288
-Node: Authors and license514079
-Node: See also514686
+Node: Options319550
+Node: Lifecycle and persistence430132
+Node: Distribution images433813
+Node: Sessions and recovery439472
+Node: Devices and host permissions447142
+Node: Resource reports449499
+Node: Configuration and environment452479
+Node: Files473670
+Node: Exit status484668
+Node: Examples486076
+Node: Troubleshooting488244
+Node: Installation and manuals503690
+Node: Authors and license514481
+Node: See also515088
 
 End Tag Table
 

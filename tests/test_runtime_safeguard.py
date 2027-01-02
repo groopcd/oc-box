@@ -2808,6 +2808,7 @@ class RuntimeSafeguardTests(unittest.TestCase):
         slot_name = ws_data["slot_volume"]
         self.assertTrue((proj / box.MARKER).is_file())
         self.assertIsNone(native_runtime_guard.load(ws_path))
+        (self.root / ws_data["home_volume"]).mkdir()
 
         podman_calls = []
 
@@ -2900,6 +2901,74 @@ class RuntimeSafeguardTests(unittest.TestCase):
         ):
             box.main(["purge", "--project", str(self.project), "-y"])
         rm_mock.assert_not_called()
+
+    def test_unfinished_slot_purge_needs_a_home_without_opencode_data(self):
+        def database(home):
+            (home / ".local/share/opencode").mkdir(parents=True)
+            (home / ".local/share/opencode/opencode.db").write_bytes(b"data")
+
+        def linked(home):
+            home.mkdir()
+            (home / ".local").symlink_to("/nowhere-on-the-host")
+
+        def image_files(home):
+            (home / ".local").mkdir(parents=True)
+            (home / ".profile").write_text("")
+
+        cases = (
+            ("database", database, [], False),
+            ("database-discarded", database, ["--discard-unsynced"], True),
+            ("link", linked, [], False),
+            ("not-on-this-host", lambda home: None, [], False),
+            ("image-files", image_files, [], True),
+            ("no-volume", None, [], True),
+        )
+        for name, prepare, options, removed in cases:
+            with self.subTest(name):
+                project = self.root / name
+                project.mkdir()
+                with patch.object(box, "state_root", return_value=self.root):
+                    path, data = box.create_workspace(
+                        project,
+                        "tumbleweed",
+                        extra=lambda ident: {
+                            "slot_volume": guard.runtime_slot.slot_volume_name(ident),
+                            "opencode_version": OLD,
+                            "ready": False,
+                        },
+                    )
+                home = self.root / (name + "-volume")
+                if prepare:
+                    prepare(home)
+
+                def engine(*args, **kwargs):
+                    stdout, code = "", 0
+                    if args[:2] == ("volume", "exists"):
+                        code = 0 if prepare and args[2] == data["home_volume"] else 1
+                    elif args[:2] == ("volume", "inspect"):
+                        stdout = json.dumps([{"Mountpoint": str(home)}])
+                    return SimpleNamespace(returncode=code, stdout=stdout)
+
+                refusal = ""
+                with (
+                    patch.object(box, "check_backend"),
+                    patch.object(box, "state_root", return_value=self.root),
+                    patch.object(box, "podman", side_effect=engine),
+                    patch.object(box, "inspect_owned", return_value=None),
+                    patch.object(box, "remove_resources") as remove,
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    try:
+                        box.main(["purge", "--project", str(project), "-y", *options])
+                    except box.BoxError as exc:
+                        refusal = str(exc)
+                self.assertEqual(remove.called, removed, refusal)
+                self.assertEqual(path.exists(), not removed)
+                if not removed:
+                    self.assertIn("nothing was deleted", refusal)
+                    self.assertIn("oc-box start --workspace " + data["id"], refusal)
+                    self.assertIn("--discard-unsynced", refusal)
+                    self.assertIn("--discard-guarded", refusal)
 
     def test_retry_without_runtime_slots_validates_options_release_and_engine_before_create_container(
         self,

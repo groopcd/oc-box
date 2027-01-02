@@ -3864,6 +3864,11 @@ and names the remedy when:
   mounted): put it back first;
 * the container is missing and the directory now belongs to another workspace:
   it cannot be recreated;
+* a `--runtime-slots` workspace is recorded as never having finished its setup,
+  but its private home volume holds OpenCode data or cannot be checked. To keep
+  the history, run `oc-box start`, which finishes the setup and copies it to the
+  host on exit, then remove the workspace with `purge --discard-guarded`, because
+  plain purge does not support that layout;
 * the final sync fails.
 
 Sync covers the project folder and, on 2.x, its git repository. After the final

@@ -58,8 +58,11 @@ Conversations from any other folder are never copied; plain `purge` lists them
 It likewise refuses when it cannot copy the history first:
 the container or project folder is missing, the folder is no longer recognised
 as the workspace's, host OpenCode is missing or a different major version, or
-the final sync fails. Have the user follow the remedy it
-prints (usually `oc-box sync`, or `oc-box repair` and then `sync`).
+the final sync fails. It also refuses for a `--runtime-slots` workspace whose
+setup is recorded as unfinished but that holds OpenCode data. Have the user
+follow the remedy it prints (usually `oc-box sync`, or `oc-box repair` and then
+`sync`; for the unfinished setup `oc-box start`, exit, then
+`purge --discard-guarded`).
 `oc-box purge --discard-unsynced` removes the workspace anyway and permanently
 loses what is not on the host: suggest it only after saying so, and only if the
 user does not need those conversations.
