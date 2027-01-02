@@ -678,6 +678,124 @@ class FailureNoteTests(unittest.TestCase):
         self.assertNotIn("diagnostics", second)
 
 
+# 1,950 bytes of é in names of at most 255 bytes: about three times that in a line.
+LONG = "/".join(["é" * 127] * 7 + ["é" * 86])
+
+
+class LineTests(unittest.TestCase):
+    """What the engine says fits one protocol line, however long once escaped."""
+
+    def setUp(self):
+        self.sink = io.BytesIO()
+        self.engine = factory_engine.Engine(self.sink)
+
+    def sent(self):
+        lines = self.sink.getvalue().splitlines(keepends=True)
+        for line in lines:
+            self.assertLessEqual(len(line), factory_engine.LINE_LIMIT)
+        return [json.loads(line) for line in lines]
+
+    def test_long_changed_paths_are_listed_as_far_as_they_fit(self):
+        changes = [
+            {"path": f"{number:03}/{LONG}", "added": 1, "removed": 0}
+            for number in range(200)
+        ]
+        agent = SimpleNamespace(
+            changes=lambda: changes,
+            stop=lambda: None,
+            cleanup=lambda keep_result: None,
+            spend=lambda: {"agent": {}},
+        )
+        self.engine.members["t1"] = factory_engine.Member("t1", agent)
+        operations = (self.engine.op_changes, self.engine.op_finish)
+        for number, operation in enumerate(operations, 1):
+            self.engine._run(number, operation, {"agent": "t1"})
+        replies = self.sent()
+        self.assertEqual(len(replies), 2)
+        for reply in replies:
+            self.assertTrue(reply["ok"], reply)
+            listed = reply["data"]["changes"]
+            self.assertEqual(reply["data"]["total"], 200)
+            self.assertEqual(listed, changes[: len(listed)])
+            self.assertGreaterEqual(len(listed), protocol.CHANGES)
+
+    def test_long_transcript_entries_take_as_many_events_as_they_need(self):
+        page = [
+            {
+                "id": f"msg_{number:02}",
+                "type": "assistant",
+                "time": {"completed": 1},
+                "content": [{"type": "text", "text": f"{number:02}" + "é" * 8190}],
+            }
+            for number in reversed(range(50))
+        ]
+        self.engine._report(factory_engine.Member("t1", None), page)
+        entries = [entry for event in self.sent() for entry in event["entries"]]
+        self.assertEqual(
+            [entry["text"][:2] for entry in entries],
+            [f"{number:02}" for number in range(50)],
+        )
+
+    def test_a_long_final_reply_still_ends_the_turn_with_its_end(self):
+        text = "é" * 200_000 + "END"
+        page = [
+            {"id": "msg_2", "type": "idle", "outcome": "succeeded"},
+            {
+                "id": "msg_1",
+                "type": "assistant",
+                "time": {"completed": 1},
+                "content": [{"type": "text", "text": text}],
+            },
+        ]
+        agent = SimpleNamespace(take_spent=lambda: "", clone="/box/clone")
+        member = factory_engine.Member("t1", agent)
+        member.session, member.prompts = "ses_1", ["msg_0"]
+        member.seen.add("msg_0")
+
+        def api(member, method, path, body=None):
+            return {"data": page if "/message" in path else []}
+
+        with patch.object(self.engine, "_api", api):
+            self.engine._poll(member)  # an end counts once it is seen quiet twice
+            self.engine._poll(member)
+        (idle,) = [event for event in self.sent() if event["event"] == "idle"]
+        self.assertTrue(idle["reply"].endswith("éEND"))
+        self.assertTrue(text.endswith(idle["reply"]))
+        self.assertGreater(len(idle["reply"]), 100_000)
+
+    def test_a_commit_with_long_names_and_links_is_still_told(self):
+        with tempfile.TemporaryDirectory() as folder:
+            env = {"PATH": "/usr/bin:/bin", "HOME": folder}
+            env |= {f"GIT_{who}_NAME": "U" for who in ("AUTHOR", "COMMITTER")}
+            env |= {f"GIT_{who}_EMAIL": "u@x" for who in ("AUTHOR", "COMMITTER")}
+
+            def git(*args, said=None):
+                return subprocess.run(
+                    ["git", "-C", folder, *args],
+                    env=env,
+                    input=said,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
+
+            git("init", "-q")
+            blob = git("hash-object", "-w", "--stdin", said="x")
+            target = git("hash-object", "-w", "--stdin", said="é" * 800)
+            name = "é" * 100
+            entries = [f"100644 blob {blob}\tpackage.json"]
+            entries += [f"100644 blob {blob}\tf{n:04}-{name}" for n in range(1799)]
+            entries += [f"120000 blob {target}\tl{n:03}-{name}" for n in range(200)]
+            tree = git("mktree", said="\n".join(entries) + "\n")
+            commit = git("commit-tree", "-m", "base", tree)
+            self.engine.project = os.path.realpath(folder)
+            self.engine._run(1, self.engine.op_base, {"base": commit})
+        (reply,) = self.sent()
+        self.assertTrue(reply["ok"], reply)
+        self.assertIn("package.json", reply["data"]["files"])  # what the rules seek
+        self.assertIsNone(reply["data"]["links"])  # more than can be told
+
+
 class BaseTests(unittest.TestCase):
     def test_a_commit_is_told_with_its_symbolic_links(self):
         with tempfile.TemporaryDirectory() as folder:

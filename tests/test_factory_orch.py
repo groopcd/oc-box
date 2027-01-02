@@ -2463,9 +2463,9 @@ class AskFirstTests(OrchestratorCase):
         answered_over_ssh(self, run_id, first, "Use sums.")
         self.answer(run_id, second, message="Dos.")
         self.in_state(run_id, "ready")
-        log = self.call(
-            "orch_transcript", run_id=run_id, agent_id="planner", offset=0
-        )["entries"]
+        log = self.call("orch_transcript", run_id=run_id, agent_id="planner", offset=0)[
+            "entries"
+        ]
         logged = [entry["text"] for entry in log if entry["kind"] == "status"]
         self.assertIn("The SSH view answered a question. Use sums.", logged)
         self.assertIn("You answered a question. Dos.", logged)
@@ -3246,9 +3246,17 @@ class ScreenshotTests(OrchestratorCase):
         self.assertEqual(base64.b64decode(reply["data"]), self.PNG)
         self.assertIsNone(reply["next"])
         for changes in ({"number": 2}, {"check": "Over"}, {"offset": 10**6}):
-            self.refused("not-found", "orch_shot", **{
-                "run_id": run_id, "check": "Unit", "number": 0, "offset": 0, **changes
-            })
+            self.refused(
+                "not-found",
+                "orch_shot",
+                **{
+                    "run_id": run_id,
+                    "check": "Unit",
+                    "number": 0,
+                    "offset": 0,
+                    **changes,
+                },
+            )
         self.call("orch_discard", run_id=run_id)
         with self.assertRaises(factory_client.FactoryError):
             self.shot(run_id)
@@ -4258,6 +4266,43 @@ class SafetyTests(OrchestratorCase):
         self.assertIn("8 earlier messages are not listed", said[0])
         self.assertEqual(said[1], "Message to t1: Note 8.")
 
+    def test_no_message_is_cut_however_its_characters_are_written_out(self):
+        # U+00A0 grows most: two bytes become twelve, "\u27e6U+00A0\u27e7".
+        def padded(size, tail="TAIL"):
+            return "\u00a0" * ((size - len(tail)) // 2) + tail
+
+        run_id = self.building()
+        message = padded(protocol.MESSAGE_BYTES)
+        self.call("orch_message", run_id=run_id, agent_id="t1", text=message)
+        self.ask("per_1", ["rm -rf build"])
+        reply = padded(protocol.ANSWER_BYTES, "END")
+        self.refuse(run_id, self.question(run_id), reply)
+        self.finish_builders(run_id)
+        self.in_state(run_id, "ready")
+        run = self.call("orch_run", run_id=run_id, messages=True)["run"]
+        said = run["result"]["said"]
+        self.assertFalse(run["truncated"])
+        for entry, sent in zip(said, (message, reply), strict=True):
+            self.assertTrue(entry.endswith(sent.lstrip("\u00a0")), entry[-20:])
+            self.assertEqual(entry.count("U+00A0"), sent.count("\u00a0"))
+
+    def test_long_messages_are_listed_whole_or_counted(self):
+        run_id = self.building()
+        sent = 20
+        for number in range(sent):
+            text = f"{number:02} " + "\u00a0" * 996 + "TAIL"
+            self.call("orch_message", run_id=run_id, agent_id="t1", text=text)
+        self.finish_builders(run_id)
+        self.in_state(run_id, "ready")
+        run = self.call("orch_run", run_id=run_id, messages=True)["run"]
+        note, *listed = run["result"]["said"]
+        self.assertFalse(run["truncated"])
+        self.assertTrue(all(entry.endswith("TAIL") for entry in listed))
+        self.assertIn(f"{sent - len(listed)} earlier messages are not listed", note)
+        self.assertTrue(listed[-1].startswith(f"Message to t1: {sent - 1} "))
+        self.assertLess(len(listed), sent)
+        self.assertGreater(len(listed), 3)
+
     def test_what_was_said_never_makes_a_reply_too_large_to_send(self):
         run_id = self.building()
         self.finish_builders(run_id)
@@ -4268,6 +4313,46 @@ class SafetyTests(OrchestratorCase):
         size = len(json.dumps(fitted, ensure_ascii=False).encode())
         self.assertLess(size, protocol.LARGE_REPLY_LIMIT)
         self.assertTrue(fitted["truncated"])  # so the screens refuse to apply
+
+    def test_what_is_dropped_so_that_a_reply_fits_is_counted_oldest_first(self):
+        run_id = self.building()
+        self.finish_builders(run_id)
+        self.in_state(run_id, "ready")
+        run = self.call("orch_run", run_id=run_id, messages=True)["run"]
+        sent = [f"Message to t1: {n:02} " + "x" * 16_000 for n in range(40)]
+        for already in (0, 8):
+            with self.subTest(already=already):
+                run["result"]["said"] = [
+                    *factory_orch._left_out(SimpleNamespace(untold=already)),
+                    *sent,
+                ]
+                note, *listed = protocol.fit_run(run)["result"]["said"]
+                self.assertLess(len(listed), len(sent))
+                self.assertEqual(listed, sent[-len(listed) :])
+                gone = already + len(sent) - len(listed)
+                self.assertTrue(
+                    note.startswith(f"{gone} earlier messages are not listed"), note
+                )
+
+    def test_show_says_when_detail_is_left_out(self):
+        run = collections.defaultdict(
+            lambda: None,
+            id="F-" + "0" * 16,
+            state="ready",
+            warnings=[],
+            agents=[],
+            requests=[],
+            notes=[],
+            stages=[],
+        )
+        for cut in (False, True):
+            with self.subTest(cut=cut):
+                run["truncated"] = cut
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    factory_cli._print_run(protocol, run)
+                said = "some detail is left out" in output.getvalue()
+                self.assertEqual(said, cut)
 
     def test_a_run_grant_allows_only_the_configuration_files_it_names(self):
         run_id = self.building()
@@ -5226,6 +5311,67 @@ class FixRoundTests(FixRoundCase):
         self.assertEqual(run["state"], "failed")
         self.assertIn(protocol.RESULT_LIMITS["history"], run["round"]["text"])
 
+    def test_a_round_started_before_the_first_pass_is_over_keeps_its_engine(self):
+        # The run reads ready or failed before the thread that made it is over,
+        # and that thread's last step closes an engine: never the round's.
+        phases = factory_orch.Orchestrator._phases
+        for name, made in (
+            ("ready", {"findings": True}),
+            ("check", {"check": "failed"}),
+        ):
+            with self.subTest(name):
+                release, self.engines.hold = threading.Event(), set()
+
+                def held(orchestrator, run):
+                    phases(orchestrator, run)
+                    release.wait(10)
+
+                with patch.object(factory_orch.Orchestrator, "_phases", held):
+                    run_id = self.done(**made)
+                    run = self.orchestrator.runs[run_id]
+                    first, its_engine = self.orchestrator._drivers[-1], run.link
+                    # A failed run has closed it already.
+                    self.assertEqual(its_engine is not None, name == "ready")
+                    self.engines.hold.add("resolver")
+                    self.fix(run_id)
+                    key = run_id, "resolver"
+                    self.until(lambda: self.engines.agents.get(key, [0, 0, 0])[2])
+                    release.set()
+                    first.join(10)
+                    self.engines.idle("resolver", run=run_id)
+                    self.until(lambda: not run.driving)
+                self.assertEqual(self.viewed(run_id)["round"]["outcome"], "adopted")
+                if its_engine is not None:  # and it is not left open
+                    self.until(lambda: its_engine.closed)
+                self.call("orch_discard", run_id=run_id)
+
+    def test_the_earlier_engine_ending_while_a_round_starts_does_not_fail_it(self):
+        phases = factory_orch.Orchestrator._phases
+        engine = factory_orch.Orchestrator._engine
+        release, self.engines.hold = threading.Event(), set()
+
+        def held(orchestrator, run):
+            phases(orchestrator, run)
+            release.wait(10)
+
+        with patch.object(factory_orch.Orchestrator, "_phases", held):
+            run_id = self.done(findings=True)
+            run = self.orchestrator.runs[run_id]
+            first, earlier = self.orchestrator._drivers[-1], run.link
+            self.assertIsNotNone(earlier)
+
+            def started(orchestrator, *args, **kwargs):
+                made = engine(orchestrator, *args, **kwargs)
+                earlier.on_exit(earlier)  # before the round takes its place
+                return made
+
+            with patch.object(factory_orch.Orchestrator, "_engine", started):
+                self.fix(run_id)
+                self.until(lambda: not run.driving)
+            release.set()
+            first.join(10)
+        self.assertEqual(self.viewed(run_id)["round"]["outcome"], "adopted")
+
     def test_a_failing_check_becomes_appliable_after_one_fix_the_user_starts(self):
         run_id = self.done(check="failed")
         self.assertIn("fix", self.offered(run_id))
@@ -5550,6 +5696,23 @@ class FixCommentTests(FixRoundCase):
 
     def comment(self, line=2, side="new", path="app.py", text="Use the old one."):
         return {"path": path, "side": side, "line": line, "text": text}
+
+    def test_a_fix_instruction_that_could_not_be_listed_whole_is_refused(self):
+        # Shown, U+034F takes six times its bytes, and is no space to strip.
+        message = "\u034f" * 998 + "TAIL"
+        padded = self.comment(text="\u034f" * 248 + "END")
+        run_id = self.done()
+        with self.assertRaisesRegex(
+            factory_client.FactoryError, "written out"
+        ) as refused:
+            self.fix(run_id, message=message, comments=[padded] * 6)
+        self.assertEqual(refused.exception.code, "fix-too-long")
+        self.assertNotIn("round", {k for k, v in self.viewed(run_id).items() if v})
+        # What fits is listed to its end.
+        run = self.fixed_run(run_id, message=message, comments=[padded])
+        asked = run["result"]["asked"][0]
+        self.assertTrue(asked.endswith("END"), asked[-20:])
+        self.assertEqual(asked.count("U+034F"), 998 + 248)
 
     def test_the_fixer_and_reviewers_get_what_was_said_and_picked(self):
         run_id = self.done()
@@ -7478,6 +7641,7 @@ class WindowClosedTests(StoredResultsCase):
         self.shut_down()
         self.assertIn(command, self.status())
         self.assertEqual(listed(), [(run_id, True)])
+
     def test_status_and_refusals_say_why_it_is_still_there(self):
         run_id = self.ready()
         state_root = self.root / "state"

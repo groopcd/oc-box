@@ -94,7 +94,6 @@ REVISIONS = 5  # of a plan, at the user's comments
 DROPPED = 16  # commands of the planner's checks that revisions removed
 QUESTIONS = 4  # the planner may ask before its plan, shown as pending requests
 MESSAGES = 32  # to builders, the newest listed with a result
-TOLD_BYTES = 2200  # of one as listed: small enough that all of them fit a reply
 ARGS = 16
 PREPARE_COMMANDS = 4
 PENDING_REQUESTS = 4  # shown at once; more wait their turn
@@ -115,6 +114,11 @@ TRANSCRIPT_ENTRIES = 500
 GOAL_BYTES = 4000
 ANSWER_BYTES = 1000
 MESSAGE_BYTES = 2000
+# ``visible`` makes at most this many bytes of one that a request may hold: two,
+# such as U+00A0, become twelve.
+SHOWN_GROWTH = 6
+TOLD_BYTES = SHOWN_GROWTH * MESSAGE_BYTES + 100  # of one listed, which is whole
+TOLD_TOTAL = 70_000  # of all listed messages, so that they fit a reply
 NOTE_BYTES = 500
 TITLE_BYTES = 80
 SUMMARY_BYTES = 80  # one line about a run
@@ -309,6 +313,7 @@ RESULT_LIMITS = {
     "unpacked": "The agents' commits hold more than 512 MiB unpacked.",
     "objects": "The agents' commits hold more than 400,000 Git objects.",
     "folders": "The changes touch more than 100,000 folders.",
+    "path": "A changed path is over 256 folders deep or 4,096 bytes long.",
     "history": "The agents' commit history lists more than 400,000 changes.",
     "memory": "Git needed more than 2 GiB of memory on the agents' work.",
     "time": "Reading the agents' work took longer than Factory allows.",
@@ -1839,6 +1844,18 @@ def _size(value):
     return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
 
 
+def left_out_text(count):
+    """The line that stands for ``count`` messages missing from what was said."""
+    many = f"{count} earlier message{'s are' if count > 1 else ' is'}"
+    return f"{many} not listed here; the agents' timelines have them."
+
+
+_LEFT_OUT = re.compile(
+    r"([0-9]+) earlier (?:message is|messages are) not listed here; "
+    r"the agents' timelines have them\."
+)
+
+
 def fit_run(run):
     """A copy of a run view that fits an ``orch_run`` reply.
 
@@ -1889,8 +1906,21 @@ def fit_run(run):
             trim(review["findings"])
     for review in result.get("reviews", []):
         trim(review["findings"])
-    # Last, so that the reply can still be sent: what was said, newest first.
-    trim(result.get("said", []))
+    # Last, so that the reply can still be sent: what was said, oldest first,
+    # added to the count of those already missing.
+    if size > limit and (said := result.get("said")):
+        gone = 0
+        for index, text in enumerate(said):
+            if found := _LEFT_OUT.fullmatch(text):
+                gone = int(found[1])
+                size -= _size(said.pop(index)) + bool(said)
+                break
+        size += _size(left_out_text(len(said) + gone)) + 1
+        while size > limit and said:
+            size -= _size(said.pop(0)) + bool(said)
+            gone += 1
+        if gone:
+            said.insert(0, left_out_text(gone))
     return run
 
 

@@ -1635,7 +1635,11 @@ class Orchestrator:
         except Exception:  # nothing may leave a run looking unfinished
             self._fail(run, "engine")
         finally:
-            self._close_link(run, keep=_holds_results(run))
+            # The run reads ready before this: a round may have started by now,
+            # and holds an engine of its own. It retired this one as it took over.
+            with self.lock:
+                if not run.rounds:
+                    self._close_link(run, keep=_holds_results(run))
 
     def _explain(self, run, error):
         """Show the engine's fixed refusal text with the stage that failed, and
@@ -2146,7 +2150,9 @@ class Orchestrator:
                 },
             )
             with self.lock:
-                run.link = link
+                self._close_link(run, keep=True)  # the first pass's, if still here
+                # That one ending while this one started says nothing of this one.
+                run.link, run.link_lost = link, False
                 if run.cancelled:
                     self._close_link(run, keep=True)
                     raise _Cancelled
@@ -3892,6 +3898,9 @@ class Orchestrator:
             quoted = _quoted_lines(run.diff, comments)
             picked = _picked_findings(run.result, findings)
             instruction = _instruction(message, comments, findings)
+            shown = protocol.visible(instruction, prose=True)
+            if len(shown.encode()) > protocol.INSTRUCTION_BYTES:
+                raise FactoryError("fix-too-long")  # "asked" would cut it
             previous = _fix_material(run, instruction)
             if comments or findings:
                 previous["requested_changes"] = picked
@@ -5431,18 +5440,20 @@ def _via(ssh):
 
 
 def _told(run, text):
-    """Keep what a builder was given in the user's name, to list it with a result."""
+    """Keep what a builder was given in the user's name, to list it with a result.
+    Each is kept whole: where they are too many or too long for one reply, the
+    oldest go and are counted."""
     run.told.append(protocol.clip(text, protocol.TOLD_BYTES, lines=True, prose=True))
-    if len(run.told) > protocol.MESSAGES:
+    while (
+        len(run.told) > protocol.MESSAGES
+        or sum(len(entry.encode()) for entry in run.told) > protocol.TOLD_TOTAL
+    ):
         del run.told[0]
         run.untold += 1
 
 
 def _left_out(run):
-    if not run.untold:
-        return ()
-    many = f"{run.untold} earlier message{'s are' if run.untold > 1 else ' is'}"
-    return (f"{many} not listed here; the agents' timelines have them.",)
+    return (protocol.left_out_text(run.untold),) if run.untold else ()
 
 
 def _users_words(run, messages=False):

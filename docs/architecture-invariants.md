@@ -562,7 +562,14 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     outside a sandbox goes through `bounded_run` or `limit_memory`. Both name a
     refusal. It is the backstop, not the limit: trees of agent commits are walked
     by `differences` in the scripts, never listed by `diff-tree`, `log --raw` or
-    a captured `status`, because Git queues a listing before it prints.
+    a captured `status`, because Git queues a listing before it prints. The walk
+    also bounds each changed path (`WALK_DEPTH`, `WALK_PATH`): what lists a
+    path's folders, in the engine too, costs the square of its depth.
+  - A protocol line holds 1 MiB and escapes all but ASCII, so a count or a
+    length in characters does not bound it: what an engine reply or event takes
+    from paths, messages or output goes through `fitting` or `fitting_end`
+    (`factory_text`). A list of paths for a sandbox script is a frame on its
+    standard input, never an argument, which Linux caps at 128 KiB.
   - A result can hold `MAX_CONTENT` of new content and as much old. The derive
     script writes it to a file entry by entry and the stages read it that way:
     nothing outside the script holds more than one entry, plus the new content
@@ -1027,7 +1034,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   - A `_Stages` context belongs to one pass or round (`run.epoch`): once the run
     moved on it is cancelled and writes nothing, since a stopped round's thread
     can still be in it. `stage-keep` never removes a readable slot, which may be
-    the only copy of the saved head.
+    the only copy of the saved head. A run reads finished before its first
+    pass's thread is over, so that thread never closes an engine once a round has
+    started: the round retires it as it takes over.
   - No round is offered while engine work that runs a check or writes the
     stored results is not known to be over (`run.unconfirmed`), since it goes on
     after the coordinator stops waiting: its reply, or an `end` that answers
@@ -1260,10 +1269,12 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     (`via`; the `/factory` gateway refuses it). The timeline and the result's
     `said` list name the SSH view for it.
   - Whatever reaches an agent in the user's name is listed in `said`: a new such
-    path calls `_told`. Its entries are clipped (`TOLD_BYTES`) and only the
-    newest `MESSAGES` kept, so that they always fit one reply. One with words is also the run's `ssh-answer`
-    warning, on the run and apply screens, and `ssh-answered-v1.json` keeps that
-    fact, not the words, across a restart.
+    path calls `_told`. An entry is never cut: `TOLD_BYTES` holds the longest
+    a request may carry once `visible` has escaped it, and what must be left out,
+    over `MESSAGES` or `TOLD_TOTAL`, goes whole, oldest first, and is counted.
+    A fix instruction that `asked` could not hold whole is refused. One with
+    words is also the run's `ssh-answer` warning, on the run and apply screens,
+    and `ssh-answered-v1.json` keeps that fact, not the words, across a restart.
   - The profile limits this view, not full Studio, and a hand-made tunnel to a
     local launch is not limited: never document it as access control.
   - `--ssh --port N` without `--ssh-host`'s port hints binds N and N+1 or

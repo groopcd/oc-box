@@ -23,6 +23,10 @@ UNPACKED_LIMIT = 4 * MAX_CONTENT
 OBJECT_LIMIT = 20 * MAX_ENTRIES
 FOLDER_LIMIT = 5 * MAX_ENTRIES  # changed folders in one listing
 HISTORY_LIMIT = 20 * MAX_ENTRIES  # files, and folders, listed over all commits
+# Of one changed path. What lists a path's folders costs the square of its depth:
+# far more than apply takes, and little enough to list.
+WALK_DEPTH = 256  # folders
+WALK_PATH = 4096  # bytes
 # So that packing needs no more memory on a computer with many processors.
 PACKING = ("-c", "pack.threads=4", "-c", "pack.windowMemory=256m")
 
@@ -36,6 +40,8 @@ def limits():
         "objects": OBJECT_LIMIT,
         "folders": FOLDER_LIMIT,
         "history": HISTORY_LIMIT,
+        "depth": WALK_DEPTH,
+        "path": WALK_PATH,
     }
 
 
@@ -171,6 +177,15 @@ def read(kind, oid):
     return data
 
 
+def canonical(mode):
+    # A recorded mode as Git reads it (its canon_mode): old histories hold
+    # others, such as 100664, which Git shows and writes as 100644.
+    kind = mode & 0o170000
+    if kind == 0o100000:
+        return "100755" if mode & 0o100 else "100644"
+    return {0o120000: "120000", 0o040000: "040000"}.get(kind, "160000")
+
+
 def entries(tree):
     # {name, a folder's with "/", which gives Git's order: (mode, object)}
     if tree is None:
@@ -179,10 +194,10 @@ def entries(tree):
     while at < len(data):
         space = data.index(b" ", at)
         nul = data.index(b"\0", space)
-        mode = data[at:space]
+        mode = canonical(int(data[at:space], 8))
         at = nul + 1 + size
-        key = data[space + 1 : nul] + (b"/" if mode == b"40000" else b"")
-        found[key] = mode.decode("ascii").zfill(6), data[nul + 1 : at].hex()
+        key = data[space + 1 : nul] + (b"/" if mode == "040000" else b"")
+        found[key] = mode, data[nul + 1 : at].hex()
     return found
 
 
@@ -206,6 +221,9 @@ def differences(old, new, files="files", folders="folders", tally=None):
             within.pop()
             continue
         path, before, after = item
+        # A folder's path ends in a slash, which counts toward its depth.
+        if path.count(b"/") > limits["depth"] or len(path) > limits["path"]:
+            over("path")
         if path.endswith(b"/"):
             tally[1] += 1
             if tally[1] > limits[folders]:

@@ -320,6 +320,60 @@ FIRST = {"app.py": LINES.replace("line 2\n", "line two\n"), "one.txt": "one\n"}
 SECOND = {"app.py": LINES.replace("line 18\n", "line eighteen\n")}
 
 
+# 1,950 bytes of é in names of at most 255 bytes: about three times that in a line.
+LONG = "/".join(["é" * 127] * 7 + ["é" * 86])
+
+
+class LineTests(SeamFixture):
+    """The stages on paths and output that take much more room once escaped."""
+
+    def collide(self, count):
+        """Two builders change the same ``count`` long-named files, which a
+        resolver settles; returns what ran."""
+        names = [f"{number:03}/{LONG}" for number in range(count)]
+        for name in names:
+            path = self.project / name
+            path.parent.mkdir(parents=True)
+            path.write_text("base\n")
+        git(self.project, "add", "-A")
+        git(self.project, "commit", "-qm", "long names")
+        self.base = git(self.project, "rev-parse", "HEAD")
+
+        def resolver(agent, prompt):
+            self.write(agent, dict.fromkeys(names, "both\n"))
+
+        ctx = self.context(
+            dict.fromkeys(names, "mine\n"),
+            dict.fromkeys(names, "theirs\n"),
+            agents={"resolver": resolver},
+        )
+        outcome = self.run_stages(ctx)
+
+        self.assertEqual((outcome.state, outcome.reason), ("ready", None))
+        self.assertEqual(ctx.result["files_total"], count)
+        self.assertEqual(stages.run_apply(ctx).state, "applied")
+        self.assertEqual((self.project / names[-1]).read_text(), "both\n")
+        return ctx
+
+    def test_collided_paths_too_long_for_a_command_line_are_still_resolved(self):
+        self.assertNotIn("not all listed", self.collide(30).prompts["resolver"])
+
+    def test_collided_paths_too_long_for_one_line_are_still_resolved(self):
+        ctx = self.collide(200)
+        self.assertEqual(len(ctx.result["conflicts"]), protocol.CONFLICTS)
+        prompt = ctx.prompts["resolver"]
+        self.assertIn("not all listed", prompt)
+        request = {"seq": 1, "op": "prompt", "args": {"text": prompt}}
+        self.assertLess(len(json.dumps(request)), protocol.ENGINE_LINE_LIMIT)
+
+    def test_a_check_that_prints_binary_data_keeps_its_end(self):
+        command = "head -c 65536 /dev/zero; echo; echo assert failed; exit 1"
+        ctx = self.context(FIRST, checks=[["/bin/sh", "-c", command]])
+        self.run_stages(ctx)
+        self.assertEqual(ctx.result["checks"][0]["state"], "failed")
+        self.assertIn("assert failed", ctx.outputs["check 0"])
+
+
 class VerifyTests(SeamFixture):
     def test_two_agents_are_combined_checked_reviewed_and_applied(self):
         ctx = self.context(FIRST, SECOND, checks=[["grep", "-q", "eighteen", "app.py"]])
@@ -355,6 +409,57 @@ class VerifyTests(SeamFixture):
         self.assertEqual((self.project / "one.txt").read_text(), "one\n")
         self.assertEqual(git(self.project, "diff", "--cached", "--name-only"), "")
         self.assertEqual(git(self.project, "rev-parse", "HEAD"), self.base)
+
+    def test_a_folder_holding_a_file_with_a_legacy_mode_can_be_changed(self):
+        # Git no longer writes 100664: a builder's commit rewrites the folder
+        # with 100644, and that file did not change.
+        def blob(data):
+            (self.root / "blob").write_text(data)
+            return git(self.project, "hash-object", "-w", str(self.root / "blob"))
+
+        def raw_tree(*entries):
+            (self.root / "tree").write_bytes(
+                b"".join(
+                    f"{mode} {name}\0".encode() + bytes.fromhex(oid)
+                    for mode, oid, name in entries
+                )
+            )
+            written = ("hash-object", "-w", "-t", "tree", "--literally")
+            return git(self.project, *written, str(self.root / "tree"))
+
+        folder = raw_tree(
+            ("100664", blob("old\n"), "legacy.txt"),
+            ("100775", blob("#!/bin/sh\n"), "legacy.sh"),
+            ("100664", blob("mine\n"), "other.txt"),
+        )
+        listed = git(self.project, "ls-tree", "HEAD").split("\n")
+        top = [
+            (line.split()[0], line.split()[2], line.split("\t")[1]) for line in listed
+        ]
+        top = raw_tree(*sorted([*top, ("40000", folder, "old")], key=lambda e: e[2]))
+        commit = git(self.project, "commit-tree", top, "-p", "HEAD", "-m", "legacy")
+        git(self.project, "reset", "-q", "--hard", commit)
+        self.base = commit
+        raw = subprocess.run(
+            ["git", "-C", str(self.project), "cat-file", "tree", folder],
+            env=GIT_ENV,
+            check=True,
+            capture_output=True,
+        ).stdout
+        self.assertIn(b"100664 legacy.txt\0", raw)  # as recorded, not as shown
+
+        ctx = self.context({"old/legacy.txt": "new\n", "old/added.txt": "added\n"})
+        outcome = self.run_stages(ctx)
+
+        self.assertEqual((outcome.state, outcome.reason), ("ready", None))
+        self.assertEqual(
+            [(row["path"], row["status"]) for row in ctx.result["files"]],
+            [("old/added.txt", "A"), ("old/legacy.txt", "M")],
+        )
+        self.assertNotIn("old mode", ctx.diff)
+        self.assertEqual(stages.run_apply(ctx), ("applied", None, None))
+        self.assertEqual((self.project / "old/legacy.txt").read_text(), "new\n")
+        self.assertEqual((self.project / "old/other.txt").read_text(), "mine\n")
 
     def test_renames_merge_with_edits_to_the_old_name(self):
         def rename(clone):
@@ -1741,6 +1846,11 @@ class LimitTests(SeamFixture):
         self.write(agent, lambda clone: script)
         self.box.results[agent_id] = agent.collect()
 
+    def test_a_folder_chain_too_deep_is_refused_by_name(self):
+        self.builder("d=$(printf 'a/%.0s' $(seq 300)); mkdir -p $d && echo x > ${d}f"
+                     " && git add -A && git commit -qm deep")
+        self.assert_over("path")
+
     def test_a_small_bundle_that_expands_hugely_is_refused_before_it_is_unpacked(self):
         self.context({"zeros.bin": bytes(4 << 20)}, {"ones.bin": b"\1" * (4 << 20)})
         for result in self.box.results.values():
@@ -1815,6 +1925,8 @@ class LimitTests(SeamFixture):
         self.assertIn(f"{engine_stages._FOLDER_LIMIT:,} folders", texts["folders"])
         self.assertIn(f"{factory_result.HISTORY_LIMIT:,} changes", texts["history"])
         self.assertIn(f"{factory_sandbox.MEMORY_LIMIT >> 30} GiB", texts["memory"])
+        self.assertIn(f"{factory_result.WALK_DEPTH} folders", texts["path"])
+        self.assertIn(f"{factory_result.WALK_PATH:,} bytes", texts["path"])
         self.assertIn(f"{factory_agent._STATUS_BYTES >> 20} MiB", texts["status"])
         size = 2 * engine_stages.MAX_CONTENT >> 20
         self.assertIn(f"{size} MiB", engine_stages.REASONS["large"])

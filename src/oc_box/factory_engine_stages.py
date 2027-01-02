@@ -44,14 +44,14 @@ from dataclasses import dataclass
 if __package__:
     from . import factory_agent, factory_result, factory_sandbox, factory_screenshot
     from . import file_preview_png
-    from .factory_text import visible
+    from .factory_text import LINE_ROOM, fitting, fitting_end, visible
 else:
     import factory_agent
     import factory_result
     import factory_sandbox
     import factory_screenshot
     import file_preview_png
-    from factory_text import visible
+    from factory_text import LINE_ROOM, fitting, fitting_end, visible
 
 
 # Of one result. The content limit counts the changed files before the changes,
@@ -1453,9 +1453,10 @@ done({
 _RESOLVE_SCRIPT = (
     _PRELUDE
     + r"""
-base, conflicted = args[0], set(json.loads(args[1]))
-settled_in = json.loads(args[2])
-marker_data, resolved_data = frames()
+base = args[0]
+marker_data, resolved_data, paths = frames()  # as many paths fit no command line
+conflicted, settled_in = json.loads(paths)
+conflicted = set(conflicted)
 marker = fetch(marker_data, "refs/factory/marker")
 resolved = fetch(resolved_data, "refs/factory/resolved")
 if not descends(base, resolved):
@@ -1629,8 +1630,9 @@ _LOAD_SCRIPT = (
     + r"""
 import shutil
 
-mode, base, listed = args[0], args[1], json.loads(args[2])
-data, diff = frames()
+mode, base = args
+data, diff, listed = frames()
+listed = json.loads(listed)  # a frame, as many paths fit no command line
 head = fetch(data, "refs/factory/combined")
 # The copy as the user's checkout is: undo what preparing changed in it.
 git("reset", "-q", "--hard", base)
@@ -1771,6 +1773,8 @@ def _scripted(engine, agent, script, args, blobs, sink=None):
             "unpacked": _UNPACKED_LIMIT,
             "objects": _OBJECT_LIMIT,
             "folders": _FOLDER_LIMIT,
+            "depth": factory_result.WALK_DEPTH,
+            "path": factory_result.WALK_PATH,
         },
     }
     with tempfile.TemporaryFile(dir=engine.run_dir) as frames:
@@ -2263,6 +2267,17 @@ def _entry(path, old, new):
 
 
 # ---- the engine's handlers ---------------------------------------------------------------
+def _collisions(conflicts):
+    """The collided paths as far as one reply holds them: some to show and,
+    apart, the files to settle them in, with how many collided."""
+    settle = [_settled_in(path) for path, _ in conflicts[:200]]
+    return {
+        "conflicts": fitting(conflicts[:200], LINE_ROOM // 4),
+        "settle": fitting(settle, LINE_ROOM // 2),
+        "conflicts_total": len(conflicts),
+    }
+
+
 def _combine(engine, args):
     base, blobs, room = args["base"], [], _BUNDLE_LIMIT
     for agent_id in args["agents"]:
@@ -2287,8 +2302,7 @@ def _combine(engine, args):
     _save(engine, _STATE, json.dumps(state).encode())
     return {
         "head": report["head"],
-        "conflicts": report["conflicts"][:200],
-        "settle": [_settled_in(path) for path, _ in report["conflicts"][:200]],
+        **_collisions(report["conflicts"]),
         "resolvable": report["resolvable"],
     }
 
@@ -2322,8 +2336,7 @@ def _move(engine, args):
     return {
         "base": new,
         "head": report["head"],
-        "conflicts": conflicts[:200],
-        "settle": [_settled_in(path) for path, _ in conflicts[:200]],
+        **_collisions(conflicts),
         "resolvable": report["resolvable"],
     }
 
@@ -2336,25 +2349,15 @@ def _resolved(engine, args):
         raise StageError("conflicts")
     if result.base != base or result.rewritten:
         raise StageError("artifact")
-    blobs = [_load(engine, _COMBINED), _bundle(result)]
+    asides = {
+        path: aside
+        for path in state["conflicts"]
+        if (aside := _settled_in(path)) != path
+    }
+    paths = json.dumps([state["conflicts"], asides]).encode()
+    blobs = [_load(engine, _COMBINED), _bundle(result), paths]
     with _copy(engine, "resolve", base) as agent:
-        report = _scripted(
-            engine,
-            agent,
-            _RESOLVE_SCRIPT,
-            [
-                base,
-                json.dumps(state["conflicts"]),
-                json.dumps(
-                    {
-                        path: aside
-                        for path in state["conflicts"]
-                        if (aside := _settled_in(path)) != path
-                    }
-                ),
-            ],
-            blobs,
-        )
+        report = _scripted(engine, agent, _RESOLVE_SCRIPT, [base], blobs)
         if report.get("empty"):
             return {"empty": True}
         _keep(engine, agent, report["head"])
@@ -2494,8 +2497,8 @@ def _checkout(engine, agent, mode, listed=None):
         engine,
         agent,
         _LOAD_SCRIPT,
-        [mode, state["base"], json.dumps(listed)],
-        [_load(engine, _COMBINED), shown],
+        [mode, state["base"]],
+        [_load(engine, _COMBINED), shown, json.dumps(listed).encode()],
     )
 
 
@@ -2692,7 +2695,7 @@ def _screenshot_check(engine, agent, args):
     return {
         "state": "passed" if passed and status == 0 else "failed",
         "exit": status,
-        "output": "\n".join(lines),
+        "output": fitting_end("\n".join(lines)),
         "shots": len(shots) if head else 0,
     }
 
@@ -2734,7 +2737,7 @@ def _check(engine, args):
     abi = factory_sandbox.landlock_abi()
     if state != "passed" and not factory_sandbox.unix_sockets(abi):
         lines.append(_NO_SOCKETS)
-    return {"state": state, "exit": status, "output": "\n".join(lines)}
+    return {"state": state, "exit": status, "output": fitting_end("\n".join(lines))}
 
 
 def _apply_stored(engine, args):

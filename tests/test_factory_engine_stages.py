@@ -166,6 +166,73 @@ class BoundsTests(unittest.TestCase):
             {"error": "artifact", "limit": "files"},
         )
 
+    def raw_tree(self, *entries):
+        """``(mode, object, name)`` written as they are, which "mktree" will not,
+        in Git's order: a folder sorts as its name and a slash."""
+        data = b"".join(
+            f"{mode} {name}\0".encode() + bytes.fromhex(oid)
+            for mode, oid, name in sorted(
+                entries, key=lambda e: e[2] + "/" * (int(e[0], 8) >> 12 == 4)
+            )
+        )
+        return self.made(
+            "hash-object", "-w", "-t", "tree", "--literally", "--stdin", data=data
+        )
+
+    def test_modes_are_read_as_git_reads_them(self):
+        # Old histories hold modes that Git no longer writes.
+        one, two = self.blob(b"one\n"), self.blob(b"two\n")
+        folder = self.raw_tree(("100664", one, "z"))
+        modes = ("100664", "100775", "100600", "100744", "100654", "100000")
+        odd = ("120777", "150000", "170000", "140000", "010000")
+        old = self.raw_tree(
+            *[(mode, one, f"kept-{mode}") for mode in modes],
+            *[(mode, one, f"odd-{mode}") for mode in odd],
+            ("040000", folder, "padded"),
+            ("100664", one, "edited"),
+        )
+        new = self.raw_tree(
+            # Rewritten as Git writes them: no change.
+            *[
+                ("100755" if int(mode, 8) & 0o100 else "100644", one, f"kept-{mode}")
+                for mode in modes
+            ],
+            *[("120000" if mode == "120777" else "160000", one, f"odd-{mode}")
+              for mode in odd],
+            ("40000", folder, "padded"),
+            ("100664", two, "edited"),
+        )
+        for before, after in ((old, new), (self.tree(), old)):
+            said = self.made(
+                "diff-tree", "-r", "--no-renames", "--no-abbrev", before, after
+            )
+            expected = [
+                [line.split("\t")[0][1:].split(), line.split("\t")[1]]
+                for line in said.split("\n")
+            ]
+            got = self.script(f"done(differences({before!r}, {after!r}))")
+            self.assertEqual(got, expected)
+
+    def chain(self, depth, name="a"):
+        """A tree of one file, ``depth`` folders down."""
+        tree = self.tree(("100644", "blob", self.blob(b"x"), "f"))
+        for _ in range(depth):
+            tree = self.tree(("040000", "tree", tree, name))
+        return tree
+
+    def test_a_path_too_deep_or_too_long_ends_the_listing_there(self):
+        # Every later reader lists a path's folders, which grows with its square.
+        over = {"error": "artifact", "limit": "path"}
+        empty = self.tree()
+
+        def listed(tree):
+            return self.script(f"done(differences({empty!r}, {tree!r}))")
+
+        self.assertEqual(listed(self.chain(256))[0][1], "a/" * 256 + "f")
+        self.assertEqual(listed(self.chain(257)), over)
+        self.assertEqual(listed(self.chain(15, "n" * 255))[0][0][-1], "A")
+        self.assertEqual(listed(self.chain(16, "n" * 255)), over)  # 4,097 bytes
+
     def test_the_listing_is_the_one_git_gives(self):
         one, two = self.blob(b"one\n"), self.blob(b"two\n")
         commit = "0123456789012345678901234567890123456789"
