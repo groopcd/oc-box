@@ -291,6 +291,7 @@ class FixturePodman:
         else:
             assert args == ("container", "rm", _SOURCE)  # No --force or --volumes.
             self.removal = deepcopy(self.containers), box.read_json(self.path)
+            self.removal_held = box._UNINTERRUPTIBLE.get()
             del self.containers[_SOURCE]
         if hook := self.after.pop(action, None):
             if (code := hook()) is not None:
@@ -795,6 +796,7 @@ class EntrypointMigrationTests(unittest.TestCase):
             completed = self.verify_retirement(after_start=True)
             self.assert_retired(data, completed)
             self.assertEqual(self.engine.mutations, [*_CUTOVER, "rm"])
+            self.assertTrue(self.engine.removal_held)
 
     def test_only_standard_container_environment_markers_are_accepted(self):
         for marker in ("oci", "custom"):

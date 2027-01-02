@@ -856,10 +856,16 @@ A removal cut off anyway leaves it ‘removing’; oc-box does not repeat
 the removal itself but prints the ‘podman rm --force’ command that
 finishes it.
 
-None of this covers a [runtime-guarded](#-runtime-guard) workspace yet.
-A start cut off there may need stopping by hand: find the container with
-‘podman ps --all’, then try ‘podman stop NAME’.  That has not been tried
-on a guarded workspace.
+A runtime-guarded workspace holds Ctrl-C and a closed terminal from just
+before its ‘start’ until that start has been verified, including the
+start made by ‘sync --persisted’, recovery and guarded purge.  Cut off
+there, the transition would stay uncertain and the workspace could not
+be started again.  This does not repair a transition that is already
+uncertain.  On a guarded workspace only ‘stop’ clears an ‘initialized’
+container, because guarded startup requires a stopped one, and oc-box
+never prints ‘podman rm --force’ for it.  The removal steps of guarded
+‘purge’ and ‘purge --discard-guarded’ are not yet protected: do not
+interrupt them.
 
 For V2, this command records stop intent before waiting for a private
 transition lock (up to 45 seconds).  On a very slow machine, a start
@@ -7345,20 +7351,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6797
 Node: Commands12777
-Node: Options219990
-Node: Lifecycle and persistence322856
-Node: Distribution images325339
-Node: Sessions and recovery330995
-Node: Devices and host permissions338623
-Node: Resource reports340980
-Node: Configuration and environment343320
-Node: Files362427
-Node: Exit status373337
-Node: Examples374745
-Node: Troubleshooting376913
-Node: Installation and manuals390411
-Node: Authors and license400995
-Node: See also401602
+Node: Options220417
+Node: Lifecycle and persistence323283
+Node: Distribution images325766
+Node: Sessions and recovery331422
+Node: Devices and host permissions339050
+Node: Resource reports341407
+Node: Configuration and environment343747
+Node: Files362854
+Node: Exit status373764
+Node: Examples375172
+Node: Troubleshooting377340
+Node: Installation and manuals390838
+Node: Authors and license401422
+Node: See also402029
 
 End Tag Table
 

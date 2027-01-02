@@ -22,7 +22,6 @@ import posixpath
 import re
 import shlex
 import shutil
-import signal
 import stat
 import subprocess
 import sys
@@ -1598,64 +1597,8 @@ def _capture_limited(
     return result
 
 
-_UNINTERRUPTIBLE = ContextVar("oc_box_uninterruptible", default=False)
-
-
-@contextlib.contextmanager
-def _finish_despite_interrupt(limit=60):
-    """Let one Podman step finish before Ctrl+C or a closed terminal acts.
-
-    A start or removal that is cut off can leave a container Podman cannot use.
-    The step runs in its own session, so the terminal cannot signal it. A signal
-    that arrived meanwhile is delivered afterwards, or after ``limit`` seconds
-    if the step is still running.
-    """
-    received, previous, timers, ending = {}, {}, {}, False
-
-    def hold(number, frame):
-        since = received.setdefault(number, time.monotonic())
-        if time.monotonic() - since >= limit:
-            del received[number]
-            if callable(previous[number]):
-                previous[number](number, frame)
-            else:
-                signal.signal(number, previous[number])
-                signal.raise_signal(number)
-        elif number not in timers and not ending:
-            first = not timers
-            timers[number] = timer = threading.Timer(
-                limit, signal.pthread_kill, (threading.get_ident(), number)
-            )
-            timer.daemon = True
-            timer.start()
-            if first:
-                # Not print(): a handler must not re-enter a stream, and the
-                # terminal may be gone.
-                with contextlib.suppress(OSError):
-                    os.write(
-                        2,
-                        b"\noc-box: Interrupt received; finishing this Podman step "
-                        b"first (up to a minute).\n",
-                    )
-
-    if threading.current_thread() is threading.main_thread():
-        for number in (signal.SIGINT, signal.SIGHUP):
-            handler = signal.getsignal(number)
-            if handler not in (signal.SIG_IGN, None):
-                previous[number] = handler
-                signal.signal(number, hold)
-    token = _UNINTERRUPTIBLE.set(True)
-    try:
-        yield
-    finally:
-        _UNINTERRUPTIBLE.reset(token)
-        ending = True  # a signal from here on is only recorded
-        for timer in timers.values():
-            timer.cancel()
-        for number, handler in previous.items():
-            signal.signal(number, handler)
-        for number in sorted(received):  # a hangup before an interrupt
-            signal.raise_signal(number)
+_UNINTERRUPTIBLE = workspace_control.UNINTERRUPTIBLE
+_finish_despite_interrupt = workspace_control.finish_despite_interrupt
 
 
 def run(
@@ -2423,6 +2366,19 @@ def refresh_workspace_identity(path, data):
         atomic_json(path, data)
 
 
+def _guarded_workspace(data):
+    """True inside a guard session, and for readers outside one."""
+    return (
+        runtime_safeguard.current() is not None
+        or runtime_safeguard.entrypoint_migration.durable_registry(data)
+        or runtime_safeguard.guard_stamp(
+            sys.modules[__name__],
+            state_root() / "workspaces" / data["id"] / "workspace.json",
+        )
+        is not None
+    )
+
+
 def inspect_owned(data, *, env=None, local_only=False, private=False, timeout=None):
     options = {"env": env} if env is not None else {}
     if private:
@@ -2452,7 +2408,7 @@ def inspect_owned(data, *, env=None, local_only=False, private=False, timeout=No
         if exists.returncode == 1:
             return None
         # A guarded container is on a pinned engine and is not removed by hand.
-        if not private and runtime_safeguard.current() is None:
+        if not private and not _guarded_workspace(data):
             listed = podman(
                 *prefix,
                 "ps",
@@ -10036,7 +9992,7 @@ def _stop_selected(path, data, *, admitted=False, guard_binding=None):
             raise BoxError(
                 "The guarded container identity changed; no substitute was stopped."
             )
-        if info["State"]["Running"]:
+        if info["State"]["Running"] or _half_started(info):
             with _live_limit_transition_gate(data):
                 podman(
                     "--remote=false",

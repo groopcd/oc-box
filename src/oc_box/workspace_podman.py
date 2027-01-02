@@ -18,10 +18,11 @@ import time
 from types import MappingProxyType
 
 if __package__:
-    from . import host_file_open_policy
+    from . import host_file_open_policy, workspace_control
     from . import workspace_uninstall as review
 else:
     import host_file_open_policy
+    import workspace_control
     import workspace_uninstall as review
 
 
@@ -431,7 +432,11 @@ def _capture_pinned(
                 stdin=stdin,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
-                **({"start_new_session": True} if detach_terminal else {}),
+                **(
+                    {"start_new_session": True}
+                    if detach_terminal or workspace_control.UNINTERRUPTIBLE.get()
+                    else {}
+                ),
             )
         output = bytearray()
         fd = process.stdout.fileno()
