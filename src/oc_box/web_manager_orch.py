@@ -125,6 +125,7 @@ def _words(run, remote=False):
         "reason": reason,
         # Set only for a failed run whose work stays until it is discarded.
         "kept": protocol.kept_text(run) if kept else "",
+        "keeps": bool(kept),
         # Set only where this launch may delete the run.
         "delete": (
             protocol.delete_text(run)

@@ -711,7 +711,7 @@ async function remove(app, { run, generation }) {
   const choice = await choose(app, `Remove ${runTitle(run)} from the list?`,
     confirmOptions("Keep it", "Remove", `${lost}. ${REPORTS_KEPT_TEXT}`))
   if (choice !== "act") return
-  await change(app, run.id, removable, () => write(app.ask, "orch_delete", { run_id: run.id }, generation),
+  await change(app, run.id, removable, () => write(app.ask, "orch_delete", { run_id: run.id, kept: keepsWork(run) }, generation),
     "Removed from the list.", "The run changed. Nothing was removed.", (outcome) => {
       if (outcome.ok) app.go({ name: "runs" })
     })

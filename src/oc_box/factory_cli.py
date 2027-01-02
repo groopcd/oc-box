@@ -1221,7 +1221,7 @@ def _orchestrate(box, client, path, data, args):
                 f"{kept}; your checkout is not changed. "
                 f"{protocol.REPORTS_KEPT_TEXT} Add --confirm to remove it."
             )
-        write("orch_delete", run, view)
+        write("orch_delete", {**run, "kept": protocol.keeps_work(row)}, view)
         print("Run removed from the list.")
     elif action == "clear-finished":
         rows = [row for row in view["runs"] if protocol.removable(row)]

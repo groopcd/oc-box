@@ -201,6 +201,7 @@ export const REFUSED_TEXT = {
   "bad-comment": "A comment names a file or line that is not in this result's diff, or a finding that is not in its reviews. Read the result again.",
   "no-rounds-left": "This run has had all 6 rounds, so no more can be started.",
   "not-stoppable": "This Factory run or agent cannot be stopped or removed now.",
+  "loss-changed": "The run keeps changes it did not before. Read it again before deleting it.",
   "not-removable": "Only an applied, discarded, failed or stopped run can be removed. Discard a ready run first, and recover an unfinished apply.",
   "recover-first": "Recover this run's unfinished apply before discarding it. Discarding now would lose the way to recover your files.",
   "results-loading": "The run's saved results are still loading. Try again in a moment.",

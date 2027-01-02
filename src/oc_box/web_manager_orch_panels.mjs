@@ -1998,7 +1998,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     yes: "Discard", no: "Keep them", done: "Discarded.",
   }));
   on(actions.delete, "click", () => askConfirm({
-    box: "run", action: "orch_delete", payload: { run_id: selectedRun }, opener: actions.delete,
+    box: "run", action: "orch_delete", payload: { run_id: selectedRun, kept: view.words.keeps }, opener: actions.delete,
     lost: view.words.delete, text: `Delete this run? ${view.words.delete}`,
     yes: "Delete run", no: "Keep it", done: "Removed from the list.",
   }));
