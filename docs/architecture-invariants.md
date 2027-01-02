@@ -1280,6 +1280,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   - Refuse, changing nothing, when HEAD moved, a merge, rebase, cherry-pick or
     revert is in progress, a changed path is edited, staged or obstructed, or a
     file cannot be replaced safely.
+  - Compare names as filesystems that ignore case read them
+    (`factory_result.folded_name`, `fs_path`, `fs_name`, `plain_path`), never as spelled:
+    path refusals, repository-layout and link checks, review flags and
+    required-check globs. The derive script in the sandbox repeats the rule.
   - After writing, read every written and removed path back and compare it with
     the files made and the approved content; anything else fails the apply.
   - Persist `applying` before anything is written, hold workspace admission, and
