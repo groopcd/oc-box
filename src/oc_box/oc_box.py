@@ -8858,6 +8858,13 @@ def purge(path, data, args, *, before_effects=None):
             sync_source = inspect_owned(data)
             if sync_source is None:
                 blocked = _why_sync_cannot_rebuild(data, project)
+            elif data.get("ready") is False:
+                # Nothing in it can export until package installation finishes.
+                blocked = (
+                    "its container setup did not finish. Run "
+                    f"'oc-box sync --workspace {data['id']}', which finishes it, "
+                    "then purge again"
+                )
     elif uninitialized_slot and not (
         # An unfinished restore cannot be started; its backup holds the history.
         data.get("restore_incomplete") or args.delete_sessions or args.all

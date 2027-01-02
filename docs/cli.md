@@ -802,6 +802,14 @@ stopped one, and oc-box never prints `podman rm --force` for it. The removal
 steps of guarded `purge` and `purge --discard-guarded` are not yet protected:
 do not interrupt them.
 
+Package installation inside a new or recreated container can be interrupted
+with Ctrl-C. The next start or `sync` repairs what that leaves in the package
+manager and finishes installing, so `reset` is not needed. This covers Ubuntu,
+Debian, openSUSE and Arch; interrupted installations on Fedora and Alpine have
+not been tested. On Arch, a kill while core libraries are being upgraded can
+leave the container unable to run any command, which only `reset` fixes. Until
+the installation has finished, plain `purge` refuses and says to run `sync`.
+
 For V2, this command records stop intent before waiting for a private transition
 lock (up to 45 seconds). On a very slow machine, a start that `sync --persisted`,
 recovery or guarded startup is still making can hold the lock longer; `stop` then
