@@ -7065,11 +7065,11 @@ or ‘reset’.
 Because the guard cannot be switched off, enrolling a workspace needs a
 computer where ‘oc-box’ could later purge it: a local rootless Podman
 6.2.0 or 6.2.1 overlay/SQLite store, and host Python 3.11 or later.
-Elsewhere the start is refused, names the reason and leaves the guard
-off.  A workspace enrolled by an earlier release keeps starting.
-Replacing a legacy container switches the guard on too; that still runs
-elsewhere, with a note, because the workspace could not start without
-it.
+Elsewhere the start is refused, names the reason, including your Podman
+version, and leaves the guard off.  A workspace enrolled by an earlier
+release keeps starting.  Replacing a legacy container switches the guard
+on too; that still runs elsewhere, with a note, because the workspace
+could not start without it.
 
 5.82 -runtime-slots
 ===================
@@ -9335,19 +9335,19 @@ Node: Synopsis930
 Node: Description7239
 Node: Commands13416
 Node: Options319056
-Node: Lifecycle and persistence429638
-Node: Distribution images433319
-Node: Sessions and recovery438978
-Node: Devices and host permissions446648
-Node: Resource reports449005
-Node: Configuration and environment451985
-Node: Files473176
-Node: Exit status484174
-Node: Examples485582
-Node: Troubleshooting487750
-Node: Installation and manuals503196
-Node: Authors and license513987
-Node: See also514594
+Node: Lifecycle and persistence429671
+Node: Distribution images433352
+Node: Sessions and recovery439011
+Node: Devices and host permissions446681
+Node: Resource reports449038
+Node: Configuration and environment452018
+Node: Files473209
+Node: Exit status484207
+Node: Examples485615
+Node: Troubleshooting487783
+Node: Installation and manuals503229
+Node: Authors and license514020
+Node: See also514627
 
 End Tag Table
 

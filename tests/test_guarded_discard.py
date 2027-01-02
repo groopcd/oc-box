@@ -2443,6 +2443,27 @@ class PodmanReleaseFenceTests(unittest.TestCase):
         ):
             yield
 
+    def test_the_refusal_names_only_a_plain_installed_release(self):
+        for raw, code, named in (
+            (b"podman version 5.7.0\n", 0, True),
+            (b"podman version 5.7.0-private\n", 0, False),
+            (b"podman version 5.7.0\n", 1, False),
+        ):
+            with (
+                self.subTest(raw=raw, code=code),
+                patch.object(
+                    discard.workspace_podman,
+                    "_capture_pinned",
+                    return_value=(code, raw),
+                ),
+                patch.object(discard, "_sealed_config", return_value=0),
+                self.assertRaises(discard.Refused) as caught,
+            ):
+                self.engine._verify_version(None)
+            message = str(caught.exception)
+            self.assertEqual("This computer has Podman 5.7.0." in message, named)
+            self.assertNotIn("private", message)
+
     def test_another_release_is_named_before_its_store_is_read(self):
         with self.entering(), self.assertRaisesRegex(discard.Refused, "Podman 6.2"):
             self.engine.__enter__()
