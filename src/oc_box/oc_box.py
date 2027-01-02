@@ -8991,9 +8991,11 @@ def purge(path, data, args, *, before_effects=None):
         stop_container(data)
     if not standalone:
         if args.delete_sessions or args.all:
+            args._purge_removing = True
             history_sync_engine.delete_host_copies(sys.modules[__name__], path, data)
         else:
             retain_archive_provenance(path, data)
+    args._purge_removing = True
     remove_resources(data)
     marker_matches = _project_marker_matches()
     if args.all and project.exists():
@@ -11953,19 +11955,32 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
                 if recheck_bulk is not None:
                     recheck_bulk()
 
-            before_purge()
-            return _locked_workspace_command(
-                path,
-                data,
-                args,
-                launch_context,
-                image_preview_snapshot,
-                before_purge=before_purge,
-            )
+            with _marking_purge_refusals(args):
+                before_purge()
+                return _locked_workspace_command(
+                    path,
+                    data,
+                    args,
+                    launch_context,
+                    image_preview_snapshot,
+                    before_purge=before_purge,
+                )
         result = _locked_workspace_command(
             path, data, args, launch_context, image_preview_snapshot
         )
     return result
+
+
+@contextlib.contextmanager
+def _marking_purge_refusals(args):
+    """Mark an error that leaves before purge has started to remove anything."""
+    args._purge_removing = False
+    try:
+        yield
+    except Exception as error:
+        if not args._purge_removing:
+            error.nothing_removed = True
+        raise
 
 
 def _locked_workspace_command(
