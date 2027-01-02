@@ -565,6 +565,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     a captured `status`, because Git queues a listing before it prints. The walk
     also bounds each changed path (`WALK_DEPTH`, `WALK_PATH`): what lists a
     path's folders, in the engine too, costs the square of its depth.
+  - A protocol line holds 1 MiB and escapes all but ASCII, so a count or a
+    length in characters does not bound it: what an engine reply or event takes
+    from paths, messages or output goes through `fitting` or `fitting_end`
+    (`factory_text`). A list of paths for a sandbox script is a frame on its
+    standard input, never an argument, which Linux caps at 128 KiB.
   - A result can hold `MAX_CONTENT` of new content and as much old. The derive
     script writes it to a file entry by entry and the stages read it that way:
     nothing outside the script holds more than one entry, plus the new content

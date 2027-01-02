@@ -236,7 +236,8 @@ def _verify(ctx):
         ctx.publish(result, "")
         if not combined["resolvable"]:
             return Outcome("failed", "conflicts")
-        _resolve(ctx, combined.get("settle") or conflicted)
+        files = combined.get("settle") or conflicted
+        _resolve(ctx, files, combined.get("conflicts_total", 0))
     return _checked(ctx, result)
 
 
@@ -348,7 +349,8 @@ def run_move(ctx):
             ctx.publish(result, "")
             if not moved["resolvable"]:
                 return Outcome("conflicts")
-            _resolve(ctx, moved.get("settle") or conflicted)
+            files = moved.get("settle") or conflicted
+            _resolve(ctx, files, moved.get("conflicts_total", 0))
         return _checked(ctx, result)
 
     return _guarded(ctx, move)
@@ -486,7 +488,7 @@ def _show(result, summary):
     result["flags_total"] = summary["flags_total"]
 
 
-def _resolve(ctx, files):
+def _resolve(ctx, files, total=0):
     ctx.progress("combine", "Resolving conflicts")
     _stop_if_cancelled(ctx)
     resolved = {}
@@ -505,7 +507,7 @@ def _resolve(ctx, files):
         ctx.run_agent(
             _RESOLVER,
             "builder",
-            _resolver_prompt(ctx, files),
+            _resolver_prompt(ctx, files, total > len(files)),
             source="combined",
             access="build",
             accept=accept,
@@ -524,10 +526,11 @@ def _resolve(ctx, files):
         raise _End(Outcome("failed", "no-changes"))
 
 
-def _resolver_prompt(ctx, files):
+def _resolver_prompt(ctx, files, more=False):
+    """``more``: files collided that one message cannot name."""
     material = {"goal": ctx.goal, "tasks": ctx.tasks, "files": files}
     aside = ""
-    if any(str(name).endswith(".factory-collided") for name in files):
+    if more or any(str(name).endswith(".factory-collided") for name in files):
         aside = (
             "A listed file ending in .factory-collided holds the collided text of "
             "the AGENTS.md in its folder: settle it in that file and leave "
@@ -541,10 +544,16 @@ def _resolver_prompt(ctx, files):
             "merging the agents' work onto them collided."
         )
         kept = "both the newer commits' and the agents' intent is kept"
+    found, only = "the files listed below contain Git conflict markers", "listed files"
+    if more:
+        found = (
+            "files contain Git conflict markers. They are not all listed below, so "
+            "search the whole copy for the others"
+        )
+        only = "files that have such markers"
     return (
-        f"{collided} In this copy "
-        "the files listed below contain Git conflict markers. Resolve every marker "
-        f"so that {kept}. Edit only the listed files: any "
+        f"{collided} In this copy {found}. Resolve every marker "
+        f"so that {kept}. Edit only the {only}: any "
         "other change gets the whole result rejected. Begin your final answer "
         "with any bug you found and did not fix; the user reads it. "
         + aside

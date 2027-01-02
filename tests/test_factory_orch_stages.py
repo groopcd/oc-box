@@ -320,6 +320,60 @@ FIRST = {"app.py": LINES.replace("line 2\n", "line two\n"), "one.txt": "one\n"}
 SECOND = {"app.py": LINES.replace("line 18\n", "line eighteen\n")}
 
 
+# 1,950 bytes of é in names of at most 255 bytes: about three times that in a line.
+LONG = "/".join(["é" * 127] * 7 + ["é" * 86])
+
+
+class LineTests(SeamFixture):
+    """The stages on paths and output that take much more room once escaped."""
+
+    def collide(self, count):
+        """Two builders change the same ``count`` long-named files, which a
+        resolver settles; returns what ran."""
+        names = [f"{number:03}/{LONG}" for number in range(count)]
+        for name in names:
+            path = self.project / name
+            path.parent.mkdir(parents=True)
+            path.write_text("base\n")
+        git(self.project, "add", "-A")
+        git(self.project, "commit", "-qm", "long names")
+        self.base = git(self.project, "rev-parse", "HEAD")
+
+        def resolver(agent, prompt):
+            self.write(agent, dict.fromkeys(names, "both\n"))
+
+        ctx = self.context(
+            dict.fromkeys(names, "mine\n"),
+            dict.fromkeys(names, "theirs\n"),
+            agents={"resolver": resolver},
+        )
+        outcome = self.run_stages(ctx)
+
+        self.assertEqual((outcome.state, outcome.reason), ("ready", None))
+        self.assertEqual(ctx.result["files_total"], count)
+        self.assertEqual(stages.run_apply(ctx).state, "applied")
+        self.assertEqual((self.project / names[-1]).read_text(), "both\n")
+        return ctx
+
+    def test_collided_paths_too_long_for_a_command_line_are_still_resolved(self):
+        self.assertNotIn("not all listed", self.collide(30).prompts["resolver"])
+
+    def test_collided_paths_too_long_for_one_line_are_still_resolved(self):
+        ctx = self.collide(200)
+        self.assertEqual(len(ctx.result["conflicts"]), protocol.CONFLICTS)
+        prompt = ctx.prompts["resolver"]
+        self.assertIn("not all listed", prompt)
+        request = {"seq": 1, "op": "prompt", "args": {"text": prompt}}
+        self.assertLess(len(json.dumps(request)), protocol.ENGINE_LINE_LIMIT)
+
+    def test_a_check_that_prints_binary_data_keeps_its_end(self):
+        command = "head -c 65536 /dev/zero; echo; echo assert failed; exit 1"
+        ctx = self.context(FIRST, checks=[["/bin/sh", "-c", command]])
+        self.run_stages(ctx)
+        self.assertEqual(ctx.result["checks"][0]["state"], "failed")
+        self.assertIn("assert failed", ctx.outputs["check 0"])
+
+
 class VerifyTests(SeamFixture):
     def test_two_agents_are_combined_checked_reviewed_and_applied(self):
         ctx = self.context(FIRST, SECOND, checks=[["grep", "-q", "eighteen", "app.py"]])
