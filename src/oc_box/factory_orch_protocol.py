@@ -934,6 +934,8 @@ OPTIONAL = (
     ("orch_start", "reviewer2_model", _match(MODEL)),
     ("orch_start", "reviewer_web", _yes),
     ("orch_start", "ask_first", _yes),
+    # Whether the user was told that kept changes go with the run.
+    ("orch_delete", "kept", _bool),
     # Where an answer came from, set by the launch that sends it on.
     ("orch_answer", "via", _choice(("ssh",))),
     ("orch_message", "via", _choice(("ssh",))),

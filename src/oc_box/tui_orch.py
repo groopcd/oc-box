@@ -3352,7 +3352,7 @@ class OrchPanel(Vertical, can_focus=True):
             text=f"{_line(self._run['title'])}\n\n{protocol.delete_text(self._run)}",
             label="Delete run",
             action="orch_delete",
-            payload={"run_id": self._run["id"]},
+            payload={"run_id": self._run["id"], "kept": kept},
             # Never more than was said: work may have been kept meanwhile.
             check=lambda run: (
                 run is not None

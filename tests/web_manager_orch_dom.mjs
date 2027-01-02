@@ -466,7 +466,7 @@ const { words } = data;
   await studio.press(control);
   await studio.press(studio.button("Delete run", box));
   assert.equal(studio.said(), "Removed from the list.");
-  assert.deepEqual(studio.writes, [["orch_delete", { run_id: data.views.failed.run.id }]]);
+  assert.deepEqual(studio.writes, [["orch_delete", { run_id: data.views.failed.run.id, kept: true }]]);
   sent.push(...studio.writes);
 }
 

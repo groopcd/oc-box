@@ -6873,6 +6873,13 @@ class KeptWorkTests(StoredResultsCase):
             ack_findings=True,
         )
 
+    def test_a_deletion_said_to_lose_no_changes_leaves_kept_ones(self):
+        run_id, _ = self.checks_failed()
+        self.refused("loss-changed", "orch_delete", run_id=run_id, kept=False)
+        self.assertIn(run_id, self.orchestrator.runs)
+        self.call("orch_delete", run_id=run_id, kept=True)
+        self.assertNotIn(run_id, self.orchestrator.runs)
+
     def test_a_run_whose_checks_failed_keeps_its_work(self):
         run_id, run = self.checks_failed()
         self.assertEqual(self.engines.called("end"), [{"keep": True}])

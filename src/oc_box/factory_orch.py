@@ -4036,11 +4036,13 @@ class Orchestrator:
             self._writer(self._remove_results, run, True)
         return {"ok": True}
 
-    def _orch_delete(self, run_id):
+    def _orch_delete(self, run_id, kept=None):
         with self.lock:
             run = self._find(run_id)
             if not _removable(run):
                 raise FactoryError("not-removable")
+            if kept is False and run.state == "failed" and run.keeps_work:
+                raise FactoryError("loss-changed")
             self._forget([run])
         return {"ok": True}
 

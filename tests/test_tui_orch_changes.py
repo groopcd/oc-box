@@ -448,7 +448,9 @@ class OrchestratorChangeTests(OrchestratorViewCase):
             self.assertEqual(fake.calls, [])
             await self.press(app, pilot, "delete")
             await self.click(app, pilot, "#orch-confirm")
-            self.assertEqual(fake.calls, [("orch_delete", {"run_id": run_id})])
+            self.assertEqual(
+                fake.calls, [("orch_delete", {"run_id": run_id, "kept": True})]
+            )
             self.assertEqual(len(app.screen_stack), 1)
             self.assertEqual(panel._selected, second)
             self.assertNotIn(run_id, [row["id"] for row in panel.snapshot["runs"]])

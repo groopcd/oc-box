@@ -1110,9 +1110,12 @@ class FakeOrchestrator:
             run.view.update(state="discarded", reason=None)
         return self._done(run)
 
-    def _orch_delete(self, run_id):
-        if not protocol.removable(self._find(run_id).view):
+    def _orch_delete(self, run_id, kept=None):
+        view = self._find(run_id).view
+        if not protocol.removable(view):
             raise FactoryError("not-removable")
+        if kept is False and protocol.keeps_work(view):
+            raise FactoryError("loss-changed")
         self._runs.remove(self._find(run_id))
         self.revision += 1
         return {"ok": True}
