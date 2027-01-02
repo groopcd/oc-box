@@ -6,6 +6,9 @@ keeps it single.
 """
 
 import contextlib
+import fcntl
+import functools
+import json
 import os
 import stat
 import subprocess
@@ -26,6 +29,16 @@ else:
 
 
 _START_SECONDS = 30
+_UNREAD = (
+    FactoryError,
+    OSError,
+    ValueError,
+    TypeError,
+    KeyError,
+    IndexError,
+    AttributeError,
+    RecursionError,
+)
 
 
 def command(workspace_id):
@@ -102,28 +115,159 @@ def _git_folder(project):
     return os.path.realpath(os.path.join(project, named))
 
 
-def purge_refusal(path, data, *, discard):
+def _workspaces_inside(path, project):
+    """``(path, data)`` of the other workspaces whose project is in ``project``."""
+    top = os.path.realpath(project)
+    found = []
+    for folder in sorted(path.parent.parent.iterdir()):
+        if folder == path.parent or not folder.is_dir():
+            continue
+        other = folder / "workspace.json"
+        try:
+            data = json.loads(other.read_bytes())
+        except FileNotFoundError:
+            continue
+        if os.path.commonpath([top, os.path.realpath(data["project"])]) == top:
+            found.append((other, data))
+    return found
+
+
+def _unfinished_inside(project):
+    """``(staging, unread)`` for every Git folder in or named from ``project``:
+    the staging folder of an unfinished apply, else the folder that cannot be
+    looked into, else two times None. Links are not followed into folders."""
+    if __package__:
+        from . import factory_engine_stages
+    else:
+        import factory_engine_stages
+    unread = []
+
+    def failed(error):
+        if not isinstance(error, FileNotFoundError):
+            unread.append(error.filename)
+
+    for folder, folders, files in os.walk(project, onerror=failed):
+        try:
+            # By its name too: bare, submodule and worktree folders have no .git.
+            found = [folder] if factory_engine_stages._STAGE in folders else []
+            if ".git" in folders or ".git" in files:
+                found.append(_git_folder(folder))
+            for git_dir in filter(None, found):
+                if staging := factory_engine_stages.unfinished(git_dir):
+                    return staging, None
+        except _UNREAD:
+            unread.append(folder)
+    return None, unread[0] if unread else None
+
+
+def _inside_refusal(path, data, *, discard):
+    """Why ``purge --all`` may not delete what the project folder holds."""
+    ident, project = data["id"], data["project"]
+    kept = "--discard-factory-results does not override this."
+    plain = (
+        "purge without --all, which keeps the project files: "
+        f"'oc-box purge --workspace {ident}'"
+    )
+    try:
+        for other, row in _workspaces_inside(path, project):
+            if reason := purge_refusal(other, row, discard=discard):
+                return (
+                    f"{reason}\nThat workspace's project is inside {project}, which "
+                    "--all deletes."
+                )
+        staging, unread = _unfinished_inside(project)
+    except _UNREAD:
+        staging, unread = None, path.parent.parent
+    if staging:
+        return (
+            f"Nothing was deleted: an apply in a repository inside {project} did not "
+            f"finish, and --all would delete it. {kept} Your original files are in "
+            f"{staging}/old, as {staging}/journal lists them: put your files right "
+            f"yourself and move {staging} out of the Git folder, then purge again. "
+            f"Or {plain}."
+        )
+    if unread:
+        return (
+            f"Nothing was deleted: purge cannot tell what --all would delete, because "
+            f"it cannot read {unread}. {kept} Make it readable, or {plain}."
+        )
+    return None
+
+
+@contextlib.contextmanager
+def _coordinator_held_off(path):
+    """Take the coordinator's own lock; False where one serves the workspace."""
+    descriptor = None
+    try:
+        try:
+            descriptor = os.open(
+                path.parent / "factory" / "lock",
+                os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                0o600,
+            )
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            free = True
+        except FileNotFoundError:  # no Factory folder, so none ever served
+            free = True
+        except OSError:
+            free = False
+        yield free
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+
+@contextlib.contextmanager
+def held_for_purge(path, data, *, discard, everything=False):
+    """Yield why ``purge`` may not remove the workspace yet, or None.
+
+    With None, no coordinator of what is deleted serves, or can start to, until
+    the caller is done, so nothing changes what was looked at.
+    """
+    look = functools.partial(
+        purge_refusal, path, data, discard=discard, everything=everything
+    )
+    with contextlib.ExitStack() as held:
+        reason = look()
+        if reason is None:
+            inside = _workspaces_inside(path, data["project"]) if everything else []
+            for registration, row in [(path, data), *inside]:
+                if not held.enter_context(_coordinator_held_off(registration)):
+                    ident = row["id"]
+                    reason = (
+                        "Nothing was deleted: Factory's coordinator of workspace "
+                        f"{ident} is still running, or its lock cannot be taken, so "
+                        "its results could change. It ends by itself soon after the "
+                        "workspace closes. If it does not, run 'oc-box stop "
+                        f"--workspace {ident}', wait a minute, then purge again."
+                    )
+                    break
+            else:
+                reason = look()  # it may have written just before it ended
+        yield reason
+
+
+def purge_refusal(path, data, *, discard, everything=False):
     """Why ``purge`` may not remove the workspace yet, or None.
 
     ``path`` is the workspace registration. Only files are read: nothing is
     started, unlocked or changed. ``discard`` gives up results that wait to be
     applied. It covers neither an unfinished apply nor what cannot be read.
+    ``everything`` is ``--all``, which deletes the project folder too.
     """
+    reason = _own_refusal(path, data, discard=discard)
+    if reason is None and everything:
+        reason = _inside_refusal(path, data, discard=discard)
+    return reason
+
+
+def _own_refusal(path, data, *, discard):
+    """``purge_refusal`` for the workspace and its checkout."""
     if __package__:
         from . import factory_engine_stages, factory_orch
     else:
         import factory_engine_stages
         import factory_orch
-    unread = (
-        FactoryError,
-        OSError,
-        ValueError,
-        TypeError,
-        KeyError,
-        IndexError,
-        AttributeError,
-        RecursionError,
-    )
     ident, project, folder = data["id"], data["project"], path.parent / "factory"
     open_it = f"open the workspace with 'oc-box start --workspace {ident}'"
     if not os.path.isdir(project):
@@ -132,13 +276,13 @@ def purge_refusal(path, data, *, discard):
     try:
         with state_folder(path) as directory:
             runs = ([], []) if directory is None else factory_orch.held_runs(directory)
-    except unread:
+    except _UNREAD:
         runs = None
     try:
         git_dir = _git_folder(project)
         journal = git_dir and factory_engine_stages.unfinished(git_dir)
         looked = True
-    except unread:
+    except _UNREAD:
         journal, looked = None, False
 
     if runs and runs[0]:

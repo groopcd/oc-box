@@ -1,7 +1,6 @@
 """History-preserving purge on one pinned local store, never label-wide."""
 
 import contextlib
-import functools
 from dataclasses import dataclass, replace
 import hashlib
 import json
@@ -1225,9 +1224,11 @@ def purge(box, path, selected, args, *, before_effects=None):
         registration, data, guard = disposal._registered(box, path, ident)
         _require(data == selected, "The selected guarded purge registration changed.")
         disposal._require_plain_history_runtime(guard)
+        discard_results = getattr(args, "discard_factory_results", False)
         with (
             disposal._workspace_lock(path, registration) as check_lock,
             _project_marker(box, registration, data) as marker,
+            disposal._factory_work_held(path, data, discard_results),
         ):
 
             def recheck():
@@ -1235,19 +1236,12 @@ def purge(box, path, selected, args, *, before_effects=None):
                 before_effects()
                 marker[0]()
 
-            keep_factory_work = functools.partial(
-                disposal._require_no_factory_work,
-                path,
-                data,
-                getattr(args, "discard_factory_results", False),
-            )
             recheck()
             _require(
                 disposal._registered(box, path, ident) == (registration, data, guard),
                 "The guarded purge registration changed.",
             )
             _archive_snapshot(box, path, data)
-            keep_factory_work()
             if (
                 not args.yes
                 and input(
@@ -1270,7 +1264,7 @@ def purge(box, path, selected, args, *, before_effects=None):
                     and proof.plan.guard == guard,
                     "The guarded purge registration changed before removal.",
                 )
-                keep_factory_work()
+                disposal._require_no_factory_work(path, data, discard_results)
                 _dispose_verified(
                     box,
                     path,
