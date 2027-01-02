@@ -751,10 +751,11 @@ steps of guarded `purge` and `purge --discard-guarded` are not yet protected:
 do not interrupt them.
 
 Package installation inside a new or recreated container can be interrupted
-with Ctrl-C. The next start or `sync` repairs what that leaves in the package
-manager and finishes installing, so `reset` is not needed. This covers Ubuntu,
-Debian, openSUSE and Arch; interrupted installations on Fedora and Alpine have
-not been tested. On Arch, a kill while core libraries are being upgraded can
+with Ctrl-C. The next start or `sync` repairs what that usually leaves in the
+package manager and finishes installing. This covers Ubuntu, Debian, openSUSE
+and Arch; interrupted installations on Fedora and Alpine have not been tested.
+On openSUSE and Arch a package's own setup script that was cut off may not run
+again: if the container then misbehaves, `reset` rebuilds it. On Arch, a kill while core libraries are being upgraded can
 leave the container unable to run any command, which only `reset` fixes. Until
 the installation has finished, plain `purge` refuses and says to run `sync`.
 
