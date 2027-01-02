@@ -5372,6 +5372,31 @@ class FixRoundTests(FixRoundCase):
             first.join(10)
         self.assertEqual(self.viewed(run_id)["round"]["outcome"], "adopted")
 
+    def test_the_earlier_engine_ending_before_a_round_begins_does_not_fail_it(self):
+        phases = factory_orch.Orchestrator._phases
+        round_ = factory_orch.Orchestrator._round
+        release, self.engines.hold = threading.Event(), set()
+
+        def held(orchestrator, run):
+            phases(orchestrator, run)
+            release.wait(10)
+
+        with patch.object(factory_orch.Orchestrator, "_phases", held):
+            run_id = self.done(findings=True)
+            run = self.orchestrator.runs[run_id]
+            first, earlier = self.orchestrator._drivers[-1], run.link
+
+            def began(orchestrator, run, body):
+                earlier.on_exit(earlier)  # as the round's thread starts
+                round_(orchestrator, run, body)
+
+            with patch.object(factory_orch.Orchestrator, "_round", began):
+                self.fix(run_id)
+                self.until(lambda: not run.driving)
+            release.set()
+            first.join(10)
+        self.assertEqual(self.viewed(run_id)["round"]["outcome"], "adopted")
+
     def test_a_failing_check_becomes_appliable_after_one_fix_the_user_starts(self):
         run_id = self.done(check="failed")
         self.assertIn("fix", self.offered(run_id))

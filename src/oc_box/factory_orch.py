@@ -2127,6 +2127,8 @@ class Orchestrator:
             run.rounds -= 1
             run.fixes -= kind == "fix"
             raise FactoryError("storage")
+        # The pass before this one is over: its engine ending must not end this.
+        self._close_link(run, keep=True)
         thread = threading.Thread(target=self._round, args=(run, body), daemon=True)
         thread.start()
         self._drivers.append(thread)
