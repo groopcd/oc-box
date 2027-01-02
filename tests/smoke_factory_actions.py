@@ -178,16 +178,26 @@ def window(config_path, opencode):
     owner = SimpleNamespace(closing=False, factory_menu_ready=lambda: True)
     menu = factory_terminal.OwnerMenu(box, registration, data, owner)
     unconfirmed = Path(os.environ["SMOKE_UNCONFIRMED"])
+    requests = Path(os.environ["SMOKE_REQUESTS"])  # a failed step is told from it
 
     class Gateway(factory_ui_gateway.Gateway):
-        """While asked to, takes a start and never says what became of it."""
+        """While asked to, takes a start and never says what became of it. Notes
+        what became of every change and refused read, and how long it took."""
 
         def answer(self, line):
             if unconfirmed.exists() and b'"orch_start"' in line:
                 time.sleep(3)
                 reply = {"v": 1, "id": json.loads(line)["id"], "ok": False}
                 return (json.dumps({**reply, "error": "unverified"}) + "\n").encode()
-            return super().answer(line)
+            began = time.monotonic()
+            reply = super().answer(line)
+            answered, action = json.loads(reply), json.loads(line)["action"]
+            if not answered["ok"] or action not in factory_ui_gateway.READS:
+                outcome = answered.get("error", "ok")
+                took = time.monotonic() - began
+                with requests.open("a") as log:
+                    print(f"{action} {outcome} {took:.1f}s", file=log)
+            return reply
 
     gateway = Gateway(
         real.WORKSPACE,
@@ -223,7 +233,8 @@ class Window(screens.Terminal):
         super().__init__(*arguments, **options)
 
     def environment(self):
-        return {"SMOKE_UNCONFIRMED": str(self.root / "unconfirmed")}
+        names = {"SMOKE_UNCONFIRMED": "unconfirmed", "SMOKE_REQUESTS": "requests"}
+        return {name: str(self.root / file) for name, file in names.items()}
 
     def command(self, opencode):
         return [
@@ -1234,7 +1245,10 @@ def main(argv=None):
                 move_result(it, reviewer)
                 outdated_approval(it)
             except AssertionError as error:
-                check(f"{label}: the run reached its end", False, error)
+                log = term.root / "requests"
+                sent = log.read_text()[-800:] if log.exists() else ""
+                told = f"{error}\nThe window's last requests:\n{sent}"
+                check(f"{label}: the run reached its end", False, told)
                 term.capture("failure")
             finally:
                 term.close()
