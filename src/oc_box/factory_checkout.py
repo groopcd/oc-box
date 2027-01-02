@@ -19,6 +19,7 @@ place) pairs of originals set aside in the Git folder.
 
 import array
 import bisect
+import collections
 import collections.abc
 import contextlib
 import ctypes
@@ -807,11 +808,11 @@ def _plan(
 
     make, groups = [[] for _ in range(_DEPTHS)], {}
     # The links this apply makes, however a folding filesystem may spell them.
-    links = {
+    links = collections.Counter(
         factory_result.plain_path(path)
         for path, (_, mode, _) in entries.items()
         if mode == "120000"
-    }
+    )
     before_path, missing = "", _DEPTHS  # the new file before, and from which depth
     for number, path in enumerate(paths):
         old, mode, data = entries[path]
@@ -858,9 +859,12 @@ def _plan(
 def _link_stays(root_fd, path, data, links, gone, forbidden):
     """A new link must not pass through another link, which could leave the tree."""
     parts, above = link_target(path, data)
+    own = factory_result.plain_path(path)
     for end in range(above + 1, len(parts) + 1):
         step = "/".join(parts[:end])
-        if factory_result.plain_path(step) in links:
+        spelled = factory_result.plain_path(step)
+        # ``Readme -> README`` is no link through itself where case tells names apart.
+        if step == path or links[spelled] > (spelled == own):
             return False
         if step in gone:
             continue

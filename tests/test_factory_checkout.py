@@ -1235,6 +1235,12 @@ class HardeningTests(CheckoutFixture):
         for name in ("...", "notes ", ":odd", "a./b"):
             self.assertFalse(stages.unsafe_path(name), ascii(name))
 
+    def test_a_link_may_name_a_file_that_differs_from_it_in_case_only(self):
+        payload = self.payload(("Keep.txt", b"keep.txt", "120000"))
+        self.assertEqual(self.apply(payload)["state"], "applied")
+        self.assertEqual(os.readlink(self.project / "Keep.txt"), "keep.txt")
+        self.assert_refused("symlink", self.payload(("self", b"self", "120000")))
+
     def test_a_link_through_a_link_spelled_otherwise_is_refused(self):
         self.assert_refused(
             "symlink",
