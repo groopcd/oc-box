@@ -1146,7 +1146,7 @@ class OperationTests(unittest.TestCase):
         code, notice, terminal = self.purge_in_child()
         self.assertEqual(code, 1)
         self.assertEqual(notice.title, "Workspace purge refused")
-        self.assertIn("Nothing was deleted", notice.message)
+        self.assertIn("The workspace was not removed", notice.message)
         self.assertIn("oc-box purge --workspace ID", notice.message)
         self.assertIn("reason was printed in the terminal", notice.message)
         self.assertNotIn(self.ident, notice.message)
@@ -1217,7 +1217,7 @@ class OperationTests(unittest.TestCase):
             code, notice, terminal = self.purge_in_child()
         self.assertEqual(code, 1)
         self.assertEqual(notice.title, "Workspace purge outcome unverified")
-        self.assertNotIn("Nothing was deleted", notice.message)
+        self.assertNotIn("The workspace was not removed", notice.message)
         self.assertNotIn("PRIVATE", terminal + notice.message)
 
     def test_interrupted_purge_is_never_reported_as_a_refusal(self):
@@ -1232,7 +1232,7 @@ class OperationTests(unittest.TestCase):
             code, notice, _ = self.purge_in_child()
         self.assertEqual(code, 130)
         self.assertEqual(notice.title, "Workspace purge outcome unverified")
-        self.assertNotIn("Nothing was deleted", notice.message)
+        self.assertNotIn("The workspace was not removed", notice.message)
         remove.assert_not_called()
 
     def test_purge_handoff_checks_child_registry_binding(self):

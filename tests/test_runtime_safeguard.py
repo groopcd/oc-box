@@ -2923,6 +2923,8 @@ class RuntimeSafeguardTests(unittest.TestCase):
             ("image-files", image_files, [], True),
             ("no-volume", None, [], True),
             ("unfinished-restore", database, [], True),
+            # A failed inspection proves nothing, whatever it printed.
+            ("inspect-failed", image_files, [], False),
         )
         for name, prepare, options, removed in cases:
             with self.subTest(name):
@@ -2953,6 +2955,7 @@ class RuntimeSafeguardTests(unittest.TestCase):
                         code = 0 if prepare and args[2] == data["home_volume"] else 1
                     elif args[:2] == ("volume", "inspect"):
                         stdout = json.dumps([{"Mountpoint": str(home)}])
+                        code = 1 if name == "inspect-failed" else 0
                     return SimpleNamespace(returncode=code, stdout=stdout)
 
                 refusal = ""

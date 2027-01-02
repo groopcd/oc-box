@@ -2317,10 +2317,10 @@ and verified recovery provenance; it never adds ‘--all’ or
 ‘--delete-sessions’.  Exit owning clients first.  Purge can briefly
 start the container for final history synchronization; no forced stop or
 lock bypass is offered.  A purge refused before anything was removed is
-reported as refused, with nothing deleted, and the command's reason is
-printed in the terminal before you return to the dashboard.  A failure
-once removal was requested, or an interrupt, is reported as unverified:
-inspect the workspace before retrying.
+reported as refused, with the workspace kept, and the command's reason
+is printed in the terminal before you return to the dashboard.  A
+failure once removal was requested, or an interrupt, is reported as
+unverified: inspect the workspace before retrying.
 
 Backup creation, inspection and restore run **inside the dashboard**,
 using the same pinned runtime in a separate private child.  Enter the
@@ -9345,20 +9345,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7239
 Node: Commands13416
-Node: Options319851
-Node: Lifecycle and persistence430433
-Node: Distribution images434114
-Node: Sessions and recovery439773
-Node: Devices and host permissions447443
-Node: Resource reports449800
-Node: Configuration and environment452780
-Node: Files473971
-Node: Exit status484969
-Node: Examples486377
-Node: Troubleshooting488545
-Node: Installation and manuals503991
-Node: Authors and license514782
-Node: See also515389
+Node: Options319854
+Node: Lifecycle and persistence430436
+Node: Distribution images434117
+Node: Sessions and recovery439776
+Node: Devices and host permissions447446
+Node: Resource reports449803
+Node: Configuration and environment452783
+Node: Files473974
+Node: Exit status484972
+Node: Examples486380
+Node: Troubleshooting488548
+Node: Installation and manuals503994
+Node: Authors and license514785
+Node: See also515392
 
 End Tag Table
 

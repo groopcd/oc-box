@@ -739,7 +739,8 @@ does not cover. The dashboard does not offer
 [`--discard-unsynced`](cli.md#purge); use the command line for that.
 
 A purge refused before anything was removed shows **Workspace purge refused** and
-says that nothing was deleted. The command's reason and remedy are printed in the
+says that the workspace was not removed; the final history sync before it may
+already have updated copies on the host. The command's reason and remedy are printed in the
 terminal before **Press Enter to return**; the dashboard notice does not repeat
 them. If none was printed, run `oc-box purge --workspace ID` in a host terminal
 to see it. A failure once removal was requested, or an interrupt, shows an
