@@ -3935,8 +3935,11 @@ the dashboard too, refuses and deletes nothing while:
   cannot be read. `--discard-factory-results` does not override this either;
 * **Factory's coordinator is still running,** so its results could change. It
   ends by itself soon after the workspace closes. If it does not, run
-  `oc-box stop`, wait a minute, then purge again. While `purge` works, no
-  coordinator can start.
+  `oc-box stop`, wait a minute, then purge again. A stuck coordinator does not
+  end that way: `purge` names the process that holds its lock, also beside the
+  reasons above, to end with `kill` (or `kill -9`). Ending it deletes nothing,
+  and `purge` then checks everything again. While `purge` works, no coordinator
+  can start.
 
 `--all` deletes the project folder, so it applies the same to every other
 workspace whose project is inside that folder, naming the workspace. It also

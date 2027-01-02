@@ -1457,7 +1457,7 @@ Every \fBpurge\fR deletes the private home, where Factory keeps its results, and
 .IP "\(bu" 2
 **it cannot tell,** because Factory's saved runs or the project's Git folder cannot be read. \fB\-\-discard\-factory\-results\fR does not override this either;
 .IP "\(bu" 2
-**Factory's coordinator is still running,** so its results could change. It ends by itself soon after the workspace closes. If it does not, run \fBoc\-box stop\fR, wait a minute, then purge again. While \fBpurge\fR works, no coordinator can start.
+**Factory's coordinator is still running,** so its results could change. It ends by itself soon after the workspace closes. If it does not, run \fBoc\-box stop\fR, wait a minute, then purge again. A stuck coordinator does not end that way: \fBpurge\fR names the process that holds its lock, also beside the reasons above, to end with \fBkill\fR (or \fBkill \-9\fR). Ending it deletes nothing, and \fBpurge\fR then checks everything again. While \fBpurge\fR works, no coordinator can start.
 .PP
 \fB\-\-all\fR deletes the project folder, so it applies the same to every other workspace whose project is inside that folder, naming the workspace. It also refuses, whatever \fB\-\-discard\-factory\-results\fR says, while a repository inside the folder (a nested repository, submodule or worktree) has an unfinished apply, or a folder there cannot be read. Plain \fBpurge\fR keeps all of those files.
 .PP

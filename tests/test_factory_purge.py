@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -17,9 +18,9 @@ from oc_box.factory_client import FactoryError
 from oc_box import tui_storage
 
 try:
-    from test_factory_engine_stages import CheckoutFixture, git
+    from test_factory_engine_stages import SOURCE, CheckoutFixture, git
 except ImportError:
-    from tests.test_factory_engine_stages import CheckoutFixture, git
+    from tests.test_factory_engine_stages import SOURCE, CheckoutFixture, git
 
 READY, KEPT, UNFINISHED = ("F-" + letter * 16 for letter in "abc")
 
@@ -113,7 +114,8 @@ class PurgeTests(CheckoutFixture):
             for path in sorted(root.rglob("*"))
             if path.is_file()
             and not path.is_symlink()
-            and path.suffix != ".lock"  # purge's own route locks
+            and path.suffix != ".lock"  # purge's own locks
+            and path.name != "lock"
         }
 
     def refused(self, **options):
@@ -215,6 +217,63 @@ class PurgeTests(CheckoutFixture):
         self.gone(on_stop=lambda _data: self.cannot_serve(self.path))
         self.stop.assert_called_once()
 
+    def test_a_first_coordinator_cannot_start_while_purge_works(self):
+        self.assertFalse(self.state.parent.exists())
+        self.gone(on_stop=lambda _data: self.cannot_serve(self.path))
+        self.stop.assert_called_once()
+
+    def stuck_coordinator(self):
+        """A process of its own that holds the coordinator's lock and hangs."""
+        code = (
+            "import signal, sys, time\n"
+            f"sys.path.insert(0, {SOURCE!r})\n"
+            "from pathlib import Path\n"
+            "from oc_box import factory_service\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "path = Path(sys.argv[1])\n"
+            "with factory_service._state_directory(path, path.parent.name):\n"
+            "    print('held', flush=True)\n"
+            "    time.sleep(600)\n"
+        )
+        process = subprocess.Popen(
+            [sys.executable, "-B", "-c", code, str(self.path)],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        self.addCleanup(process.stdout.close)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        self.assertEqual(process.stdout.readline(), "held\n")
+        return process
+
+    def end(self, process):
+        process.kill()
+        process.wait()
+
+    def test_a_stuck_coordinator_is_named_and_purge_works_once_it_is_ended(self):
+        self.save(run_facts(KEPT, "building"))
+        process = self.stuck_coordinator()
+        message = self.refused()
+        self.assertIn(f"'kill -9 {process.pid}'", message)
+        self.end(process)
+        self.gone()
+
+    def test_ending_a_stuck_coordinator_loses_no_unfinished_work(self):
+        for facts, why in (
+            (run_facts(UNFINISHED, "applying"), "has not finished"),
+            (run_facts(READY, "ready"), "are not applied"),
+        ):
+            with self.subTest(why):
+                self.save(facts)
+                process = self.stuck_coordinator()
+                message = self.refused()
+                self.assertIn(why, message)
+                self.assertIn(f"'kill -9 {process.pid}'", message)
+                self.end(process)
+                message = self.refused()
+                self.assertIn(why, message)
+                self.assertNotIn("kill", message)
+
     # ---- what --all deletes besides this workspace --------------------------------
     def repository(self, folder):
         folder.mkdir(parents=True)
@@ -224,10 +283,11 @@ class PurgeTests(CheckoutFixture):
     def nested(self, *runs):
         project = self.repository(self.project / "sub" / "nested")
         path, data = box.create_workspace(project, "tumbleweed")
-        state = path.parent / "factory" / "orch-v1.json"
-        state.parent.mkdir(mode=0o700)
-        state.write_text(json.dumps({"version": 1, "runs": list(runs)}))
-        state.chmod(0o600)
+        if runs:
+            state = path.parent / "factory" / "orch-v1.json"
+            state.parent.mkdir(mode=0o700)
+            state.write_text(json.dumps({"version": 1, "runs": list(runs)}))
+            state.chmod(0o600)
         return path, data
 
     def unfinished(self, git_dir):
@@ -257,6 +317,12 @@ class PurgeTests(CheckoutFixture):
         with self.coordinator(path):
             self.assertIn(data["id"], self.refused(all=True))
         self.gone(all=True, on_stop=lambda _data: self.cannot_serve(path))
+
+    def test_all_keeps_a_first_coordinator_inside_the_project_from_starting(self):
+        path, _data = self.nested()
+        self.assertFalse((path.parent / "factory").exists())
+        self.gone(all=True, on_stop=lambda _data: self.cannot_serve(path))
+        self.stop.assert_called_once()
 
     def test_all_keeps_the_unfinished_apply_of_a_repository_inside_the_project(self):
         def nested():

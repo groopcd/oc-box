@@ -194,27 +194,86 @@ def _inside_refusal(path, data, *, discard):
     return None
 
 
+def _holders(lock):
+    """The IDs of this user's processes that hold ``lock``."""
+    found = []
+    try:
+        wanted = os.stat(lock)
+        processes = os.listdir("/proc")
+    except OSError:
+        return found
+    for process in filter(str.isdigit, processes):
+        opened = f"/proc/{process}/fd"
+        with contextlib.suppress(OSError):
+            for descriptor in os.listdir(opened):
+                with contextlib.suppress(OSError):
+                    # Not by /proc/locks: on btrfs its device numbers differ.
+                    if os.path.samestat(os.stat(f"{opened}/{descriptor}"), wanted):
+                        info = Path(f"/proc/{process}/fdinfo/{descriptor}")
+                        if b"FLOCK" in info.read_bytes():
+                            found.append(process)
+                            break
+    return found
+
+
+def _stuck_advice(lock):
+    """How to end what holds a coordinator's ``lock``, or None where nothing
+    is seen to."""
+    if not (found := _holders(lock)):
+        return None
+    processes = " ".join(found)
+    return (
+        f"If it does not answer, it is stuck: process {processes} holds {lock}. "
+        f"End it with 'kill {processes}', or 'kill -9 {processes}' if it stays, "
+        "then purge again. That deletes nothing: purge looks again, and still "
+        "refuses while an apply is unfinished or results are not applied."
+    )
+
+
 @contextlib.contextmanager
-def _coordinator_held_off(path):
-    """Take the coordinator's own lock; False where one serves the workspace."""
-    descriptor = None
+def _coordinator_held_off(path, ident):
+    """Take the lock a coordinator holds while it serves, until the caller is
+    done. It is made where none has served yet, so that a first one cannot start
+    either. Yields None once it is taken, else why not."""
+    folder = path.parent / "factory"
+    lock = folder / "lock"
+    directory = descriptor = reason = None
     try:
         try:
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(folder, 0o700)
+            directory = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             descriptor = os.open(
-                path.parent / "factory" / "lock",
+                "lock",
                 os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
                 0o600,
+                dir_fd=directory,
             )
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            free = True
-        except FileNotFoundError:  # no Factory folder, so none ever served
-            free = True
-        except OSError:
-            free = False
-        yield free
+        except FileNotFoundError:  # no registration left, so nothing to serve
+            pass
+        except BlockingIOError:
+            reason = (
+                f"Nothing was deleted: Factory's coordinator of workspace {ident} is "
+                "still running, so its results could change. It ends by itself soon "
+                "after the workspace closes. If it does not, run 'oc-box stop "
+                f"--workspace {ident}', wait a minute, then purge again."
+            )
+            advice = _stuck_advice(lock) or (
+                f"If it still runs then, restart this computer, which releases {lock}."
+            )
+            reason = f"{reason}\n{advice}"
+        except OSError as error:
+            reason = (
+                f"Nothing was deleted: purge cannot take Factory's lock {lock} "
+                f"({error.strerror}), which keeps a coordinator from starting. Put "
+                "that right, then purge again."
+            )
+        yield reason
     finally:
-        if descriptor is not None:
-            os.close(descriptor)
+        for opened in (descriptor, directory):
+            if opened is not None:
+                os.close(opened)
 
 
 @contextlib.contextmanager
@@ -232,18 +291,16 @@ def held_for_purge(path, data, *, discard, everything=False):
         if reason is None:
             inside = _workspaces_inside(path, data["project"]) if everything else []
             for registration, row in [(path, data), *inside]:
-                if not held.enter_context(_coordinator_held_off(registration)):
-                    ident = row["id"]
-                    reason = (
-                        "Nothing was deleted: Factory's coordinator of workspace "
-                        f"{ident} is still running, or its lock cannot be taken, so "
-                        "its results could change. It ends by itself soon after the "
-                        "workspace closes. If it does not, run 'oc-box stop "
-                        f"--workspace {ident}', wait a minute, then purge again."
-                    )
+                reason = held.enter_context(
+                    _coordinator_held_off(registration, row["id"])
+                )
+                if reason:
                     break
             else:
                 reason = look()  # it may have written just before it ended
+        # A stuck coordinator also stops what the refusal asks the user to run.
+        elif advice := _stuck_advice(path.parent / "factory" / "lock"):
+            reason = f"{reason}\n{advice}"
         yield reason
 
 
