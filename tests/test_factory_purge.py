@@ -11,7 +11,9 @@ import unittest
 from unittest.mock import patch
 
 from oc_box import factory_engine_stages as stages
+from oc_box import factory_service
 from oc_box import oc_box as box
+from oc_box.factory_client import FactoryError
 from oc_box import tui_storage
 
 try:
@@ -127,8 +129,8 @@ class PurgeTests(CheckoutFixture):
             called.assert_not_called()
         return str(raised.exception)
 
-    def gone(self, **options):
-        output = self.purge(**options)
+    def gone(self, on_stop=None, **options):
+        output = self.purge(on_stop, **options)
         self.assertFalse(self.path.parent.exists())
         self.remove.assert_called_once()
         return output
@@ -187,6 +189,115 @@ class PurgeTests(CheckoutFixture):
         self.remove.assert_not_called()
         self.retain.assert_not_called()
         self.assertTrue(self.path.exists())
+
+    # ---- a coordinator, which could change them --------------------------------
+    def coordinator(self, path):
+        """The lock a coordinator holds for as long as it serves."""
+        return factory_service._state_directory(path, path.parent.name)
+
+    def cannot_serve(self, path):
+        with self.assertRaises(FactoryError) as raised, self.coordinator(path):
+            pass
+        self.assertEqual(raised.exception.code, "already-serving")
+
+    def test_a_running_coordinator_holds_purge_before_it_does_anything(self):
+        self.save(run_facts(KEPT, "building"))
+        with self.coordinator(self.path):
+            for options in ({}, {"discard_factory_results": True}, {"all": True}):
+                with self.subTest(options=options):
+                    message = self.refused(**options)
+        self.assertIn("coordinator", message)
+        self.assertIn(f"oc-box stop --workspace {self.ident}", message)
+        self.gone()
+
+    def test_no_coordinator_can_serve_while_purge_works(self):
+        self.save(run_facts("F-" + "d" * 16, "applied"))
+        self.gone(on_stop=lambda _data: self.cannot_serve(self.path))
+        self.stop.assert_called_once()
+
+    # ---- what --all deletes besides this workspace --------------------------------
+    def repository(self, folder):
+        folder.mkdir(parents=True)
+        git(folder, "init", "-q")
+        return folder
+
+    def nested(self, *runs):
+        project = self.repository(self.project / "sub" / "nested")
+        path, data = box.create_workspace(project, "tumbleweed")
+        state = path.parent / "factory" / "orch-v1.json"
+        state.parent.mkdir(mode=0o700)
+        state.write_text(json.dumps({"version": 1, "runs": list(runs)}))
+        state.chmod(0o600)
+        return path, data
+
+    def unfinished(self, git_dir):
+        staging = git_dir / "oc-box-apply"
+        staging.mkdir(parents=True)
+        (staging / "journal").write_text("{")
+        return staging
+
+    def test_all_keeps_the_results_of_a_workspace_inside_the_project(self):
+        path, data = self.nested(run_facts(READY, "ready"))
+        message = self.refused(all=True)
+        self.assertIn(READY, message)
+        self.assertIn(f"--workspace {data['id']}", message)
+        self.assertIn("inside", message)
+        self.gone(all=True, discard_factory_results=True)
+
+    def test_all_keeps_an_unfinished_apply_of_a_workspace_inside_the_project(self):
+        path, data = self.nested(run_facts(UNFINISHED, "uncertain"))
+        message = self.refused(all=True, discard_factory_results=True)
+        self.assertIn(
+            f"oc-box factory recover {UNFINISHED} --workspace {data['id']}", message
+        )
+        self.gone()  # plain purge keeps the project, and what is inside it
+
+    def test_all_waits_for_the_coordinator_of_a_workspace_inside_the_project(self):
+        path, data = self.nested(run_facts("F-" + "d" * 16, "applied"))
+        with self.coordinator(path):
+            self.assertIn(data["id"], self.refused(all=True))
+        self.gone(all=True, on_stop=lambda _data: self.cannot_serve(path))
+
+    def test_all_keeps_the_unfinished_apply_of_a_repository_inside_the_project(self):
+        def nested():
+            return self.unfinished(self.repository(self.project / "a" / "b") / ".git")
+
+        def bare():
+            return self.unfinished(self.project / "mirror.git")
+
+        def submodule():
+            return self.unfinished(self.project / ".git" / "modules" / "lib")
+
+        def linked():
+            git_dir = self.root / "outside.git"
+            folder = self.project / "linked"
+            folder.mkdir()
+            (folder / ".git").write_text(f"gitdir: {git_dir}\n")
+            return self.unfinished(git_dir)
+
+        for make in (nested, bare, submodule, linked):
+            with self.subTest(make.__name__):
+                staging = make()
+                message = self.refused(all=True, discard_factory_results=True)
+                self.assertIn(str(staging), message)
+                self.assertIn("without --all", message)
+                shutil.rmtree(staging)
+        self.gone(all=True)
+
+    def test_all_refuses_a_folder_it_cannot_look_into(self):
+        closed = self.project / "closed"
+        closed.mkdir()
+        scandir = os.scandir
+
+        def denied(folder="."):  # permissions do not bind root, so stand in
+            if folder == str(closed):
+                raise PermissionError(13, "Permission denied", folder)
+            return scandir(folder)
+
+        with patch.object(os, "scandir", denied):
+            message = self.refused(all=True, discard_factory_results=True)
+        self.assertIn(str(closed), message)
+        self.gone(all=True)
 
     # ---- an unfinished apply ------------------------------------------------------
     def test_an_unfinished_apply_cannot_be_discarded(self):

@@ -4321,7 +4321,18 @@ options and from the dashboard too, refuses and deletes nothing while:
      override this;
    • **it cannot tell,** because Factory's saved runs or the project's
      Git folder cannot be read.  ‘--discard-factory-results’ does not
-     override this either.
+     override this either;
+   • **Factory's coordinator is still running,** so its results could
+     change.  It ends by itself soon after the workspace closes.  If it
+     does not, run ‘oc-box stop’, wait a minute, then purge again.
+     While ‘purge’ works, no coordinator can start.
+
+‘--all’ deletes the project folder, so it applies the same to every
+other workspace whose project is inside that folder, naming the
+workspace.  It also refuses, whatever ‘--discard-factory-results’ says,
+while a repository inside the folder (a nested repository, submodule or
+worktree) has an unfinished apply, or a folder there cannot be read.
+Plain ‘purge’ keeps all of those files.
 
 If recovery cannot run at all, your original files are in ‘old’ inside
 the ‘oc-box-apply’ folder of the project's Git folder, as ‘journal’
@@ -4329,9 +4340,9 @@ there lists them.  Put your files right yourself and move ‘oc-box-apply’
 out of the Git folder.  If ‘purge’ still names the run, also move the
 ‘factory’ folder out of ‘workspaces/ID/’ below ‘~/.local/state/oc-box/’
 (or the configured state root), which forgets all of the workspace's
-Factory runs.  A run that is still working has no result yet and does
-not stop ‘purge’: it ends with the workspace.  ‘purge --cleanup’ skips a
-workspace that any of this applies to, and names why.
+Factory runs.  A run that is still working has no result yet and is not
+listed: it ends with the workspace.  ‘purge --cleanup’ skips a workspace
+that any of this applies to, and names why.
 
 For a **standalone** workspace, conversations, configuration, and
 authentication live only in the container's private home volume and are
@@ -9376,20 +9387,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7295
 Node: Commands13472
-Node: Options320802
-Node: Lifecycle and persistence432073
-Node: Distribution images435754
-Node: Sessions and recovery441413
-Node: Devices and host permissions449083
-Node: Resource reports451440
-Node: Configuration and environment454420
-Node: Files475611
-Node: Exit status486609
-Node: Examples488017
-Node: Troubleshooting490185
-Node: Installation and manuals505631
-Node: Authors and license516422
-Node: See also517029
+Node: Options321459
+Node: Lifecycle and persistence432730
+Node: Distribution images436411
+Node: Sessions and recovery442070
+Node: Devices and host permissions449740
+Node: Resource reports452097
+Node: Configuration and environment455077
+Node: Files476268
+Node: Exit status487266
+Node: Examples488674
+Node: Troubleshooting490842
+Node: Installation and manuals506288
+Node: Authors and license517079
+Node: See also517686
 
 End Tag Table
 

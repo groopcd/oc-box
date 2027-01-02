@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from oc_box import factory_service
 from oc_box import (
     entrypoint_migration as migration,
     guarded_discard as discard,
@@ -1222,6 +1223,23 @@ class GuardedDiscardTests(unittest.TestCase):
         self.assert_original_evidence()
         self.assertEqual(self.run_plain_purge("--discard-factory-results"), 0)
         self.assertEqual(len(self.engine.removals), 2)
+
+    def test_guarded_purge_does_nothing_while_a_coordinator_serves(self):
+        _, events, _ = self.plain_purge_fixture()
+        save_runs(self.path.parent)
+
+        def state():  # purge's own locks aside
+            return sorted(
+                p for p in box.state_root().rglob("*") if not p.name.endswith("lock")
+            )
+
+        with factory_service._state_directory(self.path, self.ident):
+            before = state()
+            with self.assertRaisesRegex(box.BoxError, "Nothing was deleted.*coordinator"):
+                self.run_plain_purge("--discard-factory-results")
+        self.assertEqual(events, [])
+        self.assertEqual(self.engine.removals, [])
+        self.assertEqual(state(), before)
 
     def test_guarded_disposal_keeps_results_factory_has_not_applied(self):
         state = save_runs(self.path.parent)
