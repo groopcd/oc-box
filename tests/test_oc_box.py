@@ -1499,6 +1499,50 @@ class HalfStartedContainerTests(unittest.TestCase):
                 time.sleep(20)
         self.assertLess(time.monotonic() - started, 10)
 
+    @contextlib.contextmanager
+    def stderr_at(self, descriptor):
+        saved = os.dup(2)
+        try:
+            os.dup2(descriptor, 2)
+            yield
+        finally:
+            os.dup2(saved, 2)
+            os.close(saved)
+            os.close(descriptor)
+
+    def test_a_held_interrupt_is_announced_once(self):
+        read, write = os.pipe()
+        self.addCleanup(os.close, read)
+        done = []
+        with self.stderr_at(write), self.assertRaises(KeyboardInterrupt):
+            with box._finish_despite_interrupt():
+                signal.raise_signal(signal.SIGINT)
+                signal.raise_signal(signal.SIGINT)
+                done.append(True)
+        self.assertEqual(done, [True])
+        self.assertRegex(os.read(read, 4096), rb"\A\noc-box: [^\n]*Podman[^\n]*\n\Z")
+
+    def test_a_closed_terminal_does_not_break_the_held_step(self):
+        master, slave = os.openpty()
+        os.close(master)
+        done = []
+        with self.stderr_at(slave), self.assertRaises(KeyboardInterrupt):
+            with box._finish_despite_interrupt():
+                signal.raise_signal(signal.SIGINT)
+                done.append(True)
+        self.assertEqual(done, [True])
+
+    def test_an_interrupt_after_a_hangup_is_also_delivered_at_the_limit(self):
+        previous = signal.signal(signal.SIGHUP, lambda *_: None)
+        self.addCleanup(signal.signal, signal.SIGHUP, previous)
+        started = time.monotonic()
+        with self.assertRaises(KeyboardInterrupt):
+            with box._finish_despite_interrupt(limit=0.2):
+                signal.raise_signal(signal.SIGHUP)
+                signal.raise_signal(signal.SIGINT)
+                time.sleep(20)
+        self.assertLess(time.monotonic() - started, 10)
+
     def test_the_step_runs_where_the_terminal_cannot_signal_it(self):
         command = [sys.executable, "-c", "import os; print(os.getsid(0))"]
         with box._finish_despite_interrupt():
