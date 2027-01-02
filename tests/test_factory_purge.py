@@ -11,16 +11,17 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from oc_box import factory_engine_stages as stages
+from oc_box import factory_checkout as checkout
+from oc_box import factory_orch_daemon
 from oc_box import factory_service
 from oc_box import oc_box as box
 from oc_box.factory_client import FactoryError
 from oc_box import tui_storage
 
 try:
-    from test_factory_engine_stages import SOURCE, CheckoutFixture, git
+    from test_factory_checkout import SOURCE, CheckoutFixture, git
 except ImportError:
-    from tests.test_factory_engine_stages import SOURCE, CheckoutFixture, git
+    from tests.test_factory_checkout import SOURCE, CheckoutFixture, git
 
 READY, KEPT, UNFINISHED = ("F-" + letter * 16 for letter in "abc")
 
@@ -406,7 +407,27 @@ class PurgeTests(CheckoutFixture):
         return self.project / ".git" / "oc-box-apply"
 
     def test_a_journal_with_no_saved_run_holds_purge_until_recovered(self):
-        staging = self.killed_apply()
+        # Written from the workspace: the host keeps no record of its own.
+        script = (
+            self.child(
+                "real, seen = os.link, []\n"
+                "def link(*a, **k):\n"
+                "    seen.append(1)\n"
+                "    if len(seen) == 4:\n"
+                "        os.kill(os.getpid(), signal.SIGKILL)\n"
+                "    return real(*a, **k)\n"
+                "os.link = link\n"
+            )
+            + f"checkout.apply_in_workspace({str(self.project)!r}, writeset)\n"
+        )
+        done = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", script],
+            input=self.everything(),
+            capture_output=True,
+            timeout=120,
+        )
+        self.assertLess(done.returncode, 0, done.stderr)
+        staging = self.project / ".git" / "oc-box-apply"
         for options in ({}, {"discard_factory_results": True}, {"all": True}):
             with self.subTest(options=options):
                 message = self.refused(**options)
@@ -415,7 +436,7 @@ class PurgeTests(CheckoutFixture):
         self.assertIn(
             f"oc-box factory recover RUN_ID --workspace {self.ident}", message
         )
-        self.assertEqual(stages.recover(str(self.project))["state"], "restored")
+        self.assertEqual(checkout.recover(str(self.project))["state"], "restored")
         self.gone()
 
     def test_a_journal_beside_finished_runs_holds_purge(self):
@@ -442,6 +463,84 @@ class PurgeTests(CheckoutFixture):
         journal = json.loads((staging / "journal").read_text())
         (staging / "journal").write_text(json.dumps({**journal, "state": "committed"}))
         self.gone()
+
+    # ---- the host's own record ----------------------------------------------------
+    def host_apply_killed(self):
+        """An apply by this workspace's coordinator, killed part way: its record
+        is beside the registration, which purge deletes."""
+        self.host = self.path.parent / "factory"
+        self.host.mkdir(mode=0o700, exist_ok=True)
+        descriptor = os.open(self.host, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, descriptor)
+        self.journal = checkout.Journal(descriptor)
+        return self.killed_apply(), self.host / "apply-journal.json"
+
+    def test_the_hosts_record_of_an_unfinished_apply_cannot_be_discarded(self):
+        staging, record = self.host_apply_killed()
+        # The workspace can remove everything in the checkout, not this record.
+        shutil.rmtree(staging)
+        for saved in ((), (run_facts("F-" + "d" * 16, "applied"),)):
+            self.save(*saved)  # no saved run names it
+            for options in (
+                {},
+                {"discard_factory_results": True},
+                {"all": True},
+                {"delete_sessions": True},
+                {"discard_unsynced": True},
+                {"yes": False},
+            ):
+                with self.subTest(saved=len(saved), options=options):
+                    message = self.refused(**options)
+        self.assertIn(str(record), message)
+        self.assertIn("does not override this", message)
+        self.assertIn(
+            f"oc-box factory recover RUN_ID --workspace {self.ident}", message
+        )
+
+    def test_the_hosts_record_holds_purge_without_the_project(self):
+        _, record = self.host_apply_killed()
+        self.project.rename(self.root / "moved")
+        message = factory_orch_daemon.purge_refusal(self.path, self.data, discard=True)
+        self.assertIn(str(record), message)
+        self.assertIn("put the project folder back", message)
+
+    def test_a_record_of_the_hosts_that_cannot_be_read_holds_purge(self):
+        record = self.path.parent / "factory" / "apply-journal.json"
+        record.parent.mkdir(mode=0o700)
+        for name, plant, remove in (
+            ("damaged", lambda: record.write_text("{"), record.unlink),
+            ("a link", lambda: os.symlink("/dev/null", record), record.unlink),
+            ("a pipe", lambda: os.mkfifo(record), record.unlink),
+            ("a folder", record.mkdir, record.rmdir),
+        ):
+            with self.subTest(name):
+                plant()
+                message = self.refused(discard_factory_results=True)
+                self.assertIn(str(record), message)
+                self.assertIn("cannot be read", message)
+                remove()
+
+    def test_a_recovered_apply_of_the_hosts_does_not_hold_purge(self):
+        self.host_apply_killed()
+        self.assertEqual(self.recover()["state"], "restored")
+        self.gone()
+
+    def test_a_finished_apply_of_the_hosts_does_not_hold_purge(self):
+        staging, record = self.host_apply_killed()
+        written = json.loads(record.read_text())
+        record.write_text(json.dumps({**written, "state": "committed"}))
+        shutil.rmtree(staging)
+        self.gone()
+
+    def test_the_checkouts_journal_is_only_glanced_at(self):
+        # The workspace writes it, and purge runs on the host.
+        staging = self.killed_apply()
+        with patch.object(
+            checkout, "_valid_journal", side_effect=AssertionError("parsed")
+        ):
+            self.assertIn("no saved Factory run", self.refused())
+        (staging / "journal").write_text('{"state": "committed", "ops": [')
+        self.gone()  # nothing of it is read past its state
 
     # ---- what cannot be told ------------------------------------------------------
     def test_unreadable_factory_records_hold_purge(self):

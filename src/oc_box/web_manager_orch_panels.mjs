@@ -52,6 +52,7 @@ const ENTRY_KINDS = { prompt: "Prompt", reply: "Reply", tool: "Tool", note: "Not
 const REFUSALS = {
   "head-mismatch": "The results changed since they were shown. Check them again before applying.",
   "round-mismatch": "A round has run since these results were shown. Check them again before applying.",
+  "write-mismatch": "The changes are not the ones shown. Check them again before applying.",
   "shutdown-active": "A run is still working or waiting for you. Let it finish or stop it first.",
   "shutdown-ready": "A run's changes still wait for you. Apply, recover or discard it first.",
   "shutdown-kept": "A run whose checks failed still keeps its changes, which cannot be applied. Discard it first.",
@@ -123,10 +124,11 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     "agent-failure", "agent-retry", "dropped-box", "dropped-title", "dropped",
     "agent-confirm", "message", "results", "results-rows", "files-box", "files-count", "files",
     "conflicts-box", "conflicts-title", "conflicts", "flags-box", "flags-count", "flags", "checks-box", "checks",
-    "reviews-box", "reviews", "apply", "ack-flags", "ack-replaced", "ack-findings", "blockers", "diff", "apply-button",
+    "reviews-box", "reviews", "apply", "ack-flags", "ack-replaced", "ack-findings", "unprotected", "ack-unprotected", "blockers", "diff", "apply-button",
     "apply-detail", "details-lost", "plan-hint", "apply-hint", "jump", "run-round", "round-box", "round-files", "moved",
     "said-box", "said-title", "said", "asked-box", "asked-title", "asked", "untested", "unused-box", "unused-title", "unused",
     "earlier-box", "earlier", "remote", "host", "host-commands",
+    "unrestored-box", "unrestored-title", "unrestored", "unrestored-more",
   ].map(name => [name, find(name)]));
   const ROUNDS = ["fix", "move", "verify"];
   const actions = Object.fromEntries(["pause", "resume", "stop", ...ROUNDS, "recover", "discard", "delete"].map(
@@ -1479,6 +1481,11 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
         current.state === "ready" ? "Open the workspace with oc-box start to apply these changes." : "";
     setText(ui["apply-detail"], !loading(current) ? [outcome && `Apply: ${outcome}`, closed].filter(Boolean).join(" ") :
       snapshot().owner ? "Loading the saved results…" : "Open the workspace with oc-box start to load the saved results.");
+    const [heading, left, remedy] = view.words.unrestored;
+    ui["unrestored-box"].hidden = !heading;
+    setText(ui["unrestored-title"], heading);
+    list(ui.unrestored, current.unrestored?.paths ?? []);
+    setText(ui["unrestored-more"], [left, remedy].filter(Boolean).join(" "));
     for (const name of ["moved", "replies-box", "said-box", "asked-box", "unused-box", "untested", "files-box", "round-box", "conflicts-box", "dropped-box", "flags-box", "checks-box",
       "reviews-box", "details-lost"]) {
       ui[name].hidden = true;
@@ -1620,7 +1627,8 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
       return item;
     }
     const applicable = current.state === "ready";
-    const key = `${current.id}/${result.head}/${result.apply.needs}/${current.round?.number ?? 0}`;
+    const round = current.round?.number ?? 0;
+    const key = `${current.id}/${result.head}/${result.write_set}/${result.apply.needs}/${round}`;
     if (key !== ackKey) {
       ackKey = key;
       ui.apply.reset();
@@ -1628,12 +1636,16 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     ui["ack-flags"].hidden = !applicable || !result.apply.needs.includes("flags");
     ui["ack-replaced"].hidden = !applicable || !result.apply.needs.includes("replaced");
     ui["ack-findings"].hidden = !applicable || !result.apply.needs.includes("findings");
+    ui["ack-unprotected"].hidden = !applicable || !result.apply.needs.includes("unprotected");
+    ui.unprotected.hidden = ui["ack-unprotected"].hidden;
+    setText(ui.unprotected, view.words.unprotected);
     list(ui.blockers, applicable || current.state === "failed" ? view.words.blockers : []);
     ui.diff.disabled = !ready();
     ui["apply-button"].hidden = remote || !applicable;
     ui["apply-button"].disabled = !mayApply();
     ui["apply-hint"].hidden = remote;
-    if (remote) for (const name of ["ack-flags", "ack-replaced", "ack-findings"]) ui[name].hidden = true;
+    const boxes = ["ack-flags", "ack-replaced", "ack-findings", "ack-unprotected", "unprotected"];
+    if (remote) for (const name of boxes) ui[name].hidden = true;
   }
 
   function renderHost() {
@@ -1654,9 +1666,11 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     const current = run(), apply = current?.result?.apply;
     // A "checkout" blocker leaves apply allowed, so that it can be tried again.
     return !remote && mayWrite() && snapshot().owner && current?.state === "ready" && apply?.allowed === true &&
+      typeof current.result.write_set === "string" &&
       (!apply.needs.includes("flags") || ui.apply.elements.ack_flags.checked) &&
       (!apply.needs.includes("replaced") || ui.apply.elements.ack_replaced.checked) &&
-      (!apply.needs.includes("findings") || ui.apply.elements.ack_findings.checked);
+      (!apply.needs.includes("findings") || ui.apply.elements.ack_findings.checked) &&
+      (!apply.needs.includes("unprotected") || ui.apply.elements.ack_unprotected.checked);
   }
 
   function render() {
@@ -1716,9 +1730,9 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
       // The confirmations follow what they confirm, which must have been read.
       const from = needs.includes("flags") ? ui["flags-box"] : needs.includes("replaced") ? ui["checks-box"] :
         needs.includes("findings") ? ui["reviews-box"] : null;
-      const { ack_flags, ack_replaced, ack_findings } = ui.apply.elements;
-      add(`apply/${current.id}/${current.result.head}/${needs}`,
-        [ui["apply-button"], ack_flags, ack_replaced, ack_findings],
+      const { ack_flags, ack_replaced, ack_findings, ack_unprotected } = ui.apply.elements;
+      add(`apply/${current.id}/${current.result.head}/${current.result.write_set}/${needs}`,
+        [ui["apply-button"], ack_flags, ack_replaced, ack_findings, ack_unprotected],
         { box: ui.results, from, to: ui.apply, hint: ui["apply-hint"],
           text: [ui["flags-box"], ui["checks-box"], ui["reviews-box"]].map(box => box.textContent).join("") });
     }
@@ -2085,9 +2099,10 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     if (!event.isTrusted || !mayApply() || ui["apply-button"].getAttribute("aria-disabled") !== "false") return;
     const { needs } = current.result.apply;
     void act("orch_apply", {
-      run_id: current.id, head: current.result.head,
+      run_id: current.id, head: current.result.head, write_set: current.result.write_set,
       ack_flags: needs.includes("flags"), ack_findings: needs.includes("findings"),
       ...(needs.includes("replaced") ? { ack_replaced: true } : {}),
+      ...(needs.includes("unprotected") ? { ack_unprotected: true } : {}),
       // The rounds the results were shown with.
       ...(current.round ? { result_round: current.round.number } : {}),
     }, "Applying to your checkout.");

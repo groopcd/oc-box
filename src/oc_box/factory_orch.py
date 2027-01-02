@@ -30,16 +30,16 @@ import typing
 import uuid
 
 if __package__:
-    from . import activity_log, factory_agent, factory_alerts, factory_needs
-    from . import factory_orch_host
-    from . import factory_orch_stages
-    from . import factory_relay, factory_reports, factory_sandbox
+    from . import activity_log, factory_agent, factory_alerts, factory_checkout
+    from . import factory_needs, factory_orch_host, factory_orch_stages
+    from . import factory_relay, factory_reports, factory_sandbox, factory_writeset
     from . import factory_orch_protocol as protocol
     from .factory_client import FactoryError
 else:
     import activity_log
     import factory_agent
     import factory_alerts
+    import factory_checkout
     import factory_needs
     import factory_orch_host
     import factory_orch_protocol as protocol
@@ -47,6 +47,7 @@ else:
     import factory_relay
     import factory_reports
     import factory_sandbox
+    import factory_writeset
     from factory_client import FactoryError
 
 
@@ -76,6 +77,7 @@ _STASHED = (
     "base",
     "head",
     "result",
+    "writeset",
     "diff",
     "outputs",
     "shots",
@@ -170,6 +172,7 @@ _GRANT_PARTS, _GRANT_CHARS = 16, 1000
 _REMOVALS = 2  # engines removing results or old programs at once
 _STARTS = 1024  # remembered start keys
 _CHANGE_TICKS = 5
+_RECOVER_SECONDS = 2400  # an engine putting the originals back
 _RELOAD_SECONDS = 30  # before a failed reload is tried again, doubling each time
 _RELOAD_LIMIT_SECONDS = 3600
 _RELOAD_ASKED_SECONDS = 5  # the least between tries for someone who is waiting
@@ -766,10 +769,13 @@ class Run:
         self.notes, self.note_sequence = [], 0
         self.result, self.diff, self.outputs = None, "", {}
         self.shots = {}  # check name: [(size, PNG)], beside its output
+        # ``(head, changes)`` the host verified, and writes when they are confirmed.
+        self.writeset = None
         self.checks_passed, self.reviews = None, []
         self.checks_replaced = False  # the planner changed a check's command
         self.checkout_blocked = False
         self.interrupted = False  # an unfinished apply blocked this one
+        self.unrestored = []  # paths the last recovery named, for the user
         self.grants, self.hosts = set(), set()
         self.system_installs = False  # the supervisor may approve system packages
         self.reviewer_web = False  # the second reviewer may fetch web pages
@@ -2111,6 +2117,7 @@ class Orchestrator:
         run.state, run.reason, run.keeps_work = _ROUND_STATE[kind], None, False
         run.result, run.diff, run.outputs, run.reviews = None, "", {}, []
         run.shots = {}
+        run.writeset = None
         run.checks_passed, run.checks_replaced = None, False
         run.details, run.warnings = {}, list(run.warnings)
         run.failed_stage = run.failure = None
@@ -2519,7 +2526,7 @@ class Orchestrator:
         self._finish(run, agent, collect=access == "build")
         return reply
 
-    def _publish(self, run, result, diff):
+    def _publish(self, run, result, diff, writeset=None):
         result = json.loads(json.dumps(result))
         with self.lock:
             for check in result.get("checks", []):
@@ -2529,6 +2536,8 @@ class Orchestrator:
                 raise ValueError("invalid result")
             run.result = result
             run.diff = protocol.visible(diff)
+            verified = writeset and writeset[0] == result["head"]
+            run.writeset = writeset if verified else None
             for review in result["reviews"]:
                 agent = run.agents.get(review["agent_id"])
                 if agent is not None and review["decision"] in _REVIEW_WORDS:
@@ -3329,10 +3338,20 @@ class Orchestrator:
         return _run_row(run, _summary(run, self._unloaded_text()))
 
     def _view(
-        self, run, extras=False, rounds=False, replies=False, said=False, messages=False
+        self,
+        run,
+        extras=False,
+        rounds=False,
+        replies=False,
+        said=False,
+        messages=False,
+        endings=None,
+        unprotected=False,
     ):
-        """``extras``, ``rounds``, ``replies``, ``said`` and ``messages`` add keys
-        or entries that a client from before them would refuse."""
+        """``extras``, ``rounds``, ``replies``, ``said``, ``messages`` and
+        ``endings`` add keys or entries that a client from before them would
+        refuse. ``endings`` are the CRLF paths of the run's write set, for a
+        client that will name it."""
         waiting = {request.agent_id for request in run.requests}
         waiting |= {agent.id for agent in _held(run)}
         option = {"system_installs": True} if run.system_installs else {}
@@ -3412,6 +3431,18 @@ class Orchestrator:
                     ],
                     **run.history,  # after a restart, what was on screen before
                 }
+        if endings is not None and view["result"] and run.writeset is not None:
+            view["result"]["write_set"] = run.writeset[1].digest(endings)
+            if unprotected:  # to be acknowledged like the rest
+                apply = view["result"]["apply"]
+                needs = [*apply["needs"], "unprotected"]
+                view["result"]["apply"] = {**apply, "needs": needs}
+            if endings:
+                view["result"]["crlf"] = [
+                    protocol.clip(protocol.visible(path, raw=True), protocol.PATH_BYTES)
+                    for path in sorted(endings)[: protocol.FILES]
+                ]
+                view["result"]["crlf_total"] = len(endings)
         return view
 
     # ---- requests -----------------------------------------------------------------
@@ -3468,6 +3499,18 @@ class Orchestrator:
             )
             raise FactoryError("results-loading" if self.owner else "owner-required")
 
+    def _line_endings(self, run_id):
+        """``(write set, the paths it would be written to with CRLF, whether
+        only the workspace can write it)``, or None. The checkout is read
+        without the lock."""
+        with self.lock:
+            writeset = self._find(run_id).writeset
+        if writeset is None:
+            return None
+        unprotected = self._host.unprotected()
+        endings = self._host.line_endings(writeset[1], unprotected)
+        return writeset, endings, unprotected
+
     def _orch_run(
         self,
         run_id,
@@ -3476,12 +3519,26 @@ class Orchestrator:
         replies=False,
         said=False,
         messages=False,
+        writes=False,
+        unrestored=0,
     ):
+        read = self._line_endings(run_id) if writes else None
         with self.lock:
             run = self._find(run_id)
             if _unloaded(run):
                 self._want(run)
-            view = self._view(run, extras, rounds, replies, said, messages)
+            current = read is not None and read[0] is run.writeset
+            endings, unprotected = read[1:] if current else (None, False)
+            view = self._view(
+                run, extras, rounds, replies, said, messages, endings, unprotected
+            )
+            if writes and run.unrestored:
+                paths, after = protocol.unrestored_page(run.unrestored, unrestored)
+                view["unrestored"] = {
+                    "paths": paths,
+                    "total": len(run.unrestored),
+                    "next": after,
+                }
             data = {
                 "workspace_id": self.workspace_id,
                 "generation": self.generation,
@@ -4006,6 +4063,7 @@ class Orchestrator:
             if run.stash is None:  # a round's stop keeps the previous result
                 run.result, run.diff, run.outputs = None, "", {}
                 run.shots = {}
+                run.writeset = None
             self._end(run, "stopped")
         return {"ok": True}
 
@@ -4036,6 +4094,7 @@ class Orchestrator:
                 raise FactoryError("not-stoppable")
             run.result, run.diff, run.outputs = None, "", {}
             run.shots = {}
+            run.writeset = None
             run.verify = run.keeps_work = False
             if run.state != "applied":
                 run.state, run.reason = "discarded", None
@@ -4129,14 +4188,24 @@ class Orchestrator:
                 run.removing = False
 
     def _orch_apply(
-        self, run_id, head, ack_flags, ack_findings, ack_replaced=False, result_round=0
+        self,
+        run_id,
+        head,
+        ack_flags,
+        ack_findings,
+        ack_replaced=False,
+        result_round=0,
+        write_set=None,
+        ack_unprotected=False,
     ):
         acknowledged = {
             "flags": ack_flags,
             "replaced": ack_replaced,
             "findings": ack_findings,
+            "unprotected": ack_unprotected,
         }
-        confirmed = head, acknowledged, result_round
+        read = self._line_endings(run_id)
+        confirmed = head, acknowledged, result_round, write_set, read
         with self.lock:
             run = self._find(run_id)
             self._appliable(run, *confirmed)
@@ -4151,11 +4220,13 @@ class Orchestrator:
             run.state, run.checkout_blocked = "applying", False
             run.acknowledged = [need for need, given in acknowledged.items() if given]
             run.details.pop("apply", None)
+            run.unrestored = []
             self._touch(run)
             if self.broken:  # "applying" must be on disk before anything is written
                 run.state = "ready"
                 raise FactoryError("storage")
-        self._writer(self._apply, run)
+        # How it is written is settled here, before anything is.
+        self._writer(self._apply, run, *read[1:])
         return {"ok": True}
 
     def _required_still_passed(self, run):
@@ -4173,7 +4244,7 @@ class Orchestrator:
             self._touch(run)
             raise FactoryError("checks-changed")
 
-    def _appliable(self, run, head, acknowledged, result_round):
+    def _appliable(self, run, head, acknowledged, result_round, write_set, read):
         """Refuse unless what was confirmed is still what would be applied."""
         if run.state != "ready":
             raise FactoryError("not-appliable")
@@ -4183,33 +4254,42 @@ class Orchestrator:
         if result_round != run.rounds:
             raise FactoryError("round-mismatch")
         self._results(run)
-        if run.result is None:
+        if run.result is None or run.writeset is None or run.writeset[0] != head:
             raise FactoryError("not-appliable")
+        # The head is a name the workspace gave; this names the bytes written.
+        if (
+            read is None
+            or read[0] is not run.writeset
+            or write_set != run.writeset[1].digest(read[1])
+        ):
+            raise FactoryError("write-mismatch")
         apply = run.result["apply"]
         if any(b in ("checks", "review") for b in apply["blockers"]):
             raise FactoryError("not-appliable")
-        if not all(acknowledged[need] for need in apply["needs"]):
+        needs = [*apply["needs"], *(["unprotected"] if read[2] else [])]
+        if not all(acknowledged[need] for need in needs):
             raise FactoryError("ack-required")
 
-    def _apply(self, run):
-        outcome, link, context = None, None, None
+    def _apply(self, run, endings, unprotected=False):
+        outcome, context = None, None
         try:
             with self._host.admission(30):
-                link, _ = self._engine(run.id, "tool")
-                context = _Stages(self, run, link)
+                self._host.identity()  # the workspace must still be the run's
+                context = _Stages(self, run, None)
+                context.endings = endings  # as confirmed
+                context.unprotected = unprotected
                 outcome = factory_orch_stages.run_apply(context)
                 if outcome.state == "applied":
-                    with contextlib.suppress(protocol.EngineError):
-                        self._removed(run, link.call("remove", {}, 300))
+                    self._remove_applied(run)
         except Exception:
             pass
         finally:
-            if link is not None:
-                self._discard_link(link)
+            if context is not None and context.link is not None:
+                self._discard_link(context.link)
         with self.lock:
             if outcome is None:
-                # Nothing was sent: nothing can have been written.
-                sent = context is not None and "stage-apply" in context.sent
+                # Nothing was started: nothing can have been written.
+                sent = context is not None and "write" in context.sent
                 outcome = (
                     protocol.Outcome("uncertain")
                     if sent
@@ -4220,7 +4300,7 @@ class Orchestrator:
             if outcome.state == "applied":
                 run.state, run.reason = "applied", None
                 run.diff, run.outputs, run.shots = "", {}, {}
-                run.result = None
+                run.result = run.writeset = None
                 run.details.pop("apply", None)
             elif outcome.state == "ready" or (
                 outcome.state == "failed" and run.interrupted
@@ -4236,8 +4316,18 @@ class Orchestrator:
                 run.state, run.reason, run.failed_stage = "uncertain", "uncertain", 4
             self._touch(run)
 
+    def _remove_applied(self, run):
+        """Remove the stored results in the workspace, where an engine can."""
+        with contextlib.suppress(Exception):
+            link, _ = self._engine(run.id, "tool")
+            try:
+                self._removed(run, link.call("remove", {}, 300))
+            finally:
+                self._discard_link(link)
+
     def _orch_recover(self, run_id):
         with self.lock:
+            self._find(run_id).unrestored = []
             if not _recoverable(self._find(run_id)):
                 raise FactoryError("not-appliable")
         if not self._host.owner_ready():
@@ -4258,21 +4348,20 @@ class Orchestrator:
 
         ``run_recover`` reports ``applied`` only for this run's own head.
         """
-        outcome, link = None, None
+        outcome, context = None, None
         identity = baseline = None
         try:
             with self._host.admission(30):
                 identity, baseline = self._host.identity(), self._host.stop_baseline()
-                link, _ = self._engine(run.id, "tool")
-                outcome = factory_orch_stages.run_recover(_Stages(self, run, link))
+                context = _Stages(self, run, None)
+                outcome = factory_orch_stages.run_recover(context)
                 if outcome.state == "applied":
-                    with contextlib.suppress(protocol.EngineError):
-                        self._removed(run, link.call("remove", {}, 300))
+                    self._remove_applied(run)
         except Exception:
             pass
         finally:
-            if link is not None:
-                self._discard_link(link)
+            if context is not None and context.link is not None:
+                self._discard_link(context.link)
         with self.lock:
             if outcome is None:
                 outcome = protocol.Outcome("ready", "checkout")
@@ -4287,6 +4376,7 @@ class Orchestrator:
                 run.state, run.reason = "applied", None
                 run.result, run.diff, run.outputs = None, "", {}
                 run.shots = {}
+                run.writeset = None
             else:  # originals are back; applying again checks the files first
                 run.state, run.reason = "ready", None
                 run.interrupted, run.checkout_blocked = unfinished, False
@@ -4323,7 +4413,7 @@ class Orchestrator:
         Only a verdict on the stored results, ``artifact`` or another head, fails
         the run, which lets them be removed. Anything else is tried again later.
         """
-        link, result, diff = None, None, ""
+        link, result, diff, writeset = None, None, "", None
         try:
             link, _ = self._engine(run.id, "tool")
             read = {"base": run.base, "head": run.head}  # the slot holding it
@@ -4336,14 +4426,20 @@ class Orchestrator:
             summary = _stored(described)
             if summary["head"] != run.head:
                 raise _Fail("artifact")
-            pages, offset = [], 0
-            while offset is not None:
-                read = {"offset": offset, "head": run.head}
-                page = _stored(link.call("stage-diff", read, 600))
-                pages.append(page["text"])
-                offset = page["next"]
-            diff = "".join(pages)
-            result = _stored_result(run, summary)
+            with factory_orch_stages.exported(
+                lambda offset: _stored(
+                    link.call("stage-export", {"offset": offset}, 600)
+                )
+            ) as export:
+                try:
+                    changes, shown = self._host.verify(
+                        run.base, export, summary["flags"], protect
+                    )
+                except factory_writeset.ResultError:
+                    raise _Fail("artifact") from None
+            writeset, diff = (run.head, changes), shown["diff"]
+            blocked = shown["blocked"] or summary.get("blocked")
+            result = _stored_result(run, {**summary, **shown, "blocked": blocked})
             if not protocol.valid_result(result):
                 result = None
         except _Fail:
@@ -4382,6 +4478,7 @@ class Orchestrator:
                 run.warnings = list(dict.fromkeys([*warnings, *run.warnings]))
                 for name, output in outputs.items():
                     self._output(run, name, output)
+            run.writeset = writeset if result is not None else None
             self._touch(run)
 
     # ---- the clock ----------------------------------------------------------------
@@ -4574,7 +4671,10 @@ class _Stages:
         self.results = list(results)
         self.reports = dict(reports or {})  # untrusted: builder ID to final answer
         self.sent = set()
-        self.refusal = None  # why the engine refused the apply
+        self.refusal = None  # why the apply was refused
+        self.writeset = run.writeset  # ``(head, changes)`` verified on the host
+        self.endings = frozenset()  # the confirmed CRLF paths of an apply
+        self.unprotected = False  # whether the workspace is to write it
         # In a round: its number and allowance, what the previous result was
         # asked, and what the fix changed.
         self.fixes, self.allowance = run.fixes, None  # which fix round this is
@@ -4609,14 +4709,129 @@ class _Stages:
                 if kind != "service"
             )
 
+    @property
+    def link(self):
+        return self._link
+
     def engine(self, operation, args, timeout):
         self.sent.add(operation)
-        reply = self._orchestrator._stage_op(
+        return self._orchestrator._stage_op(
             self._run, self._link, operation, args, timeout
         )
-        if operation == "stage-apply" and reply.get("state") == "refused":
-            self.refusal = reply.get("code")
-        return reply
+
+    def verify(self, summary, export):
+        """What the host shows of the result the engine exported, or None where
+        it cannot vouch for it."""
+        try:
+            changes, shown = self._orchestrator._host.verify(
+                self.base, export, summary["flags"], self.protect
+            )
+        except factory_writeset.ResultError:
+            return None
+        self.writeset = summary["head"], changes
+        return shown
+
+    def write(self):
+        """Write the verified result into the checkout: here on the host, or in
+        the workspace where that was found impossible and accepted. A failure
+        of one is never tried the other way."""
+        self.sent.add("write")
+        try:
+            if self.unprotected:
+                self._write_in_workspace()
+            else:
+                self._orchestrator._host.apply(
+                    self.writeset[1],
+                    self.head,
+                    self._orchestrator._directory,
+                    self.endings,
+                )
+        except factory_checkout.ApplyError as error:
+            self.refusal = error.code
+            raise
+
+    def _write_in_workspace(self):
+        mounts = self._orchestrator._host.before_workspace_write(
+            self._orchestrator._directory
+        )
+        args = {
+            "base": self.base,
+            "head": self.head,
+            "write_set": self.writeset[1].digest(self.endings),
+            "mounts": mounts,
+        }
+        try:
+            self._link, _ = self._orchestrator._engine(self.run_id, "tool")
+            reply = self.engine(
+                "stage-write", args, timeout=factory_orch_stages.WRITE_SECONDS
+            )
+        except protocol.EngineError as error:
+            if error.uncertain:
+                raise
+            raise factory_checkout.ApplyError("failed") from None  # never ran
+        except Exception:
+            if "stage-write" in self.sent:
+                raise
+            raise factory_checkout.ApplyError("failed") from None
+        if reply.get("state") == "applied":
+            return
+        if "error" in reply:  # stopped before anything was written
+            raise factory_checkout.ApplyError("failed")
+        code, paths = reply.get("code"), reply.get("paths", [])
+        if code not in factory_orch_stages.WRITE_CODES or not (
+            isinstance(paths, list) and all(isinstance(path, str) for path in paths)
+        ):
+            raise protocol.EngineError("reply", uncertain=True)  # unclear
+        raise factory_checkout.ApplyError(code, paths)
+
+    def restore(self):
+        """Recover an unfinished apply: from the host's journal, or, for one the
+        workspace ran, by the engine. Keeps the paths it names for the user."""
+        try:
+            found = self._orchestrator._host.recover(self._orchestrator._directory)
+        except factory_checkout.ApplyError as error:
+            self._name(error.paths)
+            raise
+        if found is None:
+            self._link, _ = self._orchestrator._engine(self.run_id, "tool")
+            reply = self.engine("stage-recover", {}, timeout=_RECOVER_SECONDS)
+            if reply.get("unrestored"):
+                self._name(self._engine_names(), shown=True)
+            return reply
+        self._name([*found["kept"], *(path for path, _ in found["saved"])])
+
+        def shown(path):
+            return protocol.visible(path, raw=True)[:200]
+
+        return {
+            **found,
+            "kept": [shown(path) for path in found["kept"][:20]],
+            "saved": [[shown(path), place] for path, place in found["saved"][:20]],
+        }
+
+    def _engine_names(self):
+        """The paths the engine's recovery named, read in pages. The engine is
+        the workspace's: what it says is bounded and only ever shown."""
+        names, offset = [], 0
+        while offset is not None and len(names) < protocol.MAX_UNRESTORED:
+            args = {"offset": offset}
+            page = self.engine("stage-unrestored", args, timeout=_RECOVER_SECONDS)
+            paths, after = page.get("paths"), page.get("next")
+            if not (isinstance(paths, list) and all(isinstance(p, str) for p in paths)):
+                raise protocol.EngineError("reply")
+            names += paths
+            offset = after if type(after) is int and after > offset else None
+        return names
+
+    def _name(self, paths, *, shown=False):
+        """What recovery says does not hold what it held before the apply."""
+        limit = protocol.UNRESTORED_BYTES
+        clip = functools.partial(protocol.clip, limit=limit, shown=shown)
+        # Told apart by the whole name, before anything is done to it.
+        names = [clip(path) for path in sorted(set(paths))][: protocol.MAX_UNRESTORED]
+        with self._orchestrator.lock:
+            if not self.stale:
+                self._run.unrestored = names
 
     def run_agent(
         self, agent_id, role, prompt, *, source, access, again=None, accept=None
@@ -4643,7 +4858,7 @@ class _Stages:
     def publish(self, result, diff):
         with self._orchestrator.lock:
             if not self.cancelled():
-                self._orchestrator._publish(self._run, result, diff)
+                self._orchestrator._publish(self._run, result, diff, self.writeset)
 
     def progress(self, stage, detail):
         with self._orchestrator.lock:

@@ -430,7 +430,7 @@ class ScreenRuleTests(unittest.TestCase):
         raised = set(re.findall(r'FactoryError\("([a-z-]+)"\)', source))
         # Codes of reads, and of apply and recover, which the screens do not send.
         other = {"ack-required", "head-mismatch", "round-mismatch", "not-appliable"}
-        other |= {"output-lost"}
+        other |= {"output-lost", "write-mismatch"}
         self.assertEqual(raised - other - set(refused), set())
 
     def test_the_screens_send_only_what_the_channel_offers(self):

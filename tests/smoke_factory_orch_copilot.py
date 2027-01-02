@@ -551,7 +551,9 @@ def drive(box, config, project):
         {effort(r) for r in agents} == {"high"},
         [(r["path"], effort(r), bool(r["body"].get("tools"))) for r in requests],
     )
-    status, output = cli(box, "apply", run_id, "--head", result.get("head", "0" * 40))
+    named = ("--head", result.get("head", "0" * 40))
+    named += ("--write-set", result.get("write_set", "0" * 64))
+    status, output = cli(box, "apply", run_id, *named)
     check(
         "apply writes the file",
         status == 0 and (project / "greet.py").read_text() == GREET,

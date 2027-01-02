@@ -128,6 +128,15 @@ class ConfirmationTests(unittest.TestCase):
     def applied(self, fake):
         return [payload for action, payload in fake.calls if action == "orch_apply"]
 
+    def test_converted_line_endings_are_said_before_the_code(self):
+        with self.fake() as fake:
+            fake.line_endings = ["app.py"]
+            said = []
+            self.assertIs(
+                self.confirm(fake, at_code=lambda: said.append(self.said())), True
+            )
+            self.assertIn(f"{protocol.CRLF_TEXT} app.py", said[0])
+
     def test_usage_and_dropped_tasks_are_said_before_the_code(self):
         with self.fake() as fake:
             run = fake._runs[0]
@@ -150,7 +159,10 @@ class ConfirmationTests(unittest.TestCase):
             fake.end_round(view["id"])
             self.assertIs(self.confirm(fake), True)
             self.assertEqual(self.applied(fake)[0]["result_round"], 1)
-            for text in (protocol.round_text("fix", 1, "adopted"), "On the first result:"):
+            for text in (
+                protocol.round_text("fix", 1, "adopted"),
+                "On the first result:",
+            ):
                 self.assertIn(text, self.said())
 
     def test_an_untested_result_and_what_was_asked_are_said_before_the_code(self):
@@ -219,6 +231,48 @@ class ConfirmationTests(unittest.TestCase):
                     )
             self.assertIs(reply, True)
             self.assertIs(self.applied(fake)[0]["ack_replaced"], True)
+
+    def test_an_unprotected_apply_is_warned_of_and_accepted_apart(self):
+        with self.fake() as fake:
+            fake.unprotected = True
+            run = fake._runs[0].view
+            run["result"]["apply"] = {"allowed": True, "needs": [], "blockers": []}
+            self.shown, asked = [], []
+
+            def ask(prompt, **options):
+                asked.append((prompt, self.said()))
+                if "APPLY " in prompt:
+                    return "APPLY " + prompt.split("APPLY ")[1][:6]
+                if prompt.startswith("Type yes"):
+                    return self.answer
+                return ""
+
+            for self.answer, sent in (("y", 0), ("yes", 1)):
+                with self.subTest(answer=self.answer):
+                    asked.clear()
+                    self.shown.clear()
+                    factory_terminal_orch.confirm(
+                        self.box,
+                        Path("workspace.json"),
+                        {"id": WORKSPACE},
+                        run["id"],
+                        run["result"]["head"],
+                        fake.generation,
+                        show=self.shown.append,
+                        ask=ask,
+                        size=lambda: (80, 24),
+                        clear=lambda: None,
+                        checked=lambda: True,
+                    )
+                    self.assertEqual(len(self.applied(fake)), sent)
+                    prompt, before = next(x for x in asked if "protection" in x[0])
+                    self.assertIn(
+                        "apply without your computer's protection", prompt
+                    )
+                    words = " ".join(protocol.NEEDS_TEXT["unprotected"].split())
+                    self.assertIn(words, before)
+                    self.assertEqual(before.count(words), 1)
+            self.assertIs(self.applied(fake)[0]["ack_unprotected"], True)
 
     def test_nothing_is_sent_once_the_owner_no_longer_verifies(self):
         with self.fake() as fake:

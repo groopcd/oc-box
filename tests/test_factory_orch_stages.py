@@ -13,10 +13,12 @@ import time
 import tracemalloc
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from oc_box import factory_agent, factory_relay, factory_result, factory_terminal_orch
-from oc_box import factory_sandbox, factory_screenshot, file_preview_png
+from oc_box import factory_checkout, factory_orch_host, factory_sandbox
+from oc_box import factory_screenshot, factory_writeset, file_preview_png
 from oc_box import factory_engine_stages as engine_stages
 from oc_box import factory_orch_protocol as protocol
 from oc_box import factory_orch_stages as stages
@@ -151,7 +153,7 @@ class Engine:
         self.project, self.home, self.run_dir = str(project), str(home), str(run_dir)
         self.factory, self.results, self.agents = factory, {}, []
         self.old_home = None
-        self.stage_dir, self.round = None, False
+        self.stage_dir, self.round, self.export = None, False, None
         self.shots = {}
 
     def new_agent(self, name):
@@ -177,6 +179,19 @@ def approval(prompt, decision="approve", findings=(), change_set=None):
 FIXED_NOTHING = {"failed_checks": [], "requested_changes": [], "asked": []}
 
 
+class Host(factory_orch_host.WorkspaceHost):
+    """The real host side of a checkout, with no container to ask."""
+
+    def __init__(self, project):
+        super().__init__(None, None, {"project": project})
+
+    def mounted(self):
+        return frozenset()
+
+    def _registered(self, descriptor):
+        return True
+
+
 class Context:
     """The coordinator's side of the seam, with the 1 MiB line limit."""
 
@@ -190,6 +205,40 @@ class Context:
         self.published, self.prompts, self.outputs, self.warnings = [], {}, {}, []
         self.over = []  # the limits results were said to be over
         self.details, self.stop = [], False
+        self.host, self.writeset = Host(engine.project), None
+
+    def verify(self, summary, export):
+        protect = getattr(self, "protect", [])
+        try:
+            self.writeset, shown = self.host.verify(
+                self.base, export, summary["flags"], protect
+            )
+        except factory_writeset.ResultError:
+            return None
+        return shown
+
+    @contextlib.contextmanager
+    def state(self):
+        """The coordinator's private folder."""
+        folder = os.path.join(os.path.dirname(self.box.run_dir), "host-state")
+        os.makedirs(folder, 0o700, exist_ok=True)
+        descriptor = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            yield descriptor
+        finally:
+            os.close(descriptor)
+
+    def write(self):
+        endings = self.host.line_endings(self.writeset)
+        with self.state() as state:
+            self.host.apply(self.writeset, self.head, state, endings)
+
+    def restore(self):
+        with self.state() as state:
+            found = self.host.recover(state)
+        return (
+            found if found is not None else self.engine("stage-recover", {}, timeout=60)
+        )
 
     def engine(self, op, args, timeout):
         reply = engine_stages.HANDLERS[op](self.box, json.loads(json.dumps(args)))
@@ -310,6 +359,19 @@ class SeamFixture(unittest.TestCase):
         ]
         self.assertEqual(leftovers, [])
         return outcome
+
+    def apply_stored(self, base, head):
+        """Read the stored result in a later engine and write it as the host does."""
+        engine = Engine(self.project, self.box.home, self.box.run_dir)
+        ctx = Context(engine, base)
+        summary = ctx.engine("stage-describe", {"base": base, "head": head}, 60)
+        self.assertEqual(summary["head"], head)
+        with stages.exported(
+            lambda offset: ctx.engine("stage-export", {"offset": offset}, 60)
+        ) as export:
+            self.assertIsNotNone(ctx.verify(summary, export))
+        ctx.head = head
+        ctx.write()
 
     def assert_checkout_untouched(self):
         self.assertEqual(git(self.project, "status", "--porcelain"), "")
@@ -1403,9 +1465,7 @@ class SlotTests(SeamFixture):
         return self.call(engine or self.round, "stage-fixed", fixer="resolver")
 
     def apply(self, head):
-        engine = Engine(self.project, self.box.home, self.box.run_dir)
-        args = {"base": self.base, "head": head}
-        self.assertEqual(self.call(engine, "stage-apply", **args), {"state": "applied"})
+        self.apply_stored(self.base, head)
 
     def test_a_fix_is_the_fixers_tree_committed_on_the_base(self):
         clone = self.fixer({"two.txt": "two\n", "one.txt": None})
@@ -1490,11 +1550,7 @@ class SlotTests(SeamFixture):
         self.assertEqual(state["head"], second)
         self.assertEqual(os.listdir(run_dir / "results"), [second])
         self.assertFalse((run_dir / "round").exists())
-        applied = Engine(self.project, self.box.home, self.box.run_dir)
-        args = {"base": self.base, "head": second}
-        self.assertEqual(
-            self.call(applied, "stage-apply", **args), {"state": "applied"}
-        )
+        self.apply_stored(self.base, second)
         changed = (self.project / "app.py").read_text()
         self.assertIn("line eighteen", changed)
         self.assertNotIn("line two", changed)
@@ -1564,9 +1620,7 @@ class MoveTests(SeamFixture):
         return base, head
 
     def apply(self, base, head):
-        engine = Engine(self.project, self.box.home, self.box.run_dir)
-        args = {"base": base, "head": head}
-        self.assertEqual(self.call(engine, "stage-apply", **args), {"state": "applied"})
+        self.apply_stored(base, head)
 
     def content(self, name="app.py"):
         return (self.project / name).read_text()
@@ -1929,8 +1983,85 @@ class LimitTests(SeamFixture):
         self.assertIn(f"{factory_result.WALK_PATH:,} bytes", texts["path"])
         self.assertIn(f"{factory_agent._STATUS_BYTES >> 20} MiB", texts["status"])
         size = 2 * engine_stages.MAX_CONTENT >> 20
-        self.assertIn(f"{size} MiB", engine_stages.REASONS["large"])
+        self.assertIn(f"{size} MiB", factory_checkout.REASONS["large"])
         self.assertIn(f"{size} MiB", stages._REFUSALS["large"])
+
+
+def recorded_as(repository, mode, name):
+    """Commit the top-level file ``name`` anew with the tree mode ``mode``, which
+    old releases of Git wrote and Git still reads as 100644 or 100755."""
+
+    def raw(*args, data=b""):
+        return subprocess.run(
+            ["git", "-C", str(repository), *args],
+            input=data,
+            env=GIT_ENV,
+            check=True,
+            capture_output=True,
+        ).stdout
+
+    tree = raw("cat-file", "tree", "HEAD^{tree}")
+    old = b"100644 " + name.encode() + b"\0"
+    assert old in tree, name
+    tree = tree.replace(old, mode.encode() + old[6:])
+    written = raw("hash-object", "-w", "-t", "tree", "--literally", "--stdin", data=tree)
+    commit = raw("commit-tree", "-p", "HEAD", "-m", "legacy", written.strip().decode())
+    raw("update-ref", "HEAD", commit.strip().decode())
+    assert raw("status", "--porcelain") == b""
+    return commit.strip().decode()
+
+
+class LegacyModeTests(SeamFixture):
+    """A checkout with a file an old release of Git recorded as 100664."""
+
+    def setUp(self):
+        super().setUp()
+        self.base = recorded_as(self.project, "100664", "app.py")
+
+    def ready(self, work):
+        ctx = self.context(work)
+        self.assertEqual(self.run_stages(ctx).state, "ready")
+        self.assertNotIn("100664", ctx.diff)
+        return ctx
+
+    def status(self):
+        return git(self.project, "status", "--porcelain").split()
+
+    def test_it_is_changed_and_applied(self):
+        ctx = self.ready(FIRST)
+        self.assertEqual(stages.run_apply(ctx).state, "applied")
+        self.assertEqual((self.project / "app.py").read_text(), FIRST["app.py"])
+        self.assertEqual(self.status(), ["M", "app.py", "??", "one.txt"])
+
+    def written_from_the_workspace(self, ctx):
+        endings = ctx.host.line_endings(ctx.writeset, True)
+        args = {
+            "base": ctx.base,
+            "head": ctx.head,
+            "mounts": [],
+            "write_set": ctx.writeset.digest(endings),
+        }
+        self.assertEqual(ctx.engine("stage-write", args, 60), {"state": "applied"})
+
+    def test_the_workspaces_writer_agrees_on_what_was_confirmed(self):
+        self.written_from_the_workspace(self.ready(FIRST))
+        self.assertEqual((self.project / "app.py").read_text(), FIRST["app.py"])
+
+    def test_it_is_deleted(self):
+        ctx = self.ready({"app.py": None, "one.txt": "one\n"})
+        self.assertEqual(stages.run_apply(ctx).state, "applied")
+        self.assertFalse((self.project / "app.py").exists())
+
+    def test_a_file_beside_it_is_changed(self):
+        # The builder's commit rewrites the folder, app.py with it as 100644.
+        ctx = self.ready({"one.txt": "one\n"})
+        self.assertEqual([f["path"] for f in ctx.result["files"]], ["one.txt"])
+        self.assertEqual(stages.run_apply(ctx).state, "applied")
+        self.assertEqual(self.status(), ["??", "one.txt"])
+
+    def test_the_workspaces_writer_takes_a_change_beside_it(self):
+        self.written_from_the_workspace(self.ready({"one.txt": "one\n"}))
+        self.assertEqual(self.status(), ["??", "one.txt"])
 
 
 class ApplyOutcomeTests(SeamFixture):
@@ -1950,16 +2081,66 @@ class ApplyOutcomeTests(SeamFixture):
         self.assertEqual(stages.run_apply(self.ctx), ("ready", "checkout", None))
         self.assertIn("HEAD moved", self.ctx.details[-1][1])
 
+    def test_git_over_its_limits_refuses_the_workspaces_write(self):
+        endings = self.ctx.host.line_endings(self.ctx.writeset, True)
+        args = {
+            "base": self.ctx.base,
+            "head": self.ctx.head,
+            "mounts": [],
+            "write_set": self.ctx.writeset.digest(endings),
+        }
+        real = factory_sandbox.bounded_run
+        for limit in ("memory", "time"):
+            for command in ("--full-tree", "check-attr"):
+
+                def over(argv, **options):
+                    if command in argv:
+                        raise factory_sandbox.OverLimit(limit)
+                    return real(argv, **options)
+
+                with self.subTest(limit=limit, command=command):
+                    with patch.object(factory_sandbox, "bounded_run", over):
+                        reply = self.ctx.engine("stage-write", args, 60)
+                    self.assertEqual(
+                        (reply["state"], reply.get("code")), ("refused", limit)
+                    )
+                    self.assert_checkout_untouched()
+
     def test_a_file_too_large_to_compare_blocks_the_checkout(self):
         os.truncate(self.project / "app.py", 3 << 20)
-        with patch.object(engine_stages, "MAX_CONTENT", 1 << 20):
+        with patch.object(factory_checkout, "MAX_CONTENT", 1 << 20):
             self.assertEqual(stages.run_apply(self.ctx), ("ready", "checkout", None))
         self.assertIn("too large to compare: app.py", self.ctx.details[-1][1])
 
-    def test_only_the_approved_head_is_applied(self):
-        self.ctx.head = self.base
-        self.assertEqual(stages.run_apply(self.ctx), ("failed", "artifact", None))
+    def test_the_workspace_writes_only_what_was_confirmed(self):
+        writeset = self.ctx.writeset
+        endings = self.ctx.host.line_endings(writeset, True)
+        args = {
+            "base": self.ctx.base,
+            "head": self.ctx.head,
+            "mounts": [],
+            "write_set": writeset.digest(endings),
+        }
+        other = {**args, "write_set": "0" * 64}
+        reply = self.ctx.engine("stage-write", other, 60)
+        self.assertEqual((reply["state"], reply["code"]), ("refused", "failed"))
         self.assert_checkout_untouched()
+        reply = self.ctx.engine("stage-write", {**args, "mounts": ["app.py"]}, 60)
+        self.assertEqual((reply["state"], reply["code"]), ("refused", "filesystem"))
+        self.assert_checkout_untouched()
+        reply = self.ctx.engine("stage-write", args, 60)
+        self.assertEqual(reply, {"state": "applied"})
+        self.assertEqual((self.project / "one.txt").read_text(), "one\n")
+        self.assertEqual((self.project / "app.py").read_text(), FIRST["app.py"])
+        self.assertEqual(list((self.project / ".git").glob("oc-box-apply*")), [])
+
+    def test_what_the_workspace_stores_afterwards_changes_nothing(self):
+        for name in ("combined.bundle", "combined.json", "combined.diff"):
+            Path(self.box.run_dir, name).write_text("something else")
+        self.ctx.engine = Mock(side_effect=AssertionError)
+        self.assertEqual(stages.run_apply(self.ctx).state, "applied")
+        self.assertEqual((self.project / "one.txt").read_text(), "one\n")
+        self.assertEqual((self.project / "app.py").read_text(), FIRST["app.py"])
 
     def test_an_unfinished_earlier_apply_is_refused_until_recovered(self):
         stage = self.project / ".git/oc-box-apply"
@@ -1992,7 +2173,7 @@ class ApplyOutcomeTests(SeamFixture):
             ({"error": "engine"}, ("ready", "checkout", None)),
         ):
             with self.subTest(reply=reply):
-                self.ctx.engine = lambda op, args, timeout, reply=reply: reply
+                self.ctx.restore = lambda reply=reply: reply
                 self.assertEqual(stages.run_recover(self.ctx), expected)
 
     def test_another_runs_finished_apply_does_not_mark_this_one(self):
@@ -2037,18 +2218,16 @@ class ApplyOutcomeTests(SeamFixture):
         self.assert_checkout_untouched()
 
     def test_only_refusals_about_the_checkout_block_it(self):
-        for code in (
-            "moved operation dirty untracked symlink submodule bare unsafe "
-            "interrupted attributes filesystem limit busy failed digest repository"
-        ).split():
+        unclear = {"incomplete", "kept", "stuck"}  # the checkout may have changed
+        for code in sorted(set(factory_checkout.REASONS) - unclear):
             with self.subTest(code=code):
-                reply = {"state": "refused", "code": code}
-                self.ctx.engine = lambda op, args, timeout, reply=reply: reply
+                refusal = factory_checkout.ApplyError(code)
+                self.ctx.write = Mock(side_effect=refusal)
                 about_checkout = (
                     code
                     in (
-                        "moved operation dirty untracked symlink submodule bare "
-                        "unsafe interrupted"
+                        "moved operation dirty large untracked symlink submodule "
+                        "bare unsafe interrupted"
                     ).split()
                 )
                 self.assertEqual(
@@ -2057,29 +2236,69 @@ class ApplyOutcomeTests(SeamFixture):
                 )
                 self.assertNotEqual(self.ctx.details[-1][1], "Apply was refused")
 
-    def test_only_what_was_shown_is_written(self):
-        path = Path(self.box.run_dir, "combined.json")
-        state = json.loads(path.read_text())
-        path.write_text(json.dumps({**state, "digest": "0" * 64}))
-        self.assertEqual(stages.run_apply(self.ctx), ("ready", "digest", None))
-        self.assert_checkout_untouched()
-
-    def test_an_unconfirmed_call_is_uncertain_and_not_repeated(self):
-        for failure, expected in (
-            (protocol.EngineError("engine", True), ("uncertain", "uncertain", None)),
-            (OSError(), ("uncertain", "uncertain", None)),
-            (protocol.EngineError("engine"), ("ready", "engine", None)),
+    def test_an_unclear_write_is_uncertain_and_not_repeated(self):
+        for failure, detail in (
+            (factory_checkout.ApplyError("incomplete"), "recover the apply"),
+            (factory_checkout.ApplyError("kept", ["a.py"]), "you changed: a.py"),
+            (factory_checkout.ApplyError("stuck", ["a.py"]), stages.STUCK_TEXT),
+            (OSError(), "Unclear result"),
         ):
             with self.subTest(failure=failure):
-                calls = []
+                self.ctx.write = Mock(side_effect=failure)
+                self.assertEqual(
+                    stages.run_apply(self.ctx), ("uncertain", "uncertain", None)
+                )
+                self.assertIn(detail, self.ctx.details[-1][1])
+                self.ctx.write.assert_called_once_with()
 
-                def engine(op, args, timeout, failure=failure, calls=calls):
-                    calls.append(op)
-                    raise failure
 
-                self.ctx.engine = engine
-                self.assertEqual(stages.run_apply(self.ctx), expected)
-                self.assertEqual(calls, ["stage-apply"])
+class StuckApplyTests(unittest.TestCase):
+    """Where the host left an apply half undone rather than replace anything,
+    the stage says where the originals are."""
+
+    def said(self, run, call):
+        details = []
+
+        def stuck(*args):
+            raise factory_checkout.ApplyError("stuck", ["app.py"])
+
+        ctx = SimpleNamespace(
+            head="a" * 40,
+            progress=lambda stage, detail: details.append(detail),
+            **{call: stuck},
+        )
+        return run(ctx), details[-1]
+
+    def test_the_apply_and_its_recovery_say_it(self):
+        self.assertLessEqual(len(stages.STUCK_TEXT.encode()), protocol.DETAIL_BYTES)
+        for run, call, state in (
+            (stages.run_apply, "write", "uncertain"),
+            (stages.run_recover, "restore", "ready"),
+        ):
+            with self.subTest(call=call):
+                outcome, detail = self.said(run, call)
+                self.assertEqual((outcome.state, detail), (state, stages.STUCK_TEXT))
+
+
+class HostSideTests(unittest.TestCase):
+    def host(self, mounts=(), tmpfs=None):
+        data = {"project": "/srv/app"}
+        host = factory_orch_host.WorkspaceHost(
+            SimpleNamespace(container_project=lambda data: data["project"]), None, data
+        )
+        host._inspected = lambda: {
+            "Mounts": [{"Destination": path} for path in mounts],
+            "HostConfig": {"Tmpfs": tmpfs},
+        }
+        return host
+
+    def test_what_the_container_mounted_inside_the_project_is_named(self):
+        host = self.host(
+            ["/srv/app", "/srv/app/node_modules/", "/srv/apps/x", "/home/u"],
+            {"/srv/app/tmp/cache": "rw"},
+        )
+        self.assertEqual(host.mounted(), {"node_modules", "tmp/cache"})
+        self.assertEqual(self.host().mounted(), set())
 
 
 class SandboxAgent(factory_agent.Agent):

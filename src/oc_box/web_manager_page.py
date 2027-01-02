@@ -238,6 +238,11 @@ _FACTORY = b"""\
         <h3 id="studio-orch-results-title" tabindex="-1">Results</h3>
         <ul class="studio-orch-rows" data-orch-results-rows></ul>
         <p class="studio-orch-muted" data-orch-apply-detail role="status"></p>
+        <div data-orch-unrestored-box hidden>
+          <p class="studio-orch-warning" data-orch-unrestored-title></p>
+          <ul class="studio-orch-rows" data-orch-unrestored></ul>
+          <p class="studio-orch-muted" data-orch-unrestored-more></p>
+        </div>
         <p class="studio-orch-muted" data-orch-moved hidden></p>
         <div data-orch-said-box hidden>
           <h4 data-orch-said-title></h4>
@@ -290,6 +295,8 @@ _FACTORY = b"""\
           <label data-orch-ack-flags><input type="checkbox" name="ack_flags" data-orch-guard aria-disabled="true"> I checked the flagged files</label>
           <label data-orch-ack-replaced><input type="checkbox" name="ack_replaced" data-orch-guard aria-disabled="true"> I compared the replaced checks</label>
           <label data-orch-ack-findings><input type="checkbox" name="ack_findings" data-orch-guard aria-disabled="true"> Apply despite the reviewers' objections</label>
+          <p class="studio-orch-warning" data-orch-unprotected hidden></p>
+          <label data-orch-ack-unprotected><input type="checkbox" name="ack_unprotected" data-orch-guard aria-disabled="true"> Apply without your computer's protection</label>
           <ul class="studio-orch-warnings" data-orch-blockers></ul>
           <p class="studio-orch-warning" data-orch-untested hidden></p>
           <div class="studio-orch-buttons">

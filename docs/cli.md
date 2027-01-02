@@ -2273,7 +2273,7 @@ oc-box factory answer RUN_ID q1 once
 oc-box factory diff RUN_ID
 oc-box factory fix RUN_ID --confirm
 oc-box factory move RUN_ID --confirm    # after apply found HEAD moved
-oc-box factory apply RUN_ID --head HEAD_COMMIT
+oc-box factory apply RUN_ID --head HEAD_COMMIT --write-set DIGEST
 ```
 
 Options of `goal`:
@@ -2809,10 +2809,9 @@ on keeping what there is. A finished run that keeps no results is only removed.
 **Apply** is confirmed on your computer, not inside the workspace: `y` pauses
 OpenCode, and the host's own screen shows the results, the changes to flagged
 files, the replaced checks and the reviewers' objections, then asks for a random
-code. Factory applies
-nothing without it. The code names the result, but Factory inside the workspace
-container writes the files, so a hostile program in the container could write
-something other than what was shown. That screen appears only shortly after a key or click in that
+code. Nothing is
+applied without it. That screen lists every file apply writes, as your computer
+checked it; type `d` instead of the code to read the whole diff first. That screen appears only shortly after a key or click in that
 terminal, not for 30 seconds after you leave it without applying, and not at all
 in that window after three times. It closes after ten minutes without input, or
 when the workspace or OpenCode is stopping, and then says why and waits for an
@@ -3082,41 +3081,113 @@ Each Git and helper process that reads what agents wrote, in their sandboxes or 
 your checkout, may also use 2 GiB of memory and as long as its step allows. One
 that needs more fails, and the run says which it was.
 
-Reading back and applying the largest results takes a few minutes and up to about
-650 MiB of the workspace's memory.
+Reading back and applying the largest results takes a few minutes, up to about
+650 MiB of the workspace's memory and 400 MiB of your computer's. While Factory
+runs, your computer also keeps the new content of each result you can still
+apply, up to 128 MiB for one.
 
-`apply RUN_ID --head HEAD_COMMIT`, with the head that `show` prints, writes the
-result into your working tree. Nothing is staged or committed; new files appear
-as untracked. The workspace must be open.
+Your computer writes the result, not the workspace, on any filesystem that lets
+it do so safely (see below for one that does not). The workspace only hands
+over the changed files as data; your computer checks them against the commit the
+run started from, makes the file list, flags and diff itself, keeps that exact
+set and writes it when you confirm. What `diff`, the screens and Studio show is
+what is written. `apply` names that set as well as the commit, with the command
+`show` prints:
 
-This has a known, accepted limit. The head you give, or the code you type on your
-computer, names the result, but Factory inside the workspace container writes the
-files, so a hostile program in the container could write something other than
-what was shown. The refusals and the recovery below are that same Factory's work.
+```sh
+oc-box factory apply RUN_ID --head HEAD_COMMIT --write-set DIGEST
+```
 
-Apply refuses and leaves your files unchanged when:
+A Factory still running from before an upgrade cannot do this, and apply says to
+stop the workspace and start it again.
+
+Your computer's writer needs a filesystem that lets a file be written before it
+has a name (`O_TMPFILE`). Many network shares cannot, and Windows drives in WSL
+likely cannot. There, apply is offered the way earlier releases made it: the
+workspace writes the files. You then lose this protection. Your computer no
+longer ensures that only the changes shown are written: a program in the
+workspace can write other content or other files, or report an apply it did not
+make. `show`, the screens and Studio say so and ask you to accept it, apart from
+the other confirmations; on the command line it is `--ack-unprotected`, which
+the command `show` prints then includes. Without it apply is refused and nothing
+is written. It is asked for each apply and never remembered. Nothing else leads
+there: any other refusal, and any failure of either writer, is final for that
+attempt, and the other writer is not tried. The diff shown is still derived and
+checked on your computer, so compare `git diff` with it afterwards.
+
+That way applies wherever earlier releases could: a folder with access rules, as
+every folder has on NFSv4, can be removed, and a split index or a Git folder
+kept elsewhere in the project is read as Git reads it. A filesystem without hard
+links, such as vfat, is refused, as earlier releases refused it. A Git folder
+outside the project, or a common folder there, is never written, by apply or by
+`recover`; an apply an earlier release left unfinished in one keeps your
+originals in `oc-box-apply` inside it.
+
+The check results and reviewers' verdicts are what the workspace reports: a
+program in the workspace could forge them, so judge the diff. The workspace can
+also still change your project folder and its `.git` before and after an apply,
+as it always could; review with `git diff` before you commit.
+
+Apply writes the reviewed changes into your working tree. Nothing is staged or
+committed; new files appear as untracked. The workspace must be open. Apply
+refuses and leaves your files unchanged when:
 
 * `HEAD` is no longer the commit the run started from; move the result first
   (see `factory — moving and verifying again`).
 * A merge, rebase, cherry-pick or revert is in progress.
-* A file it would change has staged or unstaged edits.
+* A file it would change has staged or unstaged edits. An executable bit that
+  differs from the commit counts, also where Git ignores it
+  (`core.filemode=false`).
 * An untracked or ignored file is in the way.
 * A file it would change is over 256 MiB in your checkout.
-* A file cannot be replaced safely, for example because of its filesystem or
-  access rules.
+* A file cannot be replaced safely, for example because of its access rules,
+  because the workspace has a volume mounted over it, or because the filesystem
+  takes no hard links, which neither writer can do without. Your computer's
+  writer also needs a filesystem that can rename without replacing. It never
+  replaces a file to undo an apply either: where such a rename stops working,
+  apply and `recover` leave things as they are and say that your originals are
+  in `.git/oc-box-apply`.
+* Something is mounted inside the project on the way to a changed file, or over
+  the file or `.git`. A bind mount counts, also of the same filesystem, so that
+  nothing is written outside your checkout; so does a mount that cannot be told
+  apart.
+* Where your computer writes: a folder the changes would empty has access rules
+  or other attributes of its own; `.git` is not a folder in the project, as in a
+  linked worktree or a submodule; or the index is split
+  (`git update-index --no-split-index` joins it).
+
+Where your checkout holds a file with CRLF line endings, the new content is
+written with CRLF, although the diff shows LF. The confirmation and `show` list
+those files, and apply asks you to confirm again if that changes.
 
 Edits to other files are fine. A replaced file keeps its access control lists
 and ordinary extended attributes, and apply refuses rather than lose access
 rules. It gets the system's default security label: a custom SELinux label, or
 an IMA or EVM signature, on it is not kept. Apply refuses a file with any other
-`security.` attribute, such as Samba or Smack access rules or file capabilities,
-and also a file whose SELinux label does not let the workspace replace it.
+`security.` attribute, such as Samba or Smack access rules or file capabilities.
 
 If an apply was interrupted, `show` offers `recover RUN_ID`. It puts your
-original files back, or confirms that the apply had finished. Files you changed
-since are kept, and an original that cannot return to its place is saved in
-`oc-box-saved` inside the Git folder. Do not delete the `oc-box-apply` files
-there by hand. An apply whose outcome could not be confirmed leaves the run
+original files back, or confirms that the apply had finished. Your computer keeps
+its own record of the apply, out of the workspace's reach, and follows only that.
+An apply the workspace made, or one an earlier release left unfinished, is
+recovered in the workspace. Files you changed since are kept and named, and an original that cannot
+return to its place is saved in `oc-box-saved` inside the Git folder. A file
+that apply or recovery cannot show to be its own, one saved over a set-aside
+original for example, is moved there too rather than deleted. One narrow race
+remains: a program that writes into Factory's `oc-box-apply` folder inside the
+Git folder while it is being cleaned up can have what it put there deleted. The files
+set aside for recovery are inside the checkout, so one is put back only while it
+still has the committed content. Where originals are missing or were altered, as
+after a power cut that struck before their content reached the disk, recovery
+stops and names every file that does not hold what it held before the apply:
+`recover` and `show` list them all, each by its whole name; the dashboard and
+Studio show a first page of them.
+Restore each with `git checkout HEAD -- FILE`, then recover again, and the
+altered copy is saved in `oc-box-saved`. Git does not bring back access rules,
+other attributes or narrower permissions. Do not delete the `oc-box-apply` files
+there by hand. Apply and `recover` also stop, removing nothing more, where a
+folder in `oc-box-apply` holds more files than an apply leaves; move out what was
+added to it and try again. An apply whose outcome could not be confirmed leaves the run
 `uncertain`: check your checkout, then recover. `discard` removes the results of
 a finished run or of one waiting to be applied; a run that still needs recovery
 cannot be discarded until it is recovered.
@@ -3614,8 +3685,11 @@ Not protected:
   and writes through links made after an agent started need no approval.
 * A plugin, or an agent that writes one, can start a local MCP server you have
   not listed; see `factory — MCP servers and their keys`.
-* Apply writes your files from inside the workspace container, so a hostile
-  program there could write something other than what was shown.
+* Apply writes exactly the confirmed files from your computer, except on a
+  filesystem where you accepted that the workspace writes them. The workspace
+  can change your project folder and its `.git` before and after, as it always
+  could, and check results and reviews are what it reports. Review with
+  `git diff` before you commit.
 * Your own plugins run inside agents and can answer their permission questions.
 * In `auto`, an agent that edits configuration can get around your `deny` rules.
 * A Code Mode script can send requests to the agent's own OpenCode server without

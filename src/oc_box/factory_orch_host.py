@@ -1,7 +1,8 @@
 """Host-side plumbing of the Factory orchestrator: the workspace and its engine.
 
 ``WorkspaceHost`` is the coordinator's only way to the workspace; tests replace
-it. ``EngineLink`` starts ``factory_engine`` inside the container through the
+it. It is also where a result is verified and written to the checkout, outside
+the container. ``EngineLink`` starts ``factory_engine`` inside the container through the
 same private ``podman exec`` path as the other history workers, sends it the
 engine modules over stdin and speaks JSON lines. Endpoint credentials travel on
 stdin only, never in argv or the environment.
@@ -12,6 +13,7 @@ import hashlib
 import json
 import queue
 import select
+import os
 import socket
 import subprocess
 import threading
@@ -19,15 +21,19 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 if __package__:
-    from . import factory_client, factory_relay, factory_sandbox
-    from . import workspace_control, workspace_service
+    from . import factory_checkout, factory_client, factory_relay, factory_sandbox
+    from . import factory_writeset, workspace_control, workspace_identity
+    from . import workspace_service
     from .factory_client import FactoryError
     from .factory_orch_protocol import ENGINE_LINE_LIMIT, EngineError
 else:
+    import factory_checkout
     import factory_client
     import factory_relay
     import factory_sandbox
+    import factory_writeset
     import workspace_control
+    import workspace_identity
     import workspace_service
     from factory_client import FactoryError
     from factory_orch_protocol import ENGINE_LINE_LIMIT, EngineError
@@ -37,6 +43,9 @@ else:
 MODULES = (
     "factory_engine.py",
     "factory_engine_stages.py",
+    "factory_checkout.py",
+    "factory_gitstate.py",
+    "factory_writeset.py",
     "factory_needs.py",
     "factory_note.py",
     "factory_setup.py",
@@ -366,23 +375,121 @@ class WorkspaceHost:
             poll.register(attached.stream, select.POLLIN | select.POLLRDHUP)
             yield lambda: not poll.poll(0)
 
-    def identity(self):
-        """The running container; FactoryError ``workspace-stopped`` if none."""
+    def _inspected(self):
+        """The running container, mounted as registered; FactoryError
+        ``workspace-stopped`` if none."""
         engine = None
         safeguard = getattr(self.box, "runtime_safeguard", None)
         try:
             if safeguard and self.data.get("devices"):
                 engine = safeguard.client_engine(self.box, self.path, self.data)
-            inspected = workspace_service.validate_workspace(
+            return workspace_service.validate_workspace(
                 self.box,
                 self.path,
                 self.data,
                 **({"engine_env": engine} if engine is not None else {}),
             )
-            state = inspected["State"]
-            return (inspected["Id"], state["StartedAt"], state["Pid"])
         except Exception:
             raise FactoryError("workspace-stopped") from None
+
+    def identity(self):
+        """The running container; FactoryError ``workspace-stopped`` if none."""
+        inspected = self._inspected()
+        try:
+            state = inspected["State"]
+            return (inspected["Id"], state["StartedAt"], state["Pid"])
+        except (KeyError, TypeError):
+            raise FactoryError("workspace-stopped") from None
+
+    # ---- the checkout, from this side ------------------------------------------
+    def mounted(self):
+        """Paths in the project where the container has something else mounted."""
+        inspected = self._inspected()
+        try:
+            targets = [mount["Destination"] for mount in inspected.get("Mounts", [])]
+            targets += (inspected.get("HostConfig") or {}).get("Tmpfs") or {}
+            prefix = os.path.normpath(self.project()) + "/"
+            return frozenset(
+                path.removeprefix(prefix)
+                for path in map(os.path.normpath, targets)
+                if path.startswith(prefix)
+            )
+        except (AttributeError, KeyError, TypeError):
+            raise FactoryError("workspace-stopped") from None
+
+    def _registered(self, descriptor):
+        """Whether the opened folder is the one this workspace was made for."""
+        return workspace_identity.matches(
+            self.data, *workspace_identity.snapshot_fd(descriptor)
+        )
+
+    def verify(self, base, export, reported, protect=()):
+        """``(write set, what to show of it)`` of an engine's export. ResultError
+        where it cannot be vouched for. ``protect`` are the globs of the user's
+        required checks, which the workspace is not asked about."""
+        writeset, before = factory_writeset.read_export(export, base)
+        project = os.path.realpath(self.data["project"])
+        bare = factory_checkout.layouts(project, writeset)
+        return writeset, factory_writeset.describe(
+            writeset, before, reported=reported, bare=bare, protect=protect
+        )
+
+    def unprotected(self):
+        """Whether ``apply`` cannot write here, because the checkout's filesystem
+        lacks what it needs: only the workspace can then, if the user accepts."""
+        project = os.path.realpath(self.data["project"])
+        return factory_checkout.lacks_unnamed_files(project)
+
+    def line_endings(self, writeset, unprotected=False):
+        """The paths an apply would write with CRLF, as the checkout is now."""
+        project = os.path.realpath(self.data["project"])
+        # Such filesystems often make up modes, which Git is told to ignore.
+        return factory_checkout.line_endings(
+            project, writeset, filemode=not unprotected
+        )
+
+    def before_workspace_write(self, state):
+        """The mounts the workspace's writer must leave alone; ApplyError while
+        an apply of the host's own is unfinished."""
+        record = factory_checkout.Journal(state).read()
+        if record is not None and record["state"] != "committed":
+            raise factory_checkout.ApplyError("interrupted")
+        try:
+            return sorted(self.mounted())
+        except FactoryError:  # nothing has been written
+            raise factory_checkout.ApplyError("failed") from None
+
+    def apply(self, writeset, head, state, crlf):
+        """Write ``writeset`` into the project, with the confirmed ``crlf``
+        paths. ``state`` is the descriptor of the private Factory state folder,
+        which holds the journal."""
+        try:
+            mounts = self.mounted()
+        except FactoryError:  # nothing has been written
+            raise factory_checkout.ApplyError("failed") from None
+        factory_checkout.apply(
+            os.path.realpath(self.data["project"]),
+            writeset,
+            journal=factory_checkout.Journal(state),
+            head=head,
+            check_root=self._registered,
+            mounts=mounts,
+            crlf=crlf,
+        )
+
+    def recover(self, state):
+        """Recover from the host's journal; None where only one written in the
+        workspace is there."""
+        project = os.path.realpath(self.data["project"])
+        journal = factory_checkout.Journal(state)
+        git = os.path.join(project, ".git")
+        if journal.read() is None and (os.path.islink(git) or not os.path.isdir(git)):
+            return None  # a Git folder elsewhere: only the workspace writes there
+        return factory_checkout.recover(
+            project,
+            journal=journal,
+            check_root=self._registered,
+        )
 
     def stop_baseline(self):
         """The stop request a run must outlive, initialized like a launch does."""

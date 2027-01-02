@@ -2,7 +2,9 @@
 OpenCode ask for, and the wording about a run that the Textual view shares.
 
 The results are read through, each acknowledgement and then a code are typed, and
-``orch_apply`` is sent for exactly the head shown. The host terminal has no
+``orch_apply`` is sent for exactly the head and write set shown. The files, flags
+and diff are what the coordinator verified on the host; this screen is the only
+one of them a program in the workspace cannot draw. The host terminal has no
 scrollback here, so nothing is let scroll away before it was asked about.
 Coordinator text is untrusted: the caller's ``show`` strips control characters,
 and multi-line text is indented so it cannot pose as a line of the screen.
@@ -61,6 +63,11 @@ _DECISIONS = {
     "invalid": "unreadable review",
 }
 _UNCONFIRMED = "Not confirmed: check the run before trying again. Nothing was retried."
+# Said before the code: what this computer vouches for, and what it does not.
+CHECKED_TEXT = (
+    "Files and diff were checked on this computer; checks and reviews are what\n"
+    "the workspace reported. Enter d to read the whole diff."
+)
 # The confirmation a program in the workspace can ask for: after one the user did
 # not go through, none for a while, and after three none in this window.
 APPLY_PAUSE_SECONDS = 30
@@ -325,6 +332,16 @@ def round_lines(result):
     return lines
 
 
+def endings_lines(result):
+    """Where apply writes other bytes than the diff shows."""
+    if not (paths := result.get("crlf")):
+        return []
+    lines = [protocol.CRLF_TEXT, *(f"  {_one(path)}" for path in paths)]
+    if (more := result["crlf_total"] - len(paths)) > 0:
+        lines.append(f"  … {more} more")
+    return lines
+
+
 def _result_text(run):
     result = run["result"]
     plural = "" if result["files_total"] == 1 else "s"
@@ -344,6 +361,7 @@ def _result_text(run):
         lines.append(f"  {item['status']} {_one(item['path'])}  {delta}")
     if result["files_total"] > len(result["files"]):
         lines.append(f"  … {result['files_total'] - len(result['files'])} more")
+    lines.extend(endings_lines(result))
     if result["flags"]:
         lines.append("Flagged files · read these before applying")
         lines.extend(
@@ -378,7 +396,8 @@ def _result_text(run):
     lines.extend(round_lines(result))
     lines.extend(reply_lines(result))
     if run["state"] == "ready":
-        lines.extend(text for _, text in blocker_notes(run))
+        asked = protocol.NEEDS_TEXT["unprotected"]  # said once, at its question
+        lines.extend(text for _, text in blocker_notes(run) if text != asked)
     return "\n".join(lines) + "\n"
 
 
@@ -416,6 +435,24 @@ def apply_problem(reply, head, generation):
         return "not-appliable"
     # A view cut to fit may have lost objections: they cannot all be shown.
     return "confirm-too-large" if run["truncated"] else None
+
+
+def written_text(diff):
+    """Every file the apply writes or removes, from the diff the host rendered:
+    a view lists only so many."""
+    lines = ["\nEvery file this changes"]
+    for section in re.split(r"(?m)^(?=diff --git )", diff):
+        if not section.startswith("diff --git a/"):
+            continue
+        header, _, rest = section.partition("\n")
+        both = header.removeprefix("diff --git a/")
+        status = "M"
+        if rest.startswith("new file mode "):
+            status = "A"
+        elif rest.startswith("deleted file mode "):
+            status = "D"
+        lines.append(f"  {status} {both[: (len(both) - 3) // 2]}")
+    return "\n".join(lines) + "\n"
 
 
 def flagged_changes(result, diff):
@@ -622,9 +659,10 @@ class _Confirm:
 
     def apply(self, run, generation):
         """The results read through, each acknowledgement and a code, then
-        ``orch_apply`` for exactly the head shown. True once it was accepted."""
+        ``orch_apply`` for exactly the head and write set shown. True once it was
+        accepted."""
         result = run["result"]
-        if not self.read_through(_result_text(run)):
+        if not (self.read_through(_result_text(run)) and self.every_file(run)):
             self.note("Nothing was applied.")
             return False
         apply = result["apply"]
@@ -635,11 +673,12 @@ class _Confirm:
         if result["details_lost"] and not self.offer_diff(run):
             self.note("Nothing was applied.")
             return False
-        acknowledged = {"flags": False, "replaced": False, "findings": False}
+        acknowledged = dict.fromkeys(protocol.APPLY_NEEDS, False)
         for need, prompt in (
             ("flags", "confirm you checked the flagged files"),
             ("replaced", "apply although the planner replaced checks"),
             ("findings", "apply despite the reviewers' objections"),
+            ("unprotected", "apply without your computer's protection"),
         ):
             if need in apply["needs"]:
                 if not (self.evidence(run, need) and self.yes(prompt)):
@@ -648,23 +687,28 @@ class _Confirm:
                 acknowledged[need] = True
         challenge = "APPLY " + secrets.token_hex(3)
         untested = "" if result["checks"] else f"{protocol.NOT_TESTED_TEXT}\n"
-        if (
-            self.ask(
-                f"\n{untested}This changes your working tree; nothing is committed.\n"
-                f"Type {challenge} to apply: "
-            )
-            != challenge
-        ):
+        prompt = (
+            f"\n{untested}{CHECKED_TEXT}\n"
+            "This changes your working tree; nothing is committed.\n"
+            f"Type {challenge} to apply: "
+        )
+        while (reply := self.ask(prompt)) == "d":
+            if not self.whole_diff(run):
+                self.note("Nothing was applied.")
+                return False
+        if reply != challenge:
             self.note("The code did not match. Nothing was applied.")
             return False
         payload = {
             "run_id": run["id"],
             "head": result["head"],
+            "write_set": result["write_set"],
             "ack_flags": acknowledged["flags"],
             "ack_findings": acknowledged["findings"],
         }
-        if acknowledged["replaced"]:  # an older coordinator takes no such key
-            payload["ack_replaced"] = True
+        for need in ("replaced", "unprotected"):  # an older coordinator takes neither
+            if acknowledged[need]:
+                payload[f"ack_{need}"] = True
         if latest := run.get("round"):  # the rounds that were shown here
             payload["result_round"] = latest["number"]
         return self.change(
@@ -679,10 +723,13 @@ class _Confirm:
         the change was refused; None where the user did not go through with it."""
         read = {"run_id": run_id, "extras": True, "rounds": True, "replies": True}
         read["said"] = read["messages"] = True
+        read["writes"] = True
         reply = self.read("orch_run", read)
         if problem := apply_problem(reply, head, generation):
             return problem
         run = reply["run"]
+        if "write_set" not in run["result"]:  # that coordinator cannot name it
+            return "apply-outdated"
         self.clear()
         usage = run.get("usage")
         self.show(
@@ -702,6 +749,8 @@ class _Confirm:
 
     def evidence(self, run, need):
         """What an acknowledgement is about, read through."""
+        if need == "unprotected":
+            return self.read_through(protocol.NEEDS_TEXT[need])
         if need == "replaced":
             return self.read_through(_replaced_text(run["result"]))
         if need == "findings":
@@ -723,10 +772,21 @@ class _Confirm:
         )
         if reply != "d":
             return reply == ""
+        return self.whole_diff(run)
+
+    def whole_diff(self, run):
         diff = self.diff_text(run)
         return diff is not None and self.read_through(
             diff.removesuffix("\n"), diff=True
         )
+
+    def every_file(self, run):
+        """Where the view could not list them all, they are listed from the diff."""
+        result = run["result"]
+        if result["files_total"] <= len(result["files"]):
+            return True
+        diff = self.diff_text(run)
+        return diff is not None and self.read_through(written_text(diff))
 
     def diff_text(self, run):
         """The whole diff of the result being confirmed; None where unreadable."""

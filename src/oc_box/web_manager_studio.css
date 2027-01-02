@@ -2938,6 +2938,10 @@ details.studio-orch-card {
   border-inline-start: 2px solid var(--workspace-line-strong);
 }
 
+[data-orch-unrestored] li {
+  overflow-wrap: anywhere;
+}
+
 [data-orch-apply] label {
   display: flex;
   align-items: flex-start;

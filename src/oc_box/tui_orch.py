@@ -418,6 +418,10 @@ def result_content(run, width=40):
         parts.extend(_delta(item))
         parts.append("\n")
     more(result["files_total"], len(result["files"]))
+    if endings := result.get("crlf"):
+        parts.append((f"  {protocol.CRLF_TEXT}\n", "$warning"))
+        parts.extend(f"    {_line(path)}\n" for path in endings)
+        more(result["crlf_total"], len(endings))
     if result["flags"]:
         head("Flagged files · read these before applying")
         for flag in result["flags"]:
@@ -1042,6 +1046,13 @@ class _ApplyReview(_OrchModal):
                         "Apply despite the reviewers' objections",
                         id="orch-ack-findings",
                     )
+                if "unprotected" in self.needs:
+                    warning = protocol.NEEDS_TEXT["unprotected"]
+                    yield Static(Content.styled(warning, "$warning"))
+                    yield Checkbox(
+                        "Apply without your computer's protection",
+                        id="orch-ack-unprotected",
+                    )
             yield Static("", classes="orch-modal-status", markup=False)
             with Horizontal(classes="orch-modal-buttons"):
                 yield Button(
@@ -1076,8 +1087,11 @@ class _ApplyReview(_OrchModal):
             or run["result"] is None
             or run["result"]["head"] != self.head
             or _round_number(run) != _round_number(self.run)
+            or run["result"].get("write_set") != self.run["result"].get("write_set")
         ):
             problem = "These results changed. Close and read them again."
+        elif "write_set" not in run["result"]:
+            problem = protocol.OUTDATED_TEXT
         elif not run["result"]["apply"]["allowed"]:
             blockers = run["result"]["apply"]["blockers"]
             problem = " ".join(protocol.BLOCKER_TEXT[item] for item in blockers)
@@ -1088,11 +1102,13 @@ class _ApplyReview(_OrchModal):
         payload = {
             "run_id": self.run_id,
             "head": self.head,
+            "write_set": self.run["result"]["write_set"],
             "ack_flags": self._ack("flags"),
             "ack_findings": self._ack("findings"),
         }
-        if "replaced" in self.needs:  # an older coordinator takes no such key
-            payload["ack_replaced"] = self._ack("replaced")
+        for need in ("replaced", "unprotected"):  # an older one takes neither
+            if need in self.needs:
+                payload[f"ack_{need}"] = self._ack(need)
         if latest := self.run.get("round"):  # the rounds that were read here
             payload["result_round"] = latest["number"]
         self.write("orch_apply", payload, "Apply requested.")
@@ -2238,6 +2254,7 @@ class OrchPanel(Vertical, can_focus=True):
                             "replies": True,
                             "said": True,
                             "messages": True,
+                            "writes": True,
                         },
                         **options,
                     )["run"]
@@ -2478,6 +2495,11 @@ class OrchPanel(Vertical, can_focus=True):
             parts.append(Content.styled(_line(latest["text"]), "$warning"))
         if detail := stage_detail(run):
             parts.append(Content.styled(_line(detail), "$warning"))
+        if notes := protocol.unrestored_notes(run):
+            heading, left, remedy = notes
+            paths = [f"  {_line(path)}" for path in run["unrestored"]["paths"]]
+            lines = "\n".join(filter(None, [heading, *paths, left, remedy]))
+            parts.append(Content.styled(lines, "$warning"))
         if waiting:
             parts.append(Content.styled(error_text("owner-required"), "$warning"))
         for warning in run["warnings"]:

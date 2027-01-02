@@ -237,6 +237,16 @@ class StudioOrchestratorTests(_StudioCase):
             self.assertEqual(view["words"]["answers"][permission["id"]], answers)
             self.assertEqual(view["words"]["answers"][network["id"]], protocol.ANSWERS)
 
+    def test_an_unprotected_apply_is_worded_where_it_is_asked_for(self):
+        run = {"reason": None, "warnings": [], "requests": [], "result": None}
+        self.assertEqual(web_manager_orch._words(run)["unprotected"], "")
+        apply = {"allowed": True, "needs": ["unprotected"], "blockers": []}
+        run["result"] = {"apply": apply, "write_set": "0" * 64}
+        self.assertEqual(
+            web_manager_orch._words(run)["unprotected"],
+            protocol.NEEDS_TEXT["unprotected"],
+        )
+
     def test_every_heading_the_panels_set_from_the_words_is_text(self):
         # A key given twice keeps its last value, which left a heading an object.
         module = Path(web_manager_orch.__file__).with_name(

@@ -368,6 +368,12 @@ def _orchestrator_commands(command, run_command):
         "--head", metavar="COMMIT", required=True, help="the head shown by 'show'"
     )
     apply.add_argument(
+        "--write-set",
+        metavar="DIGEST",
+        required=True,
+        help="the changes to write, as 'show' names them",
+    )
+    apply.add_argument(
         "--ack-flags", action="store_true", help="confirm the flagged files"
     )
     apply.add_argument(
@@ -377,6 +383,11 @@ def _orchestrator_commands(command, run_command):
     )
     apply.add_argument(
         "--ack-findings", action="store_true", help="confirm the reviewers' objections"
+    )
+    apply.add_argument(
+        "--ack-unprotected",
+        action="store_true",
+        help="accept an apply your computer cannot protect, where 'show' warns of it",
     )
     apply.add_argument(
         "--round",
@@ -428,6 +439,28 @@ def _read_text(box, limit, label):
 
 def _indent(text, prefix="      "):
     return text.replace("\n", "\n" + prefix)
+
+
+def _every_unrestored(ask, payload, run):
+    """``run`` with all the paths a recovery named, not only their first page."""
+    if page := run.get("unrestored"):
+        paths, after = list(page["paths"]), page["next"]
+        while after is not None:
+            found = ask("orch_run", {**payload, "unrestored": after})["run"]
+            more = found.get("unrestored") or {"paths": [], "next": None}
+            paths += more["paths"]
+            after = more["next"]
+        run["unrestored"] = {**page, "paths": paths, "next": None}
+    return run
+
+
+def _print_unrestored(protocol, run):
+    if page := run.get("unrestored"):
+        print(f"{protocol.UNRESTORED_TEXT} ({page['total']}):")
+        for path in page["paths"]:
+            print(f"  {path}")
+        if run["recoverable"]:
+            print(protocol.RESTORE_TEXT)
 
 
 def _print_run(protocol, run):
@@ -583,6 +616,7 @@ def _print_run(protocol, run):
     if protocol.keeps_work(run):
         print(protocol.kept_text(run))
         print(f"Discard them: oc-box factory discard {run['id']}")
+    _print_unrestored(protocol, run)
     if run["recoverable"]:
         print(f"Recover the unfinished apply: oc-box factory recover {run['id']}")
         print("It can be discarded once the apply is recovered.")
@@ -676,8 +710,18 @@ def _print_result(protocol, run, result):
             flags = f" --round {latest['number']}{flags}"
         if not result["checks"]:  # next to the command that confirms it
             print(f"  {protocol.NOT_TESTED_TEXT}")
+        if "write_set" not in result:
+            print(f"  {protocol.OUTDATED_TEXT}")
+            return
+        if endings := result.get("crlf"):
+            print(f"  {protocol.CRLF_TEXT}")
+            for path in endings:
+                print(f"    {path}")
+            if (more := result["crlf_total"] - len(endings)) > 0:
+                print(f"    … {more} more")
         print(
-            f"  Apply: oc-box factory apply {run['id']} --head {result['head']}{flags}"
+            f"  Apply: oc-box factory apply {run['id']} --head {result['head']}"
+            f" --write-set {result['write_set']}{flags}"
         )
 
 
@@ -1070,7 +1114,7 @@ def _orchestrate(box, client, path, data, args):
     elif action == "show":
         deadline = time.monotonic() + _LOAD_WAIT
         run = {**run, "extras": True, "rounds": True, "replies": True, "said": True}
-        run["messages"] = True
+        run["messages"] = run["writes"] = True
         shown = ask("orch_run", run)
         while (  # a ready run without its result is still being read
             view["owner"]
@@ -1080,6 +1124,7 @@ def _orchestrate(box, client, path, data, args):
         ):
             time.sleep(0.2)
             shown = ask("orch_run", run)
+        _every_unrestored(ask, run, shown["run"])
         if args.json:
             print(json.dumps(shown, ensure_ascii=True, separators=(",", ":")))
         else:
@@ -1269,16 +1314,19 @@ def _orchestrate(box, client, path, data, args):
             payload = {
                 **run,
                 "head": args.head,
+                "write_set": args.write_set,
                 "ack_flags": args.ack_flags,
                 "ack_findings": args.ack_findings,
             }
-            if args.ack_replaced:  # an older coordinator takes no such key
-                payload["ack_replaced"] = True
+            for need in ("replaced", "unprotected"):  # older ones take neither
+                if getattr(args, f"ack_{need}"):
+                    payload[f"ack_{need}"] = True
             if args.round is not None:
                 payload["result_round"] = args.round
             write("orch_apply", payload, view)
         else:
             write("orch_recover", run, view)
+            run = {**run, "writes": True}  # for the paths it names
         deadline = time.monotonic() + _APPLY_WAIT
         shown = ask("orch_run", run)["run"]
         while shown["state"] == "applying" and time.monotonic() < deadline:
@@ -1287,10 +1335,13 @@ def _orchestrate(box, client, path, data, args):
         detail = next(s["detail"] for s in shown["stages"] if s["id"] == "apply")
         if shown["state"] == "applied":
             print("Applied: the changes are in your checkout, uncommitted.")
+            _print_unrestored(protocol, _every_unrestored(ask, run, shown))
         else:
             print(f"Run state: {shown['state']} - {shown['summary']}")
             if detail:
                 print(detail)
+            _print_unrestored(protocol, _every_unrestored(ask, run, shown))
+            sys.stdout.flush()  # redirected, the error below would overtake a name
             result = shown["result"]
             if action == "recover":
                 if shown["recoverable"]:

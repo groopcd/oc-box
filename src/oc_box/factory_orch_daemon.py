@@ -137,9 +137,9 @@ def _unfinished_inside(project):
     the staging folder of an unfinished apply, else the folder that cannot be
     looked into, else two times None. Links are not followed into folders."""
     if __package__:
-        from . import factory_engine_stages
+        from . import factory_checkout
     else:
-        import factory_engine_stages
+        import factory_checkout
     unread = []
 
     def failed(error):
@@ -149,11 +149,11 @@ def _unfinished_inside(project):
     for folder, folders, files in os.walk(project, onerror=failed):
         try:
             # By its name too: bare, submodule and worktree folders have no .git.
-            found = [folder] if factory_engine_stages._STAGE in folders else []
+            found = [folder] if factory_checkout._STAGE in folders else []
             if ".git" in folders or ".git" in files:
                 found.append(_git_folder(folder))
             for git_dir in filter(None, found):
-                if staging := factory_engine_stages.unfinished(git_dir):
+                if staging := factory_checkout.unfinished_staging(git_dir):
                     return staging, None
         except _UNREAD:
             unread.append(folder)
@@ -319,9 +319,9 @@ def purge_refusal(path, data, *, discard, everything=False):
 def _own_refusal(path, data, *, discard):
     """``purge_refusal`` for the workspace and its checkout."""
     if __package__:
-        from . import factory_engine_stages, factory_orch
+        from . import factory_checkout, factory_orch
     else:
-        import factory_engine_stages
+        import factory_checkout
         import factory_orch
     ident, project, folder = data["id"], data["project"], path.parent / "factory"
     open_it = f"open the workspace with 'oc-box start --workspace {ident}'"
@@ -333,22 +333,34 @@ def _own_refusal(path, data, *, discard):
             runs = ([], []) if directory is None else factory_orch.held_runs(directory)
     except _UNREAD:
         runs = None
+    # The coordinator's own record of an apply, which purge would delete and the
+    # workspace cannot reach: the checkout's copy may be gone or say otherwise.
+    record, recorded = None, True
+    try:
+        with state_folder(path) as directory:
+            if directory is not None:
+                record = factory_checkout.Journal(directory).read()
+    except (factory_checkout.ApplyError, *_UNREAD):
+        recorded = False
     try:
         git_dir = _git_folder(project)
-        journal = git_dir and factory_engine_stages.unfinished(git_dir)
+        journal = git_dir and factory_checkout.unfinished_staging(git_dir)
         looked = True
     except _UNREAD:
         journal, looked = None, False
+    by_hand = (
+        "cannot run, your original files are in oc-box-apply inside the project's "
+        "Git folder: put your files right yourself, move that folder out of the "
+        f"Git folder and move {folder} aside (which forgets this workspace's "
+        "Factory runs), then purge again."
+    )
 
     if runs and runs[0]:
         return (
             f"Nothing was deleted: an apply to {project} has not finished (Factory "
             f"run {', '.join(runs[0])}). {kept} First {open_it}, then run "
             f"'oc-box factory recover {runs[0][0]} --workspace {ident}'. If recovery "
-            "cannot run, your original files are in oc-box-apply inside the "
-            "project's Git folder: put your files right yourself, move that folder "
-            f"out of the Git folder and move {folder} aside (which forgets this "
-            "workspace's Factory runs), then purge again."
+            f"{by_hand}"
         )
     if runs is None:
         return (
@@ -357,6 +369,22 @@ def _own_refusal(path, data, *, discard):
             f"{kept} A newer oc-box may have written them, so update first. If they "
             "are damaged, check the project with 'git status', move that folder "
             "aside, then purge again."
+        )
+    own = folder / "apply-journal.json"
+    if not recorded:
+        return (
+            f"Nothing was deleted: Factory's record of an apply, {own}, cannot be "
+            "read, so purge cannot tell whether that apply finished. "
+            f"{kept} A newer oc-box may have written it, so update first. If it is "
+            "damaged, check the project with 'git status', move that folder aside, "
+            "then purge again."
+        )
+    if record is not None and record["state"] != "committed":
+        return (
+            f"Nothing was deleted: an apply to {project} did not finish; Factory's "
+            f"record of it is {own}. {kept} Factory offers recovery once a run "
+            f"meets it: {open_it}, take a run as far as apply, then run 'oc-box "
+            f"factory recover RUN_ID --workspace {ident}'. If that {by_hand}"
         )
     if journal:
         return (

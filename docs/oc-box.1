@@ -739,7 +739,7 @@ oc\-box factory answer RUN_ID q1 once
 oc\-box factory diff RUN_ID
 oc\-box factory fix RUN_ID \-\-confirm
 oc\-box factory move RUN_ID \-\-confirm    # after apply found HEAD moved
-oc\-box factory apply RUN_ID \-\-head HEAD_COMMIT
+oc\-box factory apply RUN_ID \-\-head HEAD_COMMIT \-\-write\-set DIGEST
 .fam T
 .fi
 .PP
@@ -957,7 +957,7 @@ A plan or review that cannot be read is asked for once more, saying what was wro
 .PP
 A plan or a question is approved or allowed only after all of it has been on screen, a second after the last row. Jumping to the end does not count, nor do rows under a dialog or a toast. Stop, discard and remove use a list that starts on keeping what there is. A finished run that keeps no results is only removed.
 .PP
-**Apply** is confirmed on your computer, not inside the workspace: \fBy\fR pauses OpenCode, and the host's own screen shows the results, the changes to flagged files, the replaced checks and the reviewers' objections, then asks for a random code. Factory applies nothing without it. The code names the result, but Factory inside the workspace container writes the files, so a hostile program in the container could write something other than what was shown. That screen appears only shortly after a key or click in that terminal, not for 30 seconds after you leave it without applying, and not at all in that window after three times. It closes after ten minutes without input, or when the workspace or OpenCode is stopping, and then says why and waits for an Enter on an empty line, discarding what is typed meanwhile. After a Factory restart the reviewers' notes and check output are gone, unless saved run reports are on (see \fBfactory — saved run reports\fR); where they are gone, it says so and offers the whole diff there.
+**Apply** is confirmed on your computer, not inside the workspace: \fBy\fR pauses OpenCode, and the host's own screen shows the results, the changes to flagged files, the replaced checks and the reviewers' objections, then asks for a random code. Nothing is applied without it. That screen lists every file apply writes, as your computer checked it; type \fBd\fR instead of the code to read the whole diff first. That screen appears only shortly after a key or click in that terminal, not for 30 seconds after you leave it without applying, and not at all in that window after three times. It closes after ten minutes without input, or when the workspace or OpenCode is stopping, and then says why and waits for an Enter on an empty line, discarding what is typed meanwhile. After a Factory restart the reviewers' notes and check output are gone, unless saved run reports are on (see \fBfactory — saved run reports\fR); where they are gone, it says so and offers the whole diff there.
 .PP
 An apply that did not finish is recovered on your computer. The run's screen shows the command, \fBoc\-box factory recover RUN_ID\fR, to run in the project folder.
 .PP
@@ -1062,29 +1062,47 @@ agents' commits that hold more than 512 MiB unpacked, more than 400,000 Git obje
 .PP
 Each Git and helper process that reads what agents wrote, in their sandboxes or on your checkout, may also use 2 GiB of memory and as long as its step allows. One that needs more fails, and the run says which it was.
 .PP
-Reading back and applying the largest results takes a few minutes and up to about 650 MiB of the workspace's memory.
+Reading back and applying the largest results takes a few minutes, up to about 650 MiB of the workspace's memory and 400 MiB of your computer's. While Factory runs, your computer also keeps the new content of each result you can still apply, up to 128 MiB for one.
 .PP
-\fBapply RUN_ID \-\-head HEAD_COMMIT\fR, with the head that \fBshow\fR prints, writes the result into your working tree. Nothing is staged or committed; new files appear as untracked. The workspace must be open.
+Your computer writes the result, not the workspace, on any filesystem that lets it do so safely (see below for one that does not). The workspace only hands over the changed files as data; your computer checks them against the commit the run started from, makes the file list, flags and diff itself, keeps that exact set and writes it when you confirm. What \fBdiff\fR, the screens and Studio show is what is written. \fBapply\fR names that set as well as the commit, with the command \fBshow\fR prints:
 .PP
-This has a known, accepted limit. The head you give, or the code you type on your computer, names the result, but Factory inside the workspace container writes the files, so a hostile program in the container could write something other than what was shown. The refusals and the recovery below are that same Factory's work.
+.nf
+.fam C
+oc\-box factory apply RUN_ID \-\-head HEAD_COMMIT \-\-write\-set DIGEST
+.fam T
+.fi
 .PP
-Apply refuses and leaves your files unchanged when:
+A Factory still running from before an upgrade cannot do this, and apply says to stop the workspace and start it again.
+.PP
+Your computer's writer needs a filesystem that lets a file be written before it has a name (\fBO_TMPFILE\fR). Many network shares cannot, and Windows drives in WSL likely cannot. There, apply is offered the way earlier releases made it: the workspace writes the files. You then lose this protection. Your computer no longer ensures that only the changes shown are written: a program in the workspace can write other content or other files, or report an apply it did not make. \fBshow\fR, the screens and Studio say so and ask you to accept it, apart from the other confirmations; on the command line it is \fB\-\-ack\-unprotected\fR, which the command \fBshow\fR prints then includes. Without it apply is refused and nothing is written. It is asked for each apply and never remembered. Nothing else leads there: any other refusal, and any failure of either writer, is final for that attempt, and the other writer is not tried. The diff shown is still derived and checked on your computer, so compare \fBgit diff\fR with it afterwards.
+.PP
+That way applies wherever earlier releases could: a folder with access rules, as every folder has on NFSv4, can be removed, and a split index or a Git folder kept elsewhere in the project is read as Git reads it. A filesystem without hard links, such as vfat, is refused, as earlier releases refused it. A Git folder outside the project, or a common folder there, is never written, by apply or by \fBrecover\fR; an apply an earlier release left unfinished in one keeps your originals in \fBoc\-box\-apply\fR inside it.
+.PP
+The check results and reviewers' verdicts are what the workspace reports: a program in the workspace could forge them, so judge the diff. The workspace can also still change your project folder and its \fB\&.git\fR before and after an apply, as it always could; review with \fBgit diff\fR before you commit.
+.PP
+Apply writes the reviewed changes into your working tree. Nothing is staged or committed; new files appear as untracked. The workspace must be open. Apply refuses and leaves your files unchanged when:
 .IP "\(bu" 2
 \fBHEAD\fR is no longer the commit the run started from; move the result first (see \fBfactory — moving and verifying again\fR).
 .IP "\(bu" 2
 A merge, rebase, cherry\-pick or revert is in progress.
 .IP "\(bu" 2
-A file it would change has staged or unstaged edits.
+A file it would change has staged or unstaged edits. An executable bit that differs from the commit counts, also where Git ignores it (\fBcore.filemode=false\fR).
 .IP "\(bu" 2
 An untracked or ignored file is in the way.
 .IP "\(bu" 2
 A file it would change is over 256 MiB in your checkout.
 .IP "\(bu" 2
-A file cannot be replaced safely, for example because of its filesystem or access rules.
+A file cannot be replaced safely, for example because of its access rules, because the workspace has a volume mounted over it, or because the filesystem takes no hard links, which neither writer can do without. Your computer's writer also needs a filesystem that can rename without replacing. It never replaces a file to undo an apply either: where such a rename stops working, apply and \fBrecover\fR leave things as they are and say that your originals are in \fB\&.git/\:oc\-box\-apply\fR\&.
+.IP "\(bu" 2
+Something is mounted inside the project on the way to a changed file, or over the file or \fB\&.git\fR\&. A bind mount counts, also of the same filesystem, so that nothing is written outside your checkout; so does a mount that cannot be told apart.
+.IP "\(bu" 2
+Where your computer writes: a folder the changes would empty has access rules or other attributes of its own; \fB\&.git\fR is not a folder in the project, as in a linked worktree or a submodule; or the index is split (\fBgit update\-index \-\-no\-split\-index\fR joins it).
 .PP
-Edits to other files are fine. A replaced file keeps its access control lists and ordinary extended attributes, and apply refuses rather than lose access rules. It gets the system's default security label: a custom SELinux label, or an IMA or EVM signature, on it is not kept. Apply refuses a file with any other \fBsecurity.\fR attribute, such as Samba or Smack access rules or file capabilities, and also a file whose SELinux label does not let the workspace replace it.
+Where your checkout holds a file with CRLF line endings, the new content is written with CRLF, although the diff shows LF. The confirmation and \fBshow\fR list those files, and apply asks you to confirm again if that changes.
 .PP
-If an apply was interrupted, \fBshow\fR offers \fBrecover RUN_ID\fR\&. It puts your original files back, or confirms that the apply had finished. Files you changed since are kept, and an original that cannot return to its place is saved in \fBoc\-box\-saved\fR inside the Git folder. Do not delete the \fBoc\-box\-apply\fR files there by hand. An apply whose outcome could not be confirmed leaves the run \fBuncertain\fR: check your checkout, then recover. \fBdiscard\fR removes the results of a finished run or of one waiting to be applied; a run that still needs recovery cannot be discarded until it is recovered.
+Edits to other files are fine. A replaced file keeps its access control lists and ordinary extended attributes, and apply refuses rather than lose access rules. It gets the system's default security label: a custom SELinux label, or an IMA or EVM signature, on it is not kept. Apply refuses a file with any other \fBsecurity.\fR attribute, such as Samba or Smack access rules or file capabilities.
+.PP
+If an apply was interrupted, \fBshow\fR offers \fBrecover RUN_ID\fR\&. It puts your original files back, or confirms that the apply had finished. Your computer keeps its own record of the apply, out of the workspace's reach, and follows only that. An apply the workspace made, or one an earlier release left unfinished, is recovered in the workspace. Files you changed since are kept and named, and an original that cannot return to its place is saved in \fBoc\-box\-saved\fR inside the Git folder. A file that apply or recovery cannot show to be its own, one saved over a set\-aside original for example, is moved there too rather than deleted. One narrow race remains: a program that writes into Factory's \fBoc\-box\-apply\fR folder inside the Git folder while it is being cleaned up can have what it put there deleted. The files set aside for recovery are inside the checkout, so one is put back only while it still has the committed content. Where originals are missing or were altered, as after a power cut that struck before their content reached the disk, recovery stops and names every file that does not hold what it held before the apply: \fBrecover\fR and \fBshow\fR list them all, each by its whole name; the dashboard and Studio show a first page of them. Restore each with \fBgit checkout HEAD \-\- FILE\fR, then recover again, and the altered copy is saved in \fBoc\-box\-saved\fR\&. Git does not bring back access rules, other attributes or narrower permissions. Do not delete the \fBoc\-box\-apply\fR files there by hand. Apply and \fBrecover\fR also stop, removing nothing more, where a folder in \fBoc\-box\-apply\fR holds more files than an apply leaves; move out what was added to it and try again. An apply whose outcome could not be confirmed leaves the run \fBuncertain\fR: check your checkout, then recover. \fBdiscard\fR removes the results of a finished run or of one waiting to be applied; a run that still needs recovery cannot be discarded until it is recovered.
 .PP
 \fBv2.1.338.dev0\fR could discard such a run, which took away its \fBrecover\fR\&. Your original files are still in \fBoc\-box\-apply\fR inside the Git folder: take another run as far as \fBapply\fR, which then reports the unfinished apply and offers \fBrecover\fR\&.
 .SS factory — required checks
@@ -1309,7 +1327,7 @@ Anything an agent can read can reach its model provider: your committed files an
 .IP "\(bu" 2
 A plugin, or an agent that writes one, can start a local MCP server you have not listed; see \fBfactory — MCP servers and their keys\fR\&.
 .IP "\(bu" 2
-Apply writes your files from inside the workspace container, so a hostile program there could write something other than what was shown.
+Apply writes exactly the confirmed files from your computer, except on a filesystem where you accepted that the workspace writes them. The workspace can change your project folder and its \fB\&.git\fR before and after, as it always could, and check results and reviews are what it reports. Review with \fBgit diff\fR before you commit.
 .IP "\(bu" 2
 Your own plugins run inside agents and can answer their permission questions.
 .IP "\(bu" 2

@@ -14,6 +14,7 @@ Studio, Textual and terminal tests use it. It runs nothing and reads no project.
 import argparse
 import contextlib
 import copy
+import hashlib
 import os
 import socket
 import sys
@@ -43,6 +44,14 @@ SCENARIOS = (
 WORKSPACE = "1" * 32
 BASE = "a" * 40
 HEAD = "b" * 40
+
+
+def write_set(head):
+    """What the host would name the changes of the result ``head``."""
+    return hashlib.sha256(head.encode()).hexdigest()
+
+
+_named = write_set  # ``_orch_apply`` takes the client's under this name
 PLANNER_MODEL = "example-a/sol"
 BUILDER_MODEL = "example-a/sol"
 REVIEWER_MODEL = "example-b/sonnet#high"
@@ -233,6 +242,8 @@ class FakeOrchestrator:
         self.revision = 1
         self.available, self.unavailable = True, None
         self.owner = True
+        self.line_endings = []  # paths the host would write with CRLF
+        self.unprotected = False  # whether only the workspace could write them
         self.models_state, self.models = "ready", list(MODELS)
         self.calls = []
         self.closed = False
@@ -824,6 +835,7 @@ class FakeOrchestrator:
         replies=False,
         said=False,
         messages=False,
+        writes=False,
     ):
         view = copy.deepcopy(self._find(run_id).view)
         if view["result"] is not None:
@@ -858,6 +870,15 @@ class FakeOrchestrator:
             view.setdefault("round", None)
         else:
             view.pop("round", None)
+        if writes and view["result"] is not None and view["result"]["head"]:
+            view["result"]["write_set"] = write_set(view["result"]["head"])
+            if self.line_endings:
+                view["result"]["crlf"] = list(self.line_endings)
+                view["result"]["crlf_total"] = len(self.line_endings)
+            if self.unprotected:
+                apply = view["result"]["apply"]
+                needs = [*apply["needs"], "unprotected"]
+                view["result"]["apply"] = {**apply, "needs": needs}
         if extras:
             view.setdefault("usage", None)
             view["offers"] = self._offers(view)
@@ -1132,7 +1153,15 @@ class FakeOrchestrator:
         return {"ok": True, "removed": len(gone)}
 
     def _orch_apply(
-        self, run_id, head, ack_flags, ack_findings, ack_replaced=False, result_round=0
+        self,
+        run_id,
+        head,
+        ack_flags,
+        ack_findings,
+        ack_replaced=False,
+        result_round=0,
+        write_set=None,
+        ack_unprotected=False,
     ):
         run = self._find(run_id)
         view = run.view
@@ -1143,6 +1172,8 @@ class FakeOrchestrator:
             raise FactoryError("head-mismatch")
         if result_round != number:
             raise FactoryError("round-mismatch")
+        if write_set != _named(head):
+            raise FactoryError("write-mismatch")
         apply = view["result"]["apply"]
         if set(apply["blockers"]) - {"checkout"}:  # "checkout" may be retried
             raise FactoryError("not-appliable")
@@ -1150,8 +1181,10 @@ class FakeOrchestrator:
             "flags": ack_flags,
             "replaced": ack_replaced,
             "findings": ack_findings,
+            "unprotected": ack_unprotected,
         }
-        if not all(acknowledged[need] for need in apply["needs"]):
+        needs = [*apply["needs"], *(["unprotected"] if self.unprotected else [])]
+        if not all(acknowledged[need] for need in needs):
             raise FactoryError("ack-required")
         view["state"] = "applying"
         apply["blockers"] = []

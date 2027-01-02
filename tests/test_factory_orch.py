@@ -23,7 +23,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from oc_box import activity_log, factory_agent, factory_cli, factory_client
+from oc_box import activity_log, factory_agent, factory_checkout, factory_cli
+from oc_box import factory_client, factory_engine_stages, factory_writeset
 from oc_box import factory_orch
 from oc_box import factory_orch_daemon, factory_orch_host, factory_reports
 from oc_box import factory_terminal_orch
@@ -36,6 +37,17 @@ from test_factory_screenshot import png
 WORKSPACE = "3" * 32
 BASE, HEAD = "a" * 40, "b" * 40
 DIFF = "diff --git a/a b/a\n+one\n"
+
+
+def exported(diff=DIFF):
+    """What the fake engine exports; the fake host shows it as it is."""
+    data = json.dumps({"diff": diff, "blocked": []}).encode()
+    return {"data": base64.b64encode(data).decode("ascii"), "next": None}
+
+
+def written(base):
+    """The write set the fake host verifies."""
+    return factory_writeset.WriteSet(base, {"a": (None, "100644", b"one\n")})
 
 
 def plan(tasks=2, checks=1):
@@ -153,6 +165,8 @@ class Engines:
             return {"stopped": True}
         if op == "base":
             return {"files": ["uv.lock"], "links": []}
+        if op == "stage-export":
+            return exported("")
         if op == "setup":
             return {"servers": [], "left_out": []}
         if op == "stage-checks-open":
@@ -253,8 +267,11 @@ class Link:
 
 
 class Host:
-    def __init__(self):
+    def __init__(self, engines=None):
+        self.engines = engines
         self.owner = True
+        self.endings = ()  # paths the checkout would have written with CRLF
+        self.lacking = False  # whether the host cannot write the checkout
         self.container = ("c" * 64, "start", 1)
         self.stop_token = "t"
         self.leases = 0
@@ -304,6 +321,31 @@ class Host:
     def admission(self, timeout):
         return contextlib.nullcontext()
 
+    def verify(self, base, export, reported, protect=()):
+        return written(base), json.load(export)
+
+    def unprotected(self):
+        return self.lacking
+
+    def line_endings(self, writeset, unprotected=False):
+        return frozenset(self.endings)
+
+    def before_workspace_write(self, state):
+        return []
+
+    def apply(self, writeset, head, state, crlf):
+        """The write is the fake engines' to answer, as ``stage-apply``."""
+        args = {"base": writeset.base, "head": head}
+        reply = self.engines.handle(None, "stage-apply", args)
+        if reply.get("state") == "refused":
+            raise factory_checkout.ApplyError(reply["code"])
+
+    def recover(self, state):
+        return None  # nothing in the host's journal: the fake engines answer
+
+
+RUN_APPLY = factory_orch.factory_orch_stages.run_apply  # before any stands in
+
 
 class OrchestratorCase(unittest.TestCase):
     def setUp(self):
@@ -313,7 +355,8 @@ class OrchestratorCase(unittest.TestCase):
         self.registration = self.root / "reg" / WORKSPACE / "workspace.json"
         self.registration.parent.mkdir(parents=True, mode=0o700)
         self.registration.write_text("{}")
-        self.host, self.engines = Host(), Engines()
+        self.engines = Engines()
+        self.host = Host(self.engines)
         self.outcomes, self.combined, self.applied = [], [], []
         self.result_options = {}
         self.window = True  # the window that started the coordinator is open
@@ -339,6 +382,7 @@ class OrchestratorCase(unittest.TestCase):
         ctx.progress("combine", "Merging")
         ctx.progress("verify", "Checking")
         view = result(**self.result_options)
+        ctx.writeset = view["head"], written(ctx.base)
         ctx.publish(view, DIFF)
         ctx.check_output("Unit", "ok\n")
         if view["apply"]["blockers"]:
@@ -397,6 +441,32 @@ class OrchestratorCase(unittest.TestCase):
             state_root=self.root / "state",
             generation=generation,
         )
+
+    def command_line(self, run_id):
+        box = SimpleNamespace(
+            state_root=lambda: self.root / "state", BoxError=RuntimeError
+        )
+
+        def cli(action, **options):
+            fix = {"finding": [], "comments": False, "head": None}
+            options = {"again": False, **fix, **options}
+            args = argparse.Namespace(action=action, run_id=run_id, **options)
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                factory_cli._orchestrate(
+                    box, factory_client, self.registration, {"id": WORKSPACE}, args
+                )
+            return output.getvalue()
+
+        return cli
+
+    def write_set(self, run_id):
+        """What a client names to apply: the digest in the view it showed."""
+        try:
+            run = self.call("orch_run", run_id=run_id, writes=True)["run"]
+        except factory_client.FactoryError:
+            return "0" * 64
+        return (run["result"] or {}).get("write_set", "0" * 64)
 
     def refused(self, code, action, **payload):
         with self.assertRaises(factory_client.FactoryError) as raised:
@@ -898,12 +968,14 @@ class RunTests(OrchestratorCase):
             "orch_apply",
             run_id=run_id,
             head="c" * 40,
+            write_set=self.write_set(run_id),
             ack_flags=False,
             ack_findings=False,
         )
         self.call(
             "orch_apply",
             run_id=run_id,
+            write_set=self.write_set(run_id),
             head=HEAD,
             ack_flags=False,
             ack_findings=False,
@@ -3488,6 +3560,7 @@ class ApplyTests(OrchestratorCase):
         return self.call(
             "orch_apply",
             run_id=run_id,
+            write_set=self.write_set(run_id),
             head=HEAD,
             ack_flags=flags,
             ack_findings=findings,
@@ -3528,13 +3601,29 @@ class ApplyTests(OrchestratorCase):
             self.apply_run(run_id)
         self.assertEqual(raised.exception.code, "not-appliable")
 
+    def test_a_change_of_line_endings_asks_for_the_confirmation_again(self):
+        run_id = self.ready()
+        lf = self.write_set(run_id)
+        self.host.endings = ("a",)
+        run = self.call("orch_run", run_id=run_id, writes=True)["run"]
+        self.assertEqual(
+            (run["result"]["crlf"], run["result"]["crlf_total"]), (["a"], 1)
+        )
+        self.assertNotEqual(run["result"]["write_set"], lf)
+        apply = {"run_id": run_id, "head": HEAD, "write_set": lf}
+        apply |= {"ack_flags": False, "ack_findings": False}
+        self.refused("write-mismatch", "orch_apply", **apply)
+        self.call("orch_apply", **apply | {"write_set": self.write_set(run_id)})
+        self.in_state(run_id, "applied")
+
     def test_an_earlier_unfinished_apply_is_offered_for_recovery(self):
         run_id = self.ready()
         self.assertFalse(self.view(run_id)["recoverable"])
         self.refused("not-appliable", "orch_recover", run_id=run_id)
 
         def refused(ctx):
-            ctx.engine("stage-apply", {}, timeout=1)
+            with contextlib.suppress(factory_checkout.ApplyError):
+                ctx.write()
             ctx.progress("apply", "Recover the unfinished apply first")
             return protocol.Outcome("ready", "checkout")
 
@@ -3606,6 +3695,297 @@ class ApplyTests(OrchestratorCase):
         self.until(lambda: self.engines.called("remove"))
 
 
+class UnrestoredTests(OrchestratorCase):
+    """What does not hold its original after a recovery is named, every file."""
+
+    NAMES = [f"dir/{number:04d}.txt" for number in range(450)]
+
+    def recovered(self, reply):
+        """A run whose apply was unclear, recovered with ``reply`` from the
+        host."""
+
+        def recover(state):
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        run_id = self.start()
+        self.in_state(run_id, "ready")
+        self.outcomes = [("uncertain", "uncertain")]
+        self.call(
+            "orch_apply",
+            run_id=run_id,
+            head=HEAD,
+            write_set=self.write_set(run_id),
+            ack_flags=False,
+            ack_findings=False,
+        )
+        self.in_state(run_id, "uncertain")
+        self.host.recover = recover
+        self.call("orch_recover", run_id=run_id)
+        self.until(lambda: self.view(run_id)["state"] != "applying")
+        return run_id
+
+    def named(self, run_id):
+        found, offset = [], 0
+        while offset is not None:
+            run = self.call(
+                "orch_run", run_id=run_id, writes=True, unrestored=offset
+            )["run"]
+            page = run["unrestored"]
+            found += page["paths"]
+            self.assertEqual(page["total"], len(self.NAMES))
+            offset = page["next"]
+        return found
+
+    def printed(self, run_id, action, fails=""):
+        box = SimpleNamespace(
+            state_root=lambda: self.root / "state", BoxError=RuntimeError
+        )
+        args = argparse.Namespace(action=action, run_id=run_id, json=False)
+        output = io.StringIO()
+        expected = (
+            self.assertRaisesRegex(RuntimeError, fails)
+            if fails
+            else contextlib.nullcontext()
+        )
+        with contextlib.redirect_stdout(output), expected:
+            factory_cli._orchestrate(
+                box, factory_client, self.registration, {"id": WORKSPACE}, args
+            )
+        return output.getvalue()
+
+    def test_a_recovery_that_did_not_finish(self):
+        error = factory_checkout.ApplyError("incomplete", self.NAMES)
+        run_id = self.recovered(error)
+        self.assertEqual(self.named(run_id), self.NAMES)
+        shown = self.printed(run_id, "show")
+        for name in self.NAMES:
+            self.assertIn(name, shown)
+        said = self.printed(run_id, "recover", fails="did not finish")
+        self.assertIn(self.NAMES[-1], said)
+        self.assertIn("git checkout HEAD --", said)
+
+    def test_a_redirected_recoverys_error_comes_after_the_names(self):
+        run_id = self.recovered(factory_checkout.ApplyError("incomplete", self.NAMES))
+        box = SimpleNamespace(
+            state_root=lambda: self.root / "state", BoxError=RuntimeError
+        )
+        args = argparse.Namespace(action="recover", run_id=run_id, json=False)
+        with tempfile.TemporaryFile("w+") as out:  # buffered, as when redirected
+            with contextlib.redirect_stdout(out):
+                with self.assertRaises(RuntimeError) as raised:
+                    factory_cli._orchestrate(
+                        box,
+                        factory_client,
+                        self.registration,
+                        {"id": WORKSPACE},
+                        args,
+                    )
+            # The launcher writes the error to stderr, unbuffered, here the same file.
+            os.write(out.fileno(), f"oc-box: {raised.exception}\n".encode())
+            out.seek(0)
+            lines = out.read().splitlines()
+        self.assertEqual([line for line in lines if "dir/" in line], [
+            f"  {name}" for name in self.NAMES
+        ])
+        self.assertEqual(lines[-1], f"oc-box: {raised.exception}")
+
+    def test_long_names_alike_are_kept_apart_and_whole(self):
+        alike = "deep/" * 250  # longer than what other lists cut names to
+        names = [f"{alike}{number:03d}.txt" for number in range(150)]
+        run_id = self.recovered(factory_checkout.ApplyError("incomplete", names))
+        found, offset = [], 0
+        while offset is not None:
+            page = self.call(
+                "orch_run", run_id=run_id, writes=True, unrestored=offset
+            )["run"]["unrestored"]
+            self.assertEqual(page["total"], 150)
+            found, offset = found + page["paths"], page["next"]
+        self.assertEqual(found, names)
+        shown = self.printed(run_id, "show")
+        self.assertIn(names[0], shown)
+        self.assertIn(names[-1], shown)
+
+    def test_one_the_workspace_ran(self):
+        def page(link, args):
+            after = args["offset"] + 200
+            more = after if after < len(self.NAMES) else None
+            return {"paths": self.NAMES[args["offset"] : after], "next": more}
+
+        self.engines.override["stage-recover"] = lambda link, args: {
+            "state": "incomplete",
+            "code": "incomplete",
+            "paths": self.NAMES[:20],
+            "unrestored": len(self.NAMES),
+        }
+        self.engines.override["stage-unrestored"] = page
+        run_id = self.recovered(None)
+        self.assertEqual(self.named(run_id), self.NAMES)
+        # A workspace that never says it is done is not read for ever.
+        self.engines.override["stage-unrestored"] = lambda link, args: {
+            "paths": ["a"],
+            "next": args["offset"],
+        }
+        self.call("orch_recover", run_id=run_id)
+        self.until(lambda: self.view(run_id)["state"] != "applying")
+        run = self.call("orch_run", run_id=run_id, writes=True)["run"]
+        self.assertEqual(run["unrestored"]["paths"], ["a"])
+
+    def test_every_file_of_the_largest_result_can_be_named(self):
+        self.NAMES = [f"dir/{n:05d}.txt" for n in range(factory_writeset.MAX_ENTRIES)]
+        engine = SimpleNamespace(unrestored=self.NAMES)
+        self.engines.override["stage-recover"] = lambda link, args: {
+            "state": "incomplete",
+            "code": "incomplete",
+            "paths": self.NAMES[:20],
+            "unrestored": len(self.NAMES),
+        }
+        self.engines.override["stage-unrestored"] = lambda link, args: (
+            factory_engine_stages._unrestored(engine, args)
+        )
+        run_id = self.recovered(None)
+        self.assertEqual(self.named(run_id), self.NAMES)
+        shown = self.printed(run_id, "show")
+        self.assertEqual(shown.count("dir/"), len(self.NAMES))
+
+    def test_one_that_kept_what_was_there(self):
+        kept = {"state": "restored", "head": HEAD, "kept": self.NAMES, "saved": []}
+        run_id = self.recovered(kept)
+        self.assertEqual(self.named(run_id), self.NAMES)
+        self.assertIn(self.NAMES[-1], self.printed(run_id, "show"))
+
+
+class UnprotectedApplyTests(OrchestratorCase):
+    """A checkout the host cannot write: the workspace does, if accepted."""
+
+    def setUp(self):
+        super().setUp()
+        self.written, self.reply = [], {"state": "applied"}
+
+        def stage_write(link, args):
+            self.written.append(args)
+            return self.reply
+
+        self.engines.override["stage-write"] = stage_write
+
+    def apply(self, ctx):
+        self.applied.append((ctx.base, ctx.head))
+        return RUN_APPLY(ctx)
+
+    def ready(self):
+        run_id = self.start()
+        self.in_state(run_id, "ready")
+        return run_id
+
+    def confirmation(self, run_id):
+        return {
+            "run_id": run_id,
+            "head": HEAD,
+            "write_set": self.write_set(run_id),
+            "ack_flags": False,
+            "ack_findings": False,
+        }
+
+    def needs(self, run_id):
+        run = self.call("orch_run", run_id=run_id, writes=True)["run"]
+        return run["result"]["apply"]["needs"]
+
+    def test_it_is_refused_until_the_loss_is_accepted(self):
+        run_id = self.ready()
+        self.assertEqual(self.needs(run_id), [])
+        self.host.lacking = True
+        self.assertEqual(self.needs(run_id), ["unprotected"])
+        # Asked again each time, never stored with the result.
+        self.assertEqual(self.needs(run_id), ["unprotected"])
+        confirmed = self.confirmation(run_id)
+        self.refused("ack-required", "orch_apply", **confirmed)
+        self.refused(
+            "ack-required", "orch_apply", **confirmed, ack_unprotected=False
+        )
+        self.assertEqual((self.applied, self.written), ([], []))
+        self.assertEqual(self.view(run_id)["state"], "ready")
+        self.call("orch_apply", **confirmed, ack_unprotected=True)
+        self.in_state(run_id, "applied")
+        (sent,) = self.written
+        self.assertEqual((sent["head"], sent["mounts"]), (HEAD, []))
+        self.assertEqual(sent["write_set"], confirmed["write_set"])
+        self.assertEqual(self.engines.called("stage-apply"), [])  # not the host
+
+    def test_the_command_line_warns_and_takes_a_flag_of_its_own(self):
+        run_id = self.ready()
+        self.host.lacking = True
+        cli = self.command_line(run_id)
+        shown = cli("show", json=False)
+        write_set = self.write_set(run_id)
+        self.assertIn(protocol.NEEDS_TEXT["unprotected"], shown)
+        self.assertIn(f"--write-set {write_set} --ack-unprotected", shown)
+        options = {"head": HEAD, "round": None, "write_set": write_set}
+        for need in protocol.APPLY_NEEDS:
+            options[f"ack_{need}"] = False
+        with self.assertRaisesRegex(factory_client.FactoryError, "Confirm"):
+            cli("apply", **options)
+        self.assertEqual(self.written, [])
+        self.assertIn("Applied", cli("apply", **options | {"ack_unprotected": True}))
+        self.assertEqual(len(self.written), 1)
+
+    def test_support_lost_since_the_view_asks_again(self):
+        run_id = self.ready()
+        confirmed = self.confirmation(run_id)
+        self.host.lacking = True
+        self.refused("ack-required", "orch_apply", **confirmed)
+        self.assertEqual((self.applied, self.written), ([], []))
+
+    def test_where_the_host_can_write_it_does_whatever_was_accepted(self):
+        for reply in ({}, {"state": "refused", "code": "filesystem"}):
+            with self.subTest(reply=reply):
+                self.engines.override["stage-apply"] = lambda link, args: reply
+                run_id = self.ready()
+                self.call(
+                    "orch_apply", **self.confirmation(run_id), ack_unprotected=True
+                )
+                self.until(lambda: self.view(run_id)["state"] != "applying")
+                # A writer that fails is never followed by the other.
+                self.assertEqual(self.written, [])
+        self.assertEqual(self.view(run_id)["state"], "ready")
+
+    def test_what_the_workspaces_writer_says_is_checked(self):
+        self.host.lacking = True
+        for reply, state, detail in (
+            (
+                {"state": "refused", "code": "dirty", "paths": ["a"]},
+                "ready",
+                "Uncommitted changes: a",
+            ),
+            ({"error": "artifact"}, "ready", "Writing failed; nothing changed"),
+            (
+                {"state": "uncertain", "code": "incomplete", "paths": []},
+                "uncertain",
+                "Not every file was restored; recover the apply",
+            ),
+            (
+                {"state": "refused", "code": "made-up", "paths": []},
+                "uncertain",
+                "Unclear result: check your checkout",
+            ),
+            (
+                {"state": "refused", "code": "dirty", "paths": "a"},
+                "uncertain",
+                "Unclear result: check your checkout",
+            ),
+        ):
+            with self.subTest(reply=reply):
+                self.reply = reply
+                run_id = self.ready()
+                self.call(
+                    "orch_apply", **self.confirmation(run_id), ack_unprotected=True
+                )
+                run = self.in_state(run_id, state)
+                stages = {stage["id"]: stage for stage in run["stages"]}
+                self.assertEqual(stages["apply"]["detail"], detail)
+                self.assertEqual(self.engines.called("stage-apply"), [])
+
+
 class UnrecoveredRunTests(OrchestratorCase):
     """A run whose apply did not finish is the only thing that offers recovery."""
 
@@ -3616,7 +3996,12 @@ class UnrecoveredRunTests(OrchestratorCase):
 
     def apply_run(self, run_id):
         self.call(
-            "orch_apply", run_id=run_id, head=HEAD, ack_flags=False, ack_findings=False
+            "orch_apply",
+            run_id=run_id,
+            head=HEAD,
+            write_set=self.write_set(run_id),
+            ack_flags=False,
+            ack_findings=False,
         )
 
     def unconfirmed(self):
@@ -3631,7 +4016,8 @@ class UnrecoveredRunTests(OrchestratorCase):
         run_id = self.ready()
 
         def refused(ctx):
-            ctx.engine("stage-apply", {}, timeout=1)
+            with contextlib.suppress(factory_checkout.ApplyError):
+                ctx.write()
             return protocol.Outcome("ready", "checkout")
 
         self.engines.override["stage-apply"] = lambda link, args: {
@@ -3777,7 +4163,12 @@ class RemovingRunsTests(OrchestratorCase):
     def apply_run(self, run_id, *outcome):
         self.outcomes = [outcome]
         self.call(
-            "orch_apply", run_id=run_id, head=HEAD, ack_flags=False, ack_findings=False
+            "orch_apply",
+            run_id=run_id,
+            head=HEAD,
+            write_set=self.write_set(run_id),
+            ack_flags=False,
+            ack_findings=False,
         )
         self.in_state(run_id, outcome[0])
         return run_id
@@ -4082,10 +4473,7 @@ class RestartTests(OrchestratorCase):
             "flags_total": 0,
             "blocked": [],
         }
-        self.engines.override["stage-diff"] = lambda link, args: {
-            "text": DIFF,
-            "next": None,
-        }
+        self.engines.override["stage-export"] = lambda link, args: exported()
         self.start_coordinator()
         run = self.view(busy)
         self.assertEqual((run["state"], run["reason"]), ("failed", "interrupted"))
@@ -4903,24 +5291,6 @@ class RoundCase(OrchestratorCase):
         if wait:
             self.until(lambda: not run.driving)
 
-    def command_line(self, run_id):
-        box = SimpleNamespace(
-            state_root=lambda: self.root / "state", BoxError=RuntimeError
-        )
-
-        def cli(action, **options):
-            fix = {"finding": [], "comments": False, "head": None}
-            options = {"again": False, **fix, **options}
-            args = argparse.Namespace(action=action, run_id=run_id, **options)
-            output = io.StringIO()
-            with contextlib.redirect_stdout(output):
-                factory_cli._orchestrate(
-                    box, factory_client, self.registration, {"id": WORKSPACE}, args
-                )
-            return output.getvalue()
-
-        return cli
-
     def saved(self, run_id):
         path = self.registration.parent / "factory" / protocol.STATE_FILE
         runs = json.loads(path.read_text())["runs"]
@@ -5106,6 +5476,7 @@ class RoundRaceTests(RoundCase):
             with self.subTest(name=name):
                 run_id = self.done()
                 apply = {"run_id": run_id, "head": HEAD}
+                apply |= {"write_set": self.write_set(run_id)}
                 apply |= {"ack_flags": False, "ack_findings": False}
                 self.round_while_asking_the_owner(run_id, body)
                 with self.assertRaises(factory_client.FactoryError):
@@ -5267,7 +5638,7 @@ class FixRoundCase(RoundCase):
                 "flags_total": 0,
                 "blocked": [],
             },
-            "stage-diff": lambda link, args: {"text": "fixed diff\n", "next": None},
+            "stage-export": lambda link, args: exported("fixed diff\n"),
         }
         self.verdict("approve")
 
@@ -5417,6 +5788,7 @@ class FixRoundTests(FixRoundCase):
             self.assertIn("weakened", judged)
         # Only what was read with the rounds it has had can be applied.
         apply = {"run_id": run_id, "head": HEAD2}
+        apply |= {"write_set": self.write_set(run_id)}
         apply |= {"ack_flags": False, "ack_findings": False}
         self.refused("round-mismatch", "orch_apply", **apply)
         self.refused("round-mismatch", "orch_apply", **apply, result_round=2)
@@ -5441,6 +5813,7 @@ class FixRoundTests(FixRoundCase):
             self.saved(run_id)["reviews"][1]["decision"], "changes-requested"
         )
         apply = {"run_id": run_id, "head": HEAD2, "result_round": 1}
+        apply |= {"write_set": self.write_set(run_id)}
         apply |= {"ack_flags": False, "ack_findings": False}
         self.refused("ack-required", "orch_apply", **apply)
         # A new coordinator still asks, counts the round and offers none.
@@ -5519,6 +5892,7 @@ class FixRoundTests(FixRoundCase):
         )
         # The result that was kept still applies, reporting as usual.
         apply = {"run_id": run_id, "head": HEAD, "result_round": 2}
+        apply |= {"write_set": self.write_set(run_id)}
         apply |= {"ack_flags": False, "ack_findings": True}
         self.call("orch_apply", **apply)
         self.in_state(run_id, "applied")
@@ -5599,6 +5973,7 @@ class FixRoundTests(FixRoundCase):
         self.assertEqual(run["result"]["checks"][0]["replaced"], ["false"])
         self.assertIn("replaced", run["result"]["apply"]["needs"])
         apply = {"run_id": run_id, "head": HEAD2, "result_round": 1}
+        apply |= {"write_set": self.write_set(run_id)}
         apply |= {"ack_flags": False, "ack_findings": True}
         self.refused("ack-required", "orch_apply", **apply)
         self.call("orch_apply", **apply, ack_replaced=True)
@@ -5654,10 +6029,12 @@ class FixRoundTests(FixRoundCase):
             protocol.round_text("fix", 1, "adopted"),
             "Changed by the fix rounds' last result",
             "On the first result:",
-            f"--head {HEAD2} --round 1 --ack-findings",
+            f"--head {HEAD2} --write-set {self.write_set(run_id)} --round 1 "
+            "--ack-findings",
         ):
             self.assertIn(text, shown)
         flags = {"ack_flags": False, "ack_replaced": False, "ack_findings": True}
+        flags |= {"ack_unprotected": False, "write_set": self.write_set(run_id)}
         with self.assertRaisesRegex(factory_client.FactoryError, "--round"):
             cli("apply", head=HEAD2, round=None, **flags)
         self.assertIn("Applied", cli("apply", head=HEAD2, round=1, **flags))
@@ -5873,7 +6250,7 @@ class VerifyRoundTests(RoundCase):
                 "flags_total": 0,
                 "blocked": [],
             },
-            "stage-diff": lambda link, args: {"text": DIFF, "next": None},
+            "stage-export": lambda link, args: exported(),
         }
         for reviewer in ("r1", "r2"):
             self.review(reviewer, "approve")
@@ -5931,6 +6308,7 @@ class VerifyRoundTests(RoundCase):
         self.call(
             "orch_apply",
             run_id=run_id,
+            write_set=self.write_set(run_id),
             head=HEAD,
             ack_flags=False,
             ack_findings=False,
@@ -6068,7 +6446,7 @@ class MoveRoundTests(RoundCase):
                 "flags_total": 0,
                 "blocked": [],
             },
-            "stage-diff": lambda link, args: {"text": "moved diff\n", "next": None},
+            "stage-export": lambda link, args: exported("moved diff\n"),
             "stage-resolved": lambda link, args: {"head": HEAD2},
         }
         reply = {
@@ -6087,6 +6465,7 @@ class MoveRoundTests(RoundCase):
 
     def refused_as_moved(self, run_id):
         apply = {"run_id": run_id, "head": HEAD}
+        apply |= {"write_set": self.write_set(run_id)}
         self.call("orch_apply", **apply, ack_flags=False, ack_findings=False)
         self.until(lambda: self.view(run_id)["state"] == "ready")
 
@@ -6115,6 +6494,19 @@ class MoveRoundTests(RoundCase):
         self.assertEqual((opened["base"], opened["prepare"]), (NEW_BASE, prepare))
         self.assertEqual(self.saved(run_id)["base"], NEW_BASE)
         apply = {"run_id": run_id, "ack_flags": False, "ack_findings": False}
+        self.refused(
+            "write-mismatch", "orch_apply", **apply, head=HEAD2, result_round=1
+        )
+        stale = written(BASE).digest()  # what was confirmed before the move
+        self.refused(
+            "write-mismatch",
+            "orch_apply",
+            **apply,
+            head=HEAD2,
+            result_round=1,
+            write_set=stale,
+        )
+        apply["write_set"] = self.write_set(run_id)
         self.refused("head-mismatch", "orch_apply", **apply, head=HEAD)
         self.refused("round-mismatch", "orch_apply", **apply, head=HEAD2)
         self.call("orch_apply", **apply, head=HEAD2, result_round=1)
@@ -6281,10 +6673,7 @@ class StoredResultsCase(OrchestratorCase):
             }
 
         self.engines.override["stage-describe"] = describe
-        self.engines.override["stage-diff"] = lambda link, args: {
-            "text": DIFF,
-            "next": None,
-        }
+        self.engines.override["stage-export"] = lambda link, args: exported()
 
     def ready(self):
         run_id = self.start()
@@ -6336,6 +6725,7 @@ class ReportTests(StoredResultsCase):
         view = result(findings=True)
         view["reviews"][1]["notes"] = "Reviewed."
         view["reviews"][1]["findings"] = [{"path": "a", "line": 1, "text": "Odd."}]
+        ctx.writeset = HEAD, written(ctx.base)
         ctx.publish(view, "diff --git a/a b/a\n+CANARY-DIFF\n")
         ctx.check_output("Unit", "CHECK-OUTPUT\n")
         return protocol.Outcome("ready", None, HEAD)
@@ -6420,7 +6810,12 @@ class ReportTests(StoredResultsCase):
         self.assertNotIn(b"CANARY", path.read_bytes())
 
         self.call(
-            "orch_apply", run_id=run_id, head=HEAD, ack_flags=False, ack_findings=True
+            "orch_apply",
+            run_id=run_id,
+            head=HEAD,
+            write_set=self.write_set(run_id),
+            ack_flags=False,
+            ack_findings=True,
         )
         self.in_state(run_id, "applied")
         applied = self.until(
@@ -6547,6 +6942,7 @@ class RestoredDetailTests(StoredResultsCase):
     def combine(self, ctx):
         view = result(**self.result_options)
         view["reviews"][1].update(notes="Look at it.", findings=[self.FINDING])
+        ctx.writeset = HEAD, written(ctx.base)
         ctx.publish(view, DIFF)
         ctx.check_output("Unit", "CHECK-OUTPUT\n")
         state = "failed" if view["apply"]["blockers"] else "ready"
@@ -6571,6 +6967,7 @@ class RestoredDetailTests(StoredResultsCase):
 
     def apply_args(self, run_id, **ack):
         given = {"ack_flags": False, "ack_findings": False, **ack}
+        given["write_set"] = self.write_set(run_id)
         return {"run_id": run_id, "head": HEAD, **given}
 
     def test_they_are_shown_again_and_apply_takes_what_it_did(self):
@@ -6750,10 +7147,7 @@ class RestoredRoundTests(FixRoundCase):
         super().setUp()
         with factory_orch_daemon.state_folder(self.registration, create=True) as fd:
             factory_reports.set_enabled(fd, True)
-        self.engines.override["stage-diff"] = lambda link, args: {
-            "text": self.DIFF,
-            "next": None,
-        }
+        self.engines.override["stage-export"] = lambda link, args: exported(self.DIFF)
         flags = {"flags": [{"path": "a", "category": "ci"}], "flags_total": 1}
         described = self.engines.override["stage-describe"]
         self.engines.override["stage-describe"] = lambda link, args: {
@@ -6764,6 +7158,7 @@ class RestoredRoundTests(FixRoundCase):
     def combine(self, ctx):
         view = result(findings=True, flags=("ci",))
         view["reviews"][1]["findings"] = [self.FINDING]
+        ctx.writeset = HEAD, written(ctx.base)
         ctx.publish(view, self.DIFF)
         ctx.check_output("Unit", "ok\n")
         return protocol.Outcome("ready", None, HEAD)
@@ -6802,7 +7197,10 @@ class RestoredRoundTests(FixRoundCase):
         """The ``apply`` command ``show`` prints."""
         said = io.StringIO()
         with contextlib.redirect_stdout(said):
-            factory_cli._print_run(protocol, self.viewed(run_id))
+            reply = self.call(
+                "orch_run", run_id=run_id, extras=True, rounds=True, writes=True
+            )
+            factory_cli._print_run(protocol, reply["run"])
         rows = said.getvalue().splitlines()
         (command,) = [row.split("Apply: ")[1] for row in rows if "Apply: " in row]
         return command
@@ -6948,6 +7346,7 @@ class RequiredGateTests(StoredResultsCase):
             }
             for check in ctx.checks
         ]
+        ctx.writeset = HEAD, written(ctx.base)
         ctx.publish(view, DIFF)
         return protocol.Outcome("ready", None, HEAD)
 
@@ -6960,7 +7359,12 @@ class RequiredGateTests(StoredResultsCase):
 
     def apply_it(self, run_id):
         self.call(
-            "orch_apply", run_id=run_id, head=HEAD, ack_flags=False, ack_findings=False
+            "orch_apply",
+            run_id=run_id,
+            head=HEAD,
+            write_set=self.write_set(run_id),
+            ack_flags=False,
+            ack_findings=False,
         )
 
     def blocked(self, run_id, code="checks-changed"):
@@ -7033,6 +7437,7 @@ class KeptWorkTests(StoredResultsCase):
             "not-appliable",
             "orch_apply",
             run_id=run_id,
+            write_set=self.write_set(run_id),
             head=HEAD,
             ack_flags=True,
             ack_findings=True,
@@ -7144,7 +7549,12 @@ class KeptWorkTests(StoredResultsCase):
 
     def apply_run(self, run_id):
         self.call(
-            "orch_apply", run_id=run_id, head=HEAD, ack_flags=False, ack_findings=False
+            "orch_apply",
+            run_id=run_id,
+            head=HEAD,
+            write_set=self.write_set(run_id),
+            ack_flags=False,
+            ack_findings=False,
         )
 
     def test_kept_work_keeps_the_coordinator_as_a_ready_run_does(self):
@@ -7237,6 +7647,7 @@ class ReplacedCheckTests(StoredResultsCase):
         return self.call(
             "orch_apply",
             run_id=run_id,
+            write_set=self.write_set(run_id),
             head=HEAD,
             ack_flags=True,
             ack_findings=True,
@@ -7308,6 +7719,7 @@ class ReplacedCheckTests(StoredResultsCase):
             "storage",
             "orch_apply",
             run_id=run_id,
+            write_set=self.write_set(run_id),
             head=HEAD,
             ack_flags=True,
             ack_findings=True,
@@ -7333,13 +7745,14 @@ class ReopenTests(StoredResultsCase):
         return {
             "run_id": run_id,
             "head": HEAD,
+            "write_set": self.write_set(run_id),
             "ack_flags": False,
             "ack_findings": False,
         }
 
     def cli(self, action, **options):
         box = SimpleNamespace(state_root=lambda: self.root / "state")
-        defaults = {"json": False, "round": None}
+        defaults = {"json": False, "round": None, "ack_unprotected": False}
         args = argparse.Namespace(action=action, **{**defaults, **options})
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
@@ -7399,18 +7812,18 @@ class ReopenTests(StoredResultsCase):
     def test_a_passing_fault_while_reloading_keeps_the_results(self):
         run_id = self.ready()
         describe = self.engines.override["stage-describe"]
-        page = self.engines.override["stage-diff"]
+        page = self.engines.override["stage-export"]
         attempts = []
 
         def refused(link, args):
             attempts.append(link.run)
             return {"error": "sandbox" if len(attempts) % 2 else "engine"}
 
-        for stage in ("stage-describe", "stage-diff"):
+        for stage in ("stage-describe", "stage-export"):
             with self.subTest(stage=stage):
                 del attempts[:]
                 self.engines.override["stage-describe"] = describe
-                self.engines.override["stage-diff"] = page
+                self.engines.override["stage-export"] = page
                 self.engines.override[stage] = refused
                 self.shut_down()
                 self.start_coordinator()
@@ -7425,7 +7838,7 @@ class ReopenTests(StoredResultsCase):
 
         self.shut_down()  # the next start, with the fault gone
         self.engines.override["stage-describe"] = describe
-        self.engines.override["stage-diff"] = page
+        self.engines.override["stage-export"] = page
         self.start_coordinator()
         self.until(lambda: self.view(run_id)["result"])
         self.assertEqual(self.call("orch_diff", run_id=run_id, offset=0)["text"], DIFF)
@@ -7484,10 +7897,12 @@ class ReopenTests(StoredResultsCase):
         with self.assertRaises(factory_client.FactoryError) as raised:
             slowly("output", run_id=run_id, check="Unit")
         self.assertEqual(raised.exception.code, "output-lost")
+        written_as = re.search(r"--write-set ([0-9a-f]{64})", shown)[1]
         applied = slowly(
             "apply",
             run_id=run_id,
             head=HEAD,
+            write_set=written_as,
             ack_flags=False,
             ack_findings=False,
             ack_replaced=False,
@@ -7500,11 +7915,13 @@ class ReopenTests(StoredResultsCase):
         shown = self.cli("show", run_id=run_id)
         self.assertIn(f"\n    {protocol.CHECK_REPLACED_TEXT}: make test\n", shown)
         self.assertIn(protocol.NEEDS_TEXT["replaced"], shown)
-        self.assertIn(f"--head {HEAD} --ack-replaced\n", shown)
+        written_as = self.write_set(run_id)
+        self.assertIn(f"--head {HEAD} --write-set {written_as} --ack-replaced\n", shown)
         applied = self.cli(
             "apply",
             run_id=run_id,
             head=HEAD,
+            write_set=written_as,
             ack_flags=False,
             ack_findings=False,
             ack_replaced=True,
@@ -7627,7 +8044,12 @@ class WindowClosedTests(StoredResultsCase):
         run_id = self.ready()
         self.outcomes = [("uncertain", "uncertain")]
         self.call(
-            "orch_apply", run_id=run_id, head=HEAD, ack_flags=False, ack_findings=False
+            "orch_apply",
+            run_id=run_id,
+            head=HEAD,
+            write_set=self.write_set(run_id),
+            ack_flags=False,
+            ack_findings=False,
         )
         self.in_state(run_id, "uncertain")
         command = f"oc-box factory recover {run_id}"

@@ -80,10 +80,13 @@ ERRORS = {
     "recover-first": "Recover this run's unfinished apply before discarding it. Discarding now would lose the way to recover your files.",
     "results-loading": "The run's saved results are still loading. Try again in a moment.",
     "head-mismatch": "That commit is not this run's result. Use the one 'oc-box factory show' reports.",
+    "apply-outdated": factory_orch_protocol.OUTDATED_TEXT,
+    "write-mismatch": "Those are not the changes this run would write. Read the "
+    "results again and use the apply command 'oc-box factory show' prints.",
     "not-appliable": "These changes cannot be applied now. Read the run's results.",
     "workspace-stopped": "The workspace container is not running.",
     "owner-required": "Open the workspace with 'oc-box start' first.",
-    "ack-required": "Confirm the flagged files, replaced checks and review objections before applying.",
+    "ack-required": "Confirm the flagged files, replaced checks, review objections and warnings before applying.",
     "orch-checks": "The workspace's required checks cannot be read, so nothing was started or applied. See 'oc-box factory checks' on the host.",
     "required-limit": "A workspace requires at most 4 checks. Remove one first.",
     "servers-limit": "A workspace gives agents at most 32 local MCP servers. "
@@ -249,14 +252,8 @@ def orch(workspace_id, action, payload=None, *, state_root=None, generation=None
     except FactoryError as error:
         # One from before these keys calls the request invalid; reading again
         # without the newest of them changes nothing.
-        newer = next(
-            (
-                key
-                for key in ("messages", "said", "replies", "rounds", "extras")
-                if key in payload
-            ),
-            None,
-        )
+        order = ("writes", "messages", "said", "replies", "rounds", "extras")
+        newer = next((key for key in order if key in payload), None)
         if error.code == "invalid" and action == "orch_run" and newer:
             fewer = {key: value for key, value in payload.items() if key != newer}
             return orch(

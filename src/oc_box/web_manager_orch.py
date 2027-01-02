@@ -132,8 +132,27 @@ def _words(run, remote=False):
             if not remote and protocol.removable(listed)
             else ""
         ),
-        "warnings": [protocol.WARNING_TEXT[name] for name in run["warnings"]] + option,
-        "blockers": [protocol.BLOCKER_TEXT[name] for name in apply.get("blockers", ())],
+        "warnings": [protocol.WARNING_TEXT[name] for name in run["warnings"]]
+        + option
+        + (
+            [f"{protocol.CRLF_TEXT} {', '.join(result['crlf'])}"]
+            if result.get("crlf")
+            else []
+        ),
+        "blockers": [protocol.BLOCKER_TEXT[name] for name in apply.get("blockers", ())]
+        + (
+            [protocol.OUTDATED_TEXT]
+            if run.get("state") == "ready" and result and "write_set" not in result
+            else []
+        ),
+        # Above the box that accepts it, only where apply asks for that.
+        "unprotected": (
+            protocol.NEEDS_TEXT["unprotected"]
+            if "unprotected" in apply.get("needs", ())
+            else ""
+        ),
+        # Over and under the paths a recovery named.
+        "unrestored": list(protocol.unrestored_notes(run) or ("", "", "")),
         "network": protocol.NETWORK_WARNING,
         "attempts": protocol.ATTEMPTS,
         "retry_warning": protocol.RETRY_WARNING,
@@ -252,6 +271,7 @@ def _view(client, state_root, path, workspace_id, generation, payload, remote):
                 "replies": True,
                 "said": True,
                 "messages": True,
+                "writes": True,
             },
             state_root=state_root,
             generation=snapshot["generation"],

@@ -104,6 +104,10 @@ NOTES_PER_AGENT = 10
 NOTES_PER_RUN = 40
 CHANGES = 20
 FILES = 200
+MAX_UNRESTORED = 40000  # paths a recovery can name; a result has at most 20,000
+# Those names are shown whole, as each may have to be restored: a path with the
+# most escapes fits, and a view holds what fits in a page.
+UNRESTORED_BYTES, UNRESTORED_PAGE_BYTES = 16 * 1024, 64 * 1024
 FLAGS = 100
 CONFLICTS = 20
 FINDINGS = 10
@@ -298,7 +302,7 @@ FLAG_CATEGORIES = (
 CHECK_STATES = ("waiting", "running", "passed", "failed", "timeout")
 BASELINES = ("not-run", "passed", "failed")
 DECISIONS = ("pending", "approve", "changes-requested", "invalid")
-APPLY_NEEDS = ("flags", "replaced", "findings")
+APPLY_NEEDS = ("flags", "replaced", "findings", "unprotected")
 APPLY_BLOCKERS = ("checks", "review", "state", "checkout")
 CATALOG_STATES = ("loading", "ready", "failed")
 TRANSCRIPT_KINDS = ("prompt", "reply", "tool", "note", "status")
@@ -363,7 +367,19 @@ NEEDS_TEXT = {
     "flags": "Confirm the flagged files.",
     "replaced": "Confirm the replaced checks.",
     "findings": "Confirm the reviewers' objections.",
+    "unprotected": "Warning: this folder's filesystem cannot take the protected "
+    "apply. The workspace writes the files itself, so your computer cannot "
+    "ensure that only the changes shown are written.",
 }
+# Said where a result is confirmed, above the files it is true of.
+CRLF_TEXT = (
+    "Written with CRLF line endings, as your checkout holds them (the diff shows LF):"
+)
+# A coordinator from before the host wrote results cannot name what it would write.
+OUTDATED_TEXT = (
+    "This Factory was started by an earlier oc-box. Stop the workspace, start it "
+    "again, then apply."
+)
 NETWORK_WARNING = "The agent can send data to this site."
 # What an agent asks for and what approving it does, by the request's action.
 REQUEST_WORDS = {
@@ -413,6 +429,12 @@ REPLIES_TEXT = "Final replies of the agents: their own claims, not checked"
 ASKED_TEXT = "Instructions given to the fixer and reviewers"
 # Over what the planner was told and passed on: the workspace can send it too.
 SAID_TEXT = "Comments, answers and messages the agents took as yours"
+# Said above the paths a recovery named, and how to get them back.
+UNRESTORED_TEXT = "Files that do not hold what they held before the apply"
+RESTORE_TEXT = (
+    "Restore each with 'git checkout HEAD -- FILE', then recover again. A copy "
+    "that was set aside is then kept in oc-box-saved in the Git folder."
+)
 # Over the message of a fix round that was not adopted, to be sent again.
 UNUSED_TEXT = "Asked of a fix round that was not adopted, so not in these changes"
 # How a plan's check did when it was tried before the plan was offered.
@@ -559,6 +581,7 @@ MODEL = re.compile(
     r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}/[A-Za-z0-9][A-Za-z0-9_./:-]{0,126}(?:#[A-Za-z0-9][A-Za-z0-9_.-]{0,62})?"
 )
 OBJECT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+WRITE_SET = re.compile(r"[0-9a-f]{64}")
 PENDING_ID = re.compile(r"q[1-9][0-9]{0,8}")
 SHOT_SIZE = re.compile(r"[1-9][0-9]{2,3}x[1-9][0-9]{2,3}")
 
@@ -650,6 +673,32 @@ def page_entries(entries, offset):
 def removable(run):
     """Whether a run, as a view or row shows it, may be removed from the list."""
     return run["state"] in REMOVABLE_STATES and not run["recoverable"]
+
+
+def unrestored_page(names, offset):
+    """``(names, next)``: those from ``offset`` that go into one view, and where
+    the next page starts, or None."""
+    page, room = [], UNRESTORED_PAGE_BYTES
+    for name in names[offset : offset + FILES]:
+        room -= len(name.encode())
+        if page and room < 0:
+            break
+        page.append(name)
+    after = offset + len(page)
+    return page, after if after < len(names) else None
+
+
+def unrestored_notes(run):
+    """``(heading, what this page leaves out, what to do)`` for a run view's
+    ``unrestored``; None without one, empty where there is nothing to say."""
+    page = run.get("unrestored")
+    if not page:
+        return None
+    heading = f"{UNRESTORED_TEXT} ({page['total']}):"
+    more = page["total"] - len(page["paths"])
+    command = f"oc-box factory show {run['id']}"
+    left = f"… and {more} more: '{command}' lists them all" if more else ""
+    return heading, left, RESTORE_TEXT if run["recoverable"] else ""
 
 
 def keeps_work(run):
@@ -947,14 +996,21 @@ OPTIONAL = (
     ("orch_fix", "comments", _COMMENTS),
     ("orch_fix", "findings", _PICKS),
     ("orch_apply", "ack_replaced", _bool),
+    ("orch_apply", "ack_unprotected", _bool),
     # The rounds the result was read with, once the run has had any.
     ("orch_apply", "result_round", _int(0, RUN_ROUNDS)),
+    # Names the exact changes confirmed. Required to apply, optional here so
+    # that an older client is told why it was refused.
+    ("orch_apply", "write_set", _match(WRITE_SET)),
     # Ask for newer keys of a run view, which an older client would refuse.
     ("orch_run", "extras", _yes),
     ("orch_run", "rounds", _yes),
     ("orch_run", "replies", _yes),
     ("orch_run", "said", _yes),
     ("orch_run", "messages", _yes),  # those to builders, in ``said`` too
+    ("orch_run", "writes", _yes),
+    # The page of the paths a recovery named, from this one on.
+    ("orch_run", "unrestored", _int(0, MAX_UNRESTORED)),
 )
 
 
@@ -1304,6 +1360,11 @@ _VIEWED_RESULT = _object(
             ),
             REPLIES,
         ),
+        # The digest of the changes the host verified, which apply names.
+        "write_set": _match(WRITE_SET),
+        # Where the bytes written differ from the diff's by their line endings.
+        "crlf": _list(_PATH, FILES),
+        "crlf_total": _int(),
         "dropped": _list(
             _object({"id": _choice(TASK_IDS), "name": _text(NAME_BYTES, empty=False)}),
             TASKS,
@@ -1356,6 +1417,15 @@ _viewed_run = _object(
         # Present only in a run started with it.
         "system_installs": _bool,
         "reviewer_web": _yes,
+        # Where asked with ``writes`` after a recovery: the paths that do not
+        # hold what they held before the apply.
+        "unrestored": _object(
+            {
+                "paths": _list(_text(UNRESTORED_BYTES, empty=False), FILES),
+                "total": _int(),
+                "next": _null_or(_int(1)),
+            }
+        ),
         "usage": _null_or(
             _object({**_USED, "max_requests": _int(), "max_tokens": _int()})
         ),
@@ -1877,7 +1947,12 @@ def fit_run(run):
     for agent in run["agents"]:
         del agent["changes"][CHANGES:]
     result = run["result"] or {}
-    for key, limit in (("files", FILES), ("flags", FLAGS), ("conflicts", CONFLICTS)):
+    for key, limit in (
+        ("files", FILES),
+        ("flags", FLAGS),
+        ("conflicts", CONFLICTS),
+        ("crlf", FILES),
+    ):
         del result.get(key, [])[limit:]
 
     limit = LARGE_REPLY_LIMIT - _ENVELOPE
@@ -1904,6 +1979,7 @@ def fit_run(run):
     for agent in run["agents"]:
         replace(agent, "task", clip(agent["task"], 200, lines=True))
     trim(result.get("flags", []))
+    trim(result.get("crlf", []))
     for check in result.get("checks", []):
         replace(check, "argv", [])  # the plan holds the same commands
     trim(result.get("round_files", []))
