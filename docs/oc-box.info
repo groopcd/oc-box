@@ -902,12 +902,13 @@ afterward if a final history export was missed.
 
 Podman can be left unable to use a container whose start or removal was
 cut off.  oc-box therefore lets that one step finish before Ctrl-C or a
-closed terminal takes effect, for up to a minute if Podman hangs.
-Should a start be cut off anyway, Podman reports the container as
-‘initialized’: ‘stop’, ‘sync’, ‘purge’, ‘terminal’ and the next start
-stop it and carry on, keeping the container.  A removal cut off anyway
-leaves it ‘removing’; oc-box does not repeat the removal itself but
-prints the ‘podman rm --force’ command that finishes it.
+closed terminal takes effect, for up to a minute if Podman hangs.  It
+prints one line saying so, and pressing Ctrl-C again does not cut the
+step off sooner.  Should a start be cut off anyway, Podman reports the
+container as ‘initialized’: ‘stop’, ‘sync’, ‘purge’, ‘terminal’ and the
+next start stop it and carry on, keeping the container.  A removal cut
+off anyway leaves it ‘removing’; oc-box does not repeat the removal
+itself but prints the ‘podman rm --force’ command that finishes it.
 
 For V2, this command records stop intent before waiting for a private
 transition lock (up to 45 seconds).  On a very slow machine, a start
@@ -9334,20 +9335,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7239
 Node: Commands13416
-Node: Options319056
-Node: Lifecycle and persistence429638
-Node: Distribution images433319
-Node: Sessions and recovery438978
-Node: Devices and host permissions446648
-Node: Resource reports449005
-Node: Configuration and environment451985
-Node: Files473176
-Node: Exit status484174
-Node: Examples485582
-Node: Troubleshooting487750
-Node: Installation and manuals503196
-Node: Authors and license513987
-Node: See also514594
+Node: Options319148
+Node: Lifecycle and persistence429730
+Node: Distribution images433411
+Node: Sessions and recovery439070
+Node: Devices and host permissions446740
+Node: Resource reports449097
+Node: Configuration and environment452077
+Node: Files473268
+Node: Exit status484266
+Node: Examples485674
+Node: Troubleshooting487842
+Node: Installation and manuals503288
+Node: Authors and license514079
+Node: See also514686
 
 End Tag Table
 
