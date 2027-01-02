@@ -73,6 +73,15 @@ the workspace container: a hostile program there could report a pass, a known,
 accepted limit. Known gaps are listed in the
 [CLI reference](docs/cli.md#factory--sandbox-limits-and-what-is-not-protected).
 
+A Factory result is checked and written by your computer, which takes the
+changed files from the workspace as data, derives the file list, flags and diff
+itself and writes the set you confirmed. On a filesystem without `O_TMPFILE`,
+such as many network shares, apply is offered only with the workspace writing the
+files, after you accept that for that apply; the protection is then lost. The
+workspace can still change your project and its `.git` before and after, so
+review with `git diff` before you commit
+([details](docs/cli.md#factory--checks-reviews-and-apply)).
+
 A Factory alert is one of four fixed sentences, with nothing from a run. In
 Studio over SSH the host refuses to start, apply, recover, discard or remove a
 Factory run, to retry a failed task, to fix, move or verify, and to take plan

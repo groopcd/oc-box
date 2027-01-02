@@ -91,8 +91,10 @@ Apply written by your computer passed a Tumbleweed virtual machine check at
 made during an apply, the host confirmation screen, and the [accepted
 fallback](cli.md#factory--checks-reviews-and-apply) on NFSv4. It found that the
 fallback refused a result that removes a folder there, and that recovery did not
-name files a power cut had emptied. Both are fixed and have not been checked in a
-virtual machine; this is not a release host acceptance.
+name files a power cut had emptied. Both are fixed. Later Tumbleweed checks
+confirmed those fixes and a result at the size limits at `e1badff65`, and deep
+folder trees at `fa13196e9`, with power cuts during apply; what changed after
+`fa13196e9` is not covered by them. None of this is a release host acceptance.
 
 Factory on Linux 6.12 to 7.0 and on arm64 was checked in Debian 13 and Ubuntu
 26.04 virtual machines and on an emulated arm64 machine, not on arm64 hardware;
