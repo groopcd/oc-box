@@ -1681,6 +1681,19 @@ class Flow:
             "Discarded", timeout=10_000
         )
         self.checked.append("failed_and_discard")
+        self.button("Delete run").click()
+        self.text("[data-orch-run-confirm]", protocol.REPORTS_KEPT_TEXT)
+        self.text("[data-orch-run-confirm]", "Your checkout is not changed.")
+        self.shot("delete")
+        before = self.count()
+        self.button("Keep it").click()
+        self.nothing_sent(before)
+        self.button("Delete run").click()
+        self.allow(self.button("Delete run", "[data-orch-run-confirm]"))
+        self.studio.last_call("orch_delete", before)
+        self.text("[data-orch-feedback]", "Removed from the list.")
+        expect(self.run_button("Import cleanup")).to_have_count(0)
+        self.checked.append("finished_run_deleted")
 
     def recovery(self):
         expect = self.expect
@@ -1943,6 +1956,7 @@ class PhoneFlow(Flow):
             "[data-orch-apply-button]",
             '[data-orch-act="recover"]',
             '[data-orch-act="discard"]',
+            '[data-orch-act="delete"]',
             '[data-orch-act="fix"]',
             '[data-orch-act="move"]',
             '[data-orch-act="verify"]',
@@ -1955,6 +1969,11 @@ class PhoneFlow(Flow):
             self.panel.get_by_role("button", name="Ask for changes\u2026")
         ).to_be_hidden()
         expect(self.at("[data-orch-reviews] input[type=checkbox]")).to_have_count(0)
+
+    def a_finished_run_offers_no_deletion(self):
+        self.scenario("failed", "Import cleanup")
+        self.host_only_controls_are_absent()
+        self.checked.append("phone_offers_no_deletion")
 
     def following(self):
         expect = self.expect
@@ -2140,6 +2159,7 @@ def run_phone_smoke(opencode, browser_name, executable, shots):
                 flow = PhoneFlow(page, studio, browser_name, shots)
                 for step in (
                     flow.following,
+                    flow.a_finished_run_offers_no_deletion,
                     flow.a_question_is_allowed_once_after_reading,
                     flow.a_planners_question_is_answered_from_the_phone,
                     flow.an_install_can_only_be_denied,

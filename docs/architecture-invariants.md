@@ -1247,6 +1247,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     retry, fix, move, verify or ask for changes to a plan, and never start the
     coordinator. A new action is refused until it is listed. Required checks and
     saved run reports are host commands: give Studio no action for them.
+  - A local launch may delete one run the user confirmed (`orch_delete`). Studio
+    never clears finished runs or shuts the coordinator down.
   - A remote answer is checked against the question as the coordinator holds it:
     `once` only for a planner's question, a permission or a Python or npm package
     (whose approval covers the rest of the run, as everywhere), `deny` for

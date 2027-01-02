@@ -2772,6 +2772,11 @@ program folders that earlier releases left in the workspace home (and under
 `/root`, where `v2.1.338.dev0` kept them), where no process can still be using
 them. With no finished run to remove, a running coordinator does that once.
 
+On a screen, delete one such run with **Delete run** in Studio, `Del` in the
+dashboard or `X` in `/factory`. Each asks first and says what goes. Studio
+offers it only on the computer that runs oc-box. Neither Studio nor the
+dashboard clears all finished runs at once.
+
 A plan or review that cannot be read is asked for once more, saying what was
 wrong, within the same limits. Asking again never takes an objection back: if
 the first reply asked for changes or listed findings, the review requests
@@ -2891,7 +2896,7 @@ reduced Factory view:
 | --- | --- |
 | Read runs, plans, transcripts, diffs and check output | Start Factory or a run |
 | Approve a plan | Apply or recover |
-| Allow a command once; approve a Python or npm package; deny anything | Discard or remove |
+| Allow a command once; approve a Python or npm package; deny anything | Discard or delete a run |
 | Message or stop an agent, drop a failed task | Allow for the whole run; approve a system package, local service or website |
 | Pause, resume or stop a run | Retry a failed task, fix, move or verify |
 | Answer or skip a planner's question | Ask for changes to a plan |

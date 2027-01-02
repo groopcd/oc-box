@@ -840,6 +840,7 @@ the section lists the saved runs by ID. Press `g` to start it and open them, or
 | `V` | Verify again |
 | `R` | Recover an unfinished apply |
 | `D` | Discard the results |
+| `Del` | Delete a finished run from the list |
 | `Escape` | Back to the run list on a narrow terminal |
 
 A new goal can give the second reviewer its own model and web access, and let
@@ -855,6 +856,10 @@ been shown; it says which lines are still missing, and `PageDown` continues.
 Answers and the approve, apply and stop buttons wait 0.8 seconds after they
 appear or change. Applying asks you to confirm flagged files and reviewers'
 objections when there are any.
+
+`Del` (**Delete run**) is offered for an applied, discarded, failed or stopped
+run that needs no recovery. Once you confirm, its record and any changes it keeps
+go for good; your checkout is not changed and saved run reports stay.
 
 A failed builder or resolver keeps its run waiting for you. `e` and `x` are
 offered where the run can take them; see

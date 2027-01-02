@@ -247,6 +247,13 @@ references/commands/factory-starting-a-run.md,
 references/commands/factory-plan-approval-and-permissions.md and
 references/commands/factory-fix-rounds.md.
 
+**Delete a finished Factory run.** **Delete run** in Studio on the computer that
+runs oc-box, `Del` in `oc-box tui`, `X` in `/factory`, or `oc-box factory
+delete-run RUN_ID --confirm`. Only an applied, discarded, failed or stopped run
+that needs no recovery. Its record and any changes it keeps go for good, so ask
+the user first; the checkout and saved run reports stay:
+references/commands/factory-following-and-steering-a-run.md.
+
 **Keep Factory review notes, check output and fix instructions across a
 restart.** They end with the coordinator, which a stop or quit ends, unless `oc-box factory reports --on`
 was run on the host before the result became ready. Reports are saved
@@ -337,9 +344,9 @@ holds a one-use token.
   work there, and both let agents start. A planner's question can be answered
   there too, and the answer becomes part of the goal, so whoever can use that
   view can steer planning; the run and the apply confirmation mark such answers.
-  Starting a run, applying, recovering, discarding, removing, retrying a failed
-  task, `fix`, `move`, `verify` and comments on a plan or diff are done on the
-  computer itself. System packages, local services and websites can only be
+  Starting a run, applying, recovering, discarding, deleting a run, retrying a
+  failed task, `fix`, `move`, `verify` and comments on a plan or diff are done on
+  the computer itself. System packages, local services and websites can only be
   denied there. This limits Factory's view, not Studio's terminal. For a tunnel
   to save, `oc-box web --ssh --port N` uses ports N and N+1.
 - A Factory run fails, and says which limit, over 20,000 changed files, 128 MiB
