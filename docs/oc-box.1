@@ -1424,6 +1424,8 @@ Earlier \fB0.1\fR/\fB1.0\fR/\fB1.5\fR/\fB1.6\fR/\fB1.7\fR/\fB1.8\fR/\fB1.9\fR in
 .PP
 Choose a supported distro for a new environment. The default matches the host ID when supported; openSUSE Tumbleweed/Slowroll use Tumbleweed, other openSUSE variants use Leap, and unknown hosts fall back to Tumbleweed. The image is a distribution userland, not an exact clone of host packages or snapshot date. Changing an existing workspace requires \fBreset \-\-recreate \-\-distro NAME\fR\&.
 .PP
+New \fBarch\fR workspaces currently fail to open: npm 12, which Arch now ships, skips OpenCode's install step. On an Arch computer \fBarch\fR is the default, so pass \fB\-\-distro debian\fR or \fB\-\-distro ubuntu\fR\&.
+.PP
 .nf
 .fam C
 oc\-box \-\-project ~/devel/demo \-\-distro tumbleweed
@@ -1688,7 +1690,7 @@ Enroll an existing stopped standard OpenCode 2.x workspace on an owning \fBstart
 .PP
 The guard refuses a host OpenCode program that someone other than you can write to, and prints the \fBchmod\fR command. Write access by your own personal group is accepted, by the same [rule as for history](#\-\-live\-history\-sync).
 .PP
-Because the guard cannot be switched off, enrolling a workspace needs a computer where \fBoc\-box\fR could later purge it: a local rootless Podman 6.2.0 overlay/SQLite store, and host Python 3.11 or later. Elsewhere the start is refused, names the reason, including your Podman version, and leaves the guard off. A workspace enrolled by an earlier release keeps starting. Replacing a legacy container switches the guard on too; that still runs elsewhere, with a note, because the workspace could not start without it.
+Because the guard cannot be switched off, enrolling a workspace needs a computer where \fBoc\-box\fR could later purge it: a local rootless Podman 6.2.0 overlay/SQLite store, and host Python 3.11 or later. Elsewhere the start is refused, names the reason and leaves the guard off; an unsupported Podman release is named too. A workspace enrolled by an earlier release keeps starting. Replacing a legacy container switches the guard on too; that still runs elsewhere, with a note, because the workspace could not start without it.
 .SS \-\-runtime\-slots
 .PP
 Owning \fBstart\fR only. Create or launch a read\-only \fBdigest\-slot\fR (schema 2) OpenCode 2.x workspace on stock rootless Podman and stock \fBcrun\fR\&. Host\-side stopped slot staging requires the audited local Podman 6.2.0 overlay/SQLite store profile (matching \fBpurge \-\-discard\-guarded\fR) and fails closed before workspace creation on unsupported stores. Mounts the verified host OpenCode binary read\-only (\fB:ro,Z,nocopy,nosuid,nodev\fR, \fBEROFS\fR to container root) from a dedicated local volume (\fBoc\-box\-slots\-<id>\fR), stages binaries on the host while stopped via \fBopenat2\fR and \fBrenameat2(RENAME_NOREPLACE)\fR under \fBoc\-box\fR\&'s workspace locks, local engine checks, and retirement gate, and never runs in\-container \fBnpm install\fR for OpenCode. Does not provide cryptographic runtime attestation or isolation from a malicious same\-user host process bypassing \fBoc\-box\fR\&'s locks. Refused on attach to an active V2 workspace, on \fBweb\fR/\fBsync\fR/\fBreset\fR/\fBterminal\fR/\fBpurge\fR, on Alpine, with \fB\-\-import\-session\fR, \fB\-\-device\fR/\fB\-\-clear\-devices\fR, \fB\-\-podman\-arg\fR/\fB\-\-clear\-podman\-args\fR, or \fB\-\-convert\-legacy\-container\fR/\fB\-\-rebuild\-legacy\-container\fR, and on existing standard workspaces without a slot volume.

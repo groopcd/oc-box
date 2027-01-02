@@ -3961,6 +3961,10 @@ variants use Leap, and unknown hosts fall back to Tumbleweed. The image is a
 distribution userland, not an exact clone of host packages or snapshot date.
 Changing an existing workspace requires `reset --recreate --distro NAME`.
 
+New `arch` workspaces currently fail to open: npm 12, which Arch now ships,
+skips OpenCode's install step. On an Arch computer `arch` is the default, so
+pass `--distro debian` or `--distro ubuntu`.
+
 ```sh
 oc-box --project ~/devel/demo --distro tumbleweed
 oc-box reset --project ~/devel/demo --recreate --distro debian
@@ -4775,10 +4779,10 @@ accepted, by the same [rule as for history](#--live-history-sync).
 Because the guard cannot be switched off, enrolling a workspace needs a computer
 where `oc-box` could later purge it: a local rootless Podman 6.2.0
 overlay/SQLite store, and host Python 3.11 or later. Elsewhere the start is
-refused, names the reason, including your Podman version, and leaves the guard
-off. A workspace enrolled by an earlier release keeps starting. Replacing a
-legacy container switches the guard on too; that still runs elsewhere, with a
-note, because the workspace could not start without it.
+refused, names the reason and leaves the guard off; an unsupported Podman
+release is named too. A workspace enrolled by an earlier release keeps starting.
+Replacing a legacy container switches the guard on too; that still runs
+elsewhere, with a note, because the workspace could not start without it.
 
 ### --runtime-slots
 

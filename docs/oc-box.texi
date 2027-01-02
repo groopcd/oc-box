@@ -1452,6 +1452,8 @@ Earlier @code{0.1}/@code{1.0}/@code{1.5}/@code{1.6}/@code{1.7}/@code{1.8}/@code{
 
 Choose a supported distro for a new environment. The default matches the host ID when supported; openSUSE Tumbleweed/Slowroll use Tumbleweed, other openSUSE variants use Leap, and unknown hosts fall back to Tumbleweed. The image is a distribution userland, not an exact clone of host packages or snapshot date. Changing an existing workspace requires @code{reset --recreate --distro NAME}.
 
+New @code{arch} workspaces currently fail to open: npm 12, which Arch now ships, skips OpenCode's install step. On an Arch computer @code{arch} is the default, so pass @code{--distro debian} or @code{--distro ubuntu}.
+
 @example
 oc-box --project ~/devel/demo --distro tumbleweed
 oc-box reset --project ~/devel/demo --recreate --distro debian
@@ -1731,7 +1733,7 @@ Enroll an existing stopped standard OpenCode 2.x workspace on an owning @code{st
 
 The guard refuses a host OpenCode program that someone other than you can write to, and prints the @code{chmod} command. Write access by your own personal group is accepted, by the same [rule as for history](#--live-history-sync).
 
-Because the guard cannot be switched off, enrolling a workspace needs a computer where @code{oc-box} could later purge it: a local rootless Podman 6.2.0 overlay/SQLite store, and host Python 3.11 or later. Elsewhere the start is refused, names the reason, including your Podman version, and leaves the guard off. A workspace enrolled by an earlier release keeps starting. Replacing a legacy container switches the guard on too; that still runs elsewhere, with a note, because the workspace could not start without it.
+Because the guard cannot be switched off, enrolling a workspace needs a computer where @code{oc-box} could later purge it: a local rootless Podman 6.2.0 overlay/SQLite store, and host Python 3.11 or later. Elsewhere the start is refused, names the reason and leaves the guard off; an unsupported Podman release is named too. A workspace enrolled by an earlier release keeps starting. Replacing a legacy container switches the guard on too; that still runs elsewhere, with a note, because the workspace could not start without it.
 
 @section --runtime-slots
 

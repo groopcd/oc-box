@@ -4370,6 +4370,10 @@ Tumbleweed.  The image is a distribution userland, not an exact clone of
 host packages or snapshot date.  Changing an existing workspace requires
 ‘reset --recreate --distro NAME’.
 
+New ‘arch’ workspaces currently fail to open: npm 12, which Arch now
+ships, skips OpenCode's install step.  On an Arch computer ‘arch’ is the
+default, so pass ‘--distro debian’ or ‘--distro ubuntu’.
+
      oc-box --project ~/devel/demo --distro tumbleweed
      oc-box reset --project ~/devel/demo --recreate --distro debian
 
@@ -5264,11 +5268,11 @@ history](#-live-history-sync).
 Because the guard cannot be switched off, enrolling a workspace needs a
 computer where ‘oc-box’ could later purge it: a local rootless Podman
 6.2.0 overlay/SQLite store, and host Python 3.11 or later.  Elsewhere
-the start is refused, names the reason, including your Podman version,
-and leaves the guard off.  A workspace enrolled by an earlier release
-keeps starting.  Replacing a legacy container switches the guard on too;
-that still runs elsewhere, with a note, because the workspace could not
-start without it.
+the start is refused, names the reason and leaves the guard off; an
+unsupported Podman release is named too.  A workspace enrolled by an
+earlier release keeps starting.  Replacing a legacy container switches
+the guard on too; that still runs elsewhere, with a note, because the
+workspace could not start without it.
 
 5.80 -runtime-slots
 ===================
@@ -7353,19 +7357,19 @@ Node: Synopsis930
 Node: Description6797
 Node: Commands12777
 Node: Options220417
-Node: Lifecycle and persistence323315
-Node: Distribution images325798
-Node: Sessions and recovery331454
-Node: Devices and host permissions339082
-Node: Resource reports341439
-Node: Configuration and environment343779
-Node: Files362886
-Node: Exit status373796
-Node: Examples375204
-Node: Troubleshooting377372
-Node: Installation and manuals390870
-Node: Authors and license401454
-Node: See also402061
+Node: Lifecycle and persistence323543
+Node: Distribution images326026
+Node: Sessions and recovery331682
+Node: Devices and host permissions339310
+Node: Resource reports341667
+Node: Configuration and environment344007
+Node: Files363114
+Node: Exit status374024
+Node: Examples375432
+Node: Troubleshooting377600
+Node: Installation and manuals391098
+Node: Authors and license401682
+Node: See also402289
 
 End Tag Table
 
