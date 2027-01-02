@@ -287,6 +287,31 @@ class PurgeTests(CheckoutFixture):
         self.assertNotIn(str(process.pid), message)
         self.assertIn("another command such as a purge", message)
 
+    def test_all_names_the_waiting_results_inside_beside_its_own(self):
+        self.save(run_facts(KEPT, "ready"))
+        _, data = self.nested(run_facts(READY, "ready"))
+        message = self.refused(all=True)
+        self.assertIn(KEPT, message)
+        self.assertIn(READY, message)
+        self.assertIn(data["id"], message)
+
+    def test_waiting_results_are_named_beside_an_unfinished_apply(self):
+        self.save(run_facts(UNFINISHED, "uncertain"), run_facts(READY, "ready"))
+        message = self.refused()
+        self.assertIn("has not finished", message)
+        self.assertIn(READY, message)
+        _, data = self.nested(run_facts(KEPT, "uncertain"), run_facts(READY, "ready"))
+        message = self.refused(all=True)
+        self.assertIn(data["id"], message)
+        self.assertEqual(message.count(READY), 2)
+
+    def test_the_command_to_discard_keeps_what_the_user_asked_for(self):
+        self.save(run_facts(READY, "ready"))
+        self.assertIn(
+            f"'oc-box purge --workspace {self.ident} --discard-unsynced'",
+            self.refused(discard_unsynced=True),
+        )
+
     # ---- what --all deletes besides this workspace --------------------------------
     def repository(self, folder):
         folder.mkdir(parents=True)
@@ -398,7 +423,7 @@ class PurgeTests(CheckoutFixture):
         self.assertIn("does not override this", message)
         self.assertIn("If recovery cannot run", message)
         self.assertIn(str(self.state.parent), message)
-        self.assertNotIn(READY, message)
+        self.assertIn(f"also wait, not applied:\n  {READY}", message)
 
     def killed_apply(self):
         done = self.process(self.everything(), "SIGKILL", 4)

@@ -3838,6 +3838,16 @@ class RemovingRunsTests(OrchestratorCase):
         self.start_coordinator()
         self.until(lambda: self.asked() == [True, True])
 
+    def test_a_run_whose_round_is_still_closing_is_not_removed_yet(self):
+        applied = self.apply_run(self.ready(), "applied")
+        run = self.orchestrator.runs[applied]
+        run.driving = True
+        self.refused("not-removable", "orch_delete", run_id=applied)
+        self.assertEqual(self.call("orch_clear", run_ids=[applied])["removed"], 0)
+        run.driving = False
+        self.call("orch_delete", run_id=applied)
+        self.assertNotIn(applied, self.orchestrator.runs)
+
     def test_only_a_finished_run_can_be_removed(self):
         ready = self.ready()
         doubtful = self.apply_run(self.ready(), "uncertain", "uncertain")

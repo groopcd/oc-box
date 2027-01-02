@@ -5584,7 +5584,9 @@ def _recoverable(run):
 
 
 def _removable(run):
-    return protocol.removable({"state": run.state, "recoverable": _recoverable(run)})
+    # A round that was just stopped still closes its engine.
+    listed = {"state": run.state, "recoverable": _recoverable(run)}
+    return not run.driving and protocol.removable(listed)
 
 
 def _shown_result(result):
