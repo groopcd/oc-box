@@ -8,6 +8,7 @@ configuration the agent controls.
 import fnmatch
 import json
 import re
+import unicodedata
 from dataclasses import dataclass
 
 
@@ -358,9 +359,56 @@ class Result:
     flags: tuple = ()  # (path, category) across every commit in the bundle
 
 
+# Left out of a name by filesystems that fold case when they compare two: what
+# Unicode calls default ignorable.
+IGNORED_CHARACTERS = (
+    "[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f"
+    "\u202a-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufff8"
+    "\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0000-\U000e0fff]"
+)
+
+
+def folded_name(name):
+    """A name, or a path, as a filesystem that folds case may read it."""
+    text = re.sub(IGNORED_CHARACTERS, "", unicodedata.normalize("NFD", name))
+    return unicodedata.normalize("NFD", text.casefold())
+
+
+def fs_path(path):
+    """Also without the trailing dots and spaces some filesystems drop."""
+    return "/".join(part.rstrip(". ") for part in folded_name(path).split("/"))
+
+
+def fs_name(part):
+    """One name, also without what NTFS reads as a stream of it."""
+    return fs_path(part.partition(":")[0])
+
+
+def plain_path(path):
+    """``fs_path`` without what NTFS reads as a stream of each name."""
+    return "/".join(map(fs_name, path.split("/")))
+
+
+def glob_matches(path, globs):
+    """Whether one of ``globs`` matches ``path``, however another filesystem
+    may spell them."""
+    spelled = {path, folded_name(path), fs_path(path), plain_path(path)}
+    return any(
+        fnmatch.fnmatchcase(name, glob)
+        for glob in {*globs, *map(folded_name, globs)}
+        for name in spelled
+    )
+
+
 def categories(mode, path):
     """Why a changed path deserves review before it runs outside the sandbox."""
-    parts = path.lower().split("/")
+    found = _categories(mode, fs_path(path))
+    plain = _categories(mode, plain_path(path))
+    return found + [item for item in plain if item not in found]
+
+
+def _categories(mode, path):
+    parts = path.split("/")
     name, folders = parts[-1], set(parts[:-1])
     found = []
 

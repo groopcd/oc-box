@@ -38,6 +38,7 @@ from dataclasses import dataclass
 
 if __package__:
     from . import factory_gitstate as gitstate
+    from . import factory_result
     from .factory_writeset import (
         MAX_CONTENT,
         MAX_ENTRIES,
@@ -52,6 +53,7 @@ if __package__:
     )
 else:
     import factory_gitstate as gitstate
+    import factory_result
     from factory_writeset import (
         MAX_CONTENT,
         MAX_ENTRIES,
@@ -485,36 +487,45 @@ def _repository_layout(names):
 
 
 def _inside_repository_layouts(root_fd, entries, gone):
-    """New or changed paths below a folder that would look like a repository."""
-    new = sorted(path for path, (_, mode, _) in entries.items() if mode)
-    above, found = [], set()  # ``above``: (folder, names in it) of the path at hand
+    """New or changed paths below a folder that would look like a repository.
+    Names are compared as a filesystem that folds case may read them."""
+    new = []  # (path as compared, path)
+    for path, (_, mode, _) in entries.items():
+        if mode:
+            key = factory_result.plain_path(path)
+            new.append((path if key == path else key, path))
+    new.sort()
+    keys = [key for key, _ in new]
+    above, found = [], set()  # ``above``: (folder, spellings, names) of that at hand
 
-    def judge(keep):
-        while len(above) > keep:
-            folder, names = above.pop()
-            with contextlib.suppress(OSError):
-                with _parent(root_fd, folder + "/_") as (descriptor, _):
-                    names |= {
-                        name.casefold()
-                        for name in os.listdir(descriptor)
-                        if f"{folder}/{name}" not in gone
-                    }
+    def judge(depth):
+        while len(above) > depth:
+            folder, spellings, names = above.pop()
+            for spelled in spellings:
+                with contextlib.suppress(OSError):
+                    with _parent(root_fd, spelled + "/_") as (descriptor, _):
+                        names |= {
+                            factory_result.fs_name(name)
+                            for name in os.listdir(descriptor)
+                            if f"{spelled}/{name}" not in gone
+                        }
             if _repository_layout(names):
-                at = bisect.bisect_left(new, folder + "/")
-                while at < len(new) and new[at].startswith(folder + "/"):
-                    found.add(new[at])
+                at = bisect.bisect_left(keys, folder + "/")
+                while at < len(keys) and keys[at].startswith(folder + "/"):
+                    found.add(new[at][1])
                     at += 1
 
-    for path in new:
+    for key, path in new:
         keep = 0
-        while keep < len(above) and path.startswith(above[keep][0] + "/"):
+        while keep < len(above) and key.startswith(above[keep][0] + "/"):
             keep += 1
         judge(keep)  # nothing further on is below the others
-        parts = path.split("/")
+        folded, parts = key.split("/"), path.split("/")
         for depth in range(1, len(parts)):
             if depth > len(above):
-                above.append(("/".join(parts[:depth]), set()))
-            above[depth - 1][1].add(parts[depth].casefold())
+                above.append(("/".join(folded[:depth]), set(), set()))
+            above[depth - 1][1].add("/".join(parts[:depth]))
+            above[depth - 1][2].add(folded[depth])
     judge(0)
     return sorted(found)
 
@@ -781,6 +792,12 @@ def _plan(
             folders.append(info.st_gid << 12 | stat.S_IMODE(info.st_mode))
 
     make, groups = [[] for _ in range(_DEPTHS)], {}
+    # The links this apply makes, however a folding filesystem may spell them.
+    links = {
+        factory_result.plain_path(path)
+        for path, (_, mode, _) in entries.items()
+        if mode == "120000"
+    }
     before_path, missing = "", _DEPTHS  # the new file before, and from which depth
     for number, path in enumerate(paths):
         old, mode, data = entries[path]
@@ -804,7 +821,7 @@ def _plan(
         if info is not None and stat.S_ISDIR(info.st_mode) and not goes(path):
             problems.append(("untracked", path))
         if mode == "120000" and not _link_stays(
-            root_fd, path, data, entries, gone, forbidden
+            root_fd, path, data, links, gone, forbidden
         ):
             problems.append(("symlink", path))
         before = existing.get(path)
@@ -824,12 +841,12 @@ def _plan(
     return _Plan(existing, entries, converted, crlf, groups, make, remove, folders)
 
 
-def _link_stays(root_fd, path, data, entries, gone, forbidden):
+def _link_stays(root_fd, path, data, links, gone, forbidden):
     """A new link must not pass through another link, which could leave the tree."""
     parts, above = link_target(path, data)
     for end in range(above + 1, len(parts) + 1):
         step = "/".join(parts[:end])
-        if step in entries and entries[step][1] == "120000":
+        if factory_result.plain_path(step) in links:
             return False
         if step in gone:
             continue

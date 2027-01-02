@@ -9,7 +9,6 @@ itself, starting at the commit ID the caller already holds.
 
 import contextlib
 import difflib
-import fnmatch
 import hashlib
 import itertools
 import json
@@ -92,8 +91,9 @@ def unsafe_path(path):
     return len(parts) > _DEPTH_LIMIT or any(
         part in ("", ".", "..")
         or len(part.encode("utf-8")) > _NAME_BYTES
-        # Also the spellings other filesystems read as ".git".
-        or part.casefold().partition(":")[0].rstrip(". ") in (".git", "git~1")
+        # Also the spellings other filesystems read as "..", or as ".git".
+        or factory_result.folded_name(part) in ("", ".", "..")
+        or factory_result.fs_name(part) in (".git", "git~1")
         or any(unicodedata.category(c) in ("Cc", "Cf", "Cs", "Zl", "Zp") for c in part)
         for part in parts
     )
@@ -133,9 +133,10 @@ def link_target(path, data):
 def blocked_reason(path, old_mode, new_mode, data):
     """Why apply would refuse this change whatever the checkout holds."""
     # The last is the host's mark of this workspace.
-    if unsafe_path(path) or path.casefold() == ".oc-box-id":
+    if unsafe_path(path) or factory_result.plain_path(path) == ".oc-box-id":
         return "unsafe"
-    if "160000" in (old_mode, new_mode) or path.split("/")[-1] == ".gitmodules":
+    name = factory_result.fs_name(path.split("/")[-1])
+    if "160000" in (old_mode, new_mode) or name == ".gitmodules":
         return "submodule"
     if new_mode == "120000" and link_target(path, data) is None:
         return "symlink"
@@ -376,7 +377,7 @@ _FLAG_LIMIT = 100
 
 def _runs_by_itself(path, category):
     """Plugins, hooks and the settings that start them."""
-    parts = path.lower().split("/")
+    parts = factory_result.plain_path(path).split("/")
     if category == "git-hook":
         return True
     return category == "opencode" and (
@@ -604,9 +605,9 @@ def describe(writeset, before, *, reported=(), bare=(), protect=()):
             {"path": shown, "status": status, "added": added, "removed": removed}
         )
         found = set(factory_result.categories(mode or old[0], path))
-        if any(fnmatch.fnmatchcase(path, glob) for glob in protect):
+        if factory_result.glob_matches(path, protect):
             found.add("required-check")
-        if path.split("/")[-1] == ".gitignore":
+        if factory_result.plain_path(path).split("/")[-1] == ".gitignore":
             found.add("ignore-rules")  # can hide new files from status
         if hidden or not known:
             found.add("not-shown")

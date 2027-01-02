@@ -1177,6 +1177,70 @@ class HardeningTests(CheckoutFixture):
         git(self.project, "rm", "-q", "--cached", "place/staged")
         self.assertEqual(self.apply(payload)["state"], "applied")
 
+    def test_names_are_compared_as_a_folding_filesystem_reads_them(self):
+        for path in (
+            "docs/.g\ufe0fit/config",
+            "docs/G\u034fIT~1/x",
+            ".\ufe0f./x",
+        ):
+            with self.subTest(path=ascii(path)):
+                self.assert_refused("unsafe", self.payload((path, b"x")))
+        # Folders that differ in case only are one folder on such a filesystem.
+        spelled = (
+            ("docs/HEAD", b"ref: refs/heads/main\n"),
+            ("Docs/objects/k", b""),
+            ("DOCS/re\ufe0ffs/k", b""),
+            ("dOcs/config", b"[core]\n"),
+        )
+        self.assert_refused("bare", self.payload(*spelled))
+        for name in ("heart \u2764\ufe0f.md", "Docs/readme", "docs/README"):
+            self.assertFalse(stages.unsafe_path(name), ascii(name))
+
+    def test_warnings_and_blocks_follow_equivalent_spellings(self):
+        for name in (".GitModules", "x/.gitmod\ufe0fules"):
+            self.assertEqual(
+                stages.blocked_reason(name, None, "100644", b""), "submodule"
+            )
+        for name, category in (
+            (".github\ufe0f/workflows/ci.yml", "ci"),
+            ("Make\u034ffile", "build"),
+            ("a.s\ufe0fh", "script"),
+        ):
+            with self.subTest(name=ascii(name)):
+                self.assertIn(category, factory_result.categories("100644", name))
+
+    def test_trailing_dots_and_spaces_some_filesystems_drop_are_seen_through(self):
+        for name in (".gitmodules.", "x/.GitModules ", ".gitmodules:s"):
+            with self.subTest(name=name):
+                self.assertEqual(
+                    stages.blocked_reason(name, None, "100644", b""), "submodule"
+                )
+        for name, category in (("Makefile.", "build"), ("a.sh ", "script")):
+            with self.subTest(name=name):
+                self.assertIn(category, factory_result.categories("100644", name))
+        self.assertIn("script", factory_result.categories("100644", "run:me.sh"))
+        for name, category in (
+            ("Makefile::$DATA", "build"),
+            (".github:x/workflows/ci.yml", "ci"),
+        ):
+            with self.subTest(name=name):
+                self.assertIn(category, factory_result.categories("100644", name))
+        spelled = (
+            ("docs./HEAD.", b"ref: refs/heads/main\n"),
+            ("docs/objects /k", b""),
+            ("docs/refs./k", b""),
+            ("docs/config ", b"[core]\n"),
+        )
+        self.assert_refused("bare", self.payload(*spelled))
+        for name in ("...", "notes ", ":odd", "a./b"):
+            self.assertFalse(stages.unsafe_path(name), ascii(name))
+
+    def test_a_link_through_a_link_spelled_otherwise_is_refused(self):
+        self.assert_refused(
+            "symlink",
+            self.payload(("Sub", b"keep.txt", "120000"), ("x", b"sub/f", "120000")),
+        )
+
     def test_a_folder_git_would_read_as_a_repository_is_refused(self):
         config = b'[core]\n\tpager = "touch ran; cat"\n'
         head = ("vendor/HEAD", b"ref: refs/heads/main\n")

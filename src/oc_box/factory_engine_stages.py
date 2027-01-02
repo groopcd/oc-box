@@ -16,7 +16,6 @@ on the user's request. Reply: ``{"state": "clean" | "restored" | "applied",
 import base64
 import contextlib
 import errno
-import fnmatch
 import hashlib
 import json
 import os
@@ -400,6 +399,7 @@ done({"head": commit, "changed": changed})
 # and hunks as they are, so that nothing has to hold them all.
 _DERIVE_SCRIPT = (
     _PRELUDE
+    + f"IGNORED = {factory_result.IGNORED_CHARACTERS!r}\n"
     + r"""
 base = args[0]
 shown, most_diff = map(int, args[1:3])
@@ -423,16 +423,26 @@ for side in (0, 1):
         over("content")
 
 # A folder Git would treat as a repository runs the commands in its config.
+# Names are compared as a filesystem that folds case may read them.
+import unicodedata
+
+
+def fs_name(part):
+    text = unicodedata.normalize("NFD", part.partition(":")[0])
+    text = re.sub(IGNORED, "", text).casefold()
+    return unicodedata.normalize("NFD", text).rstrip(". ")
+
+
 listed = {}
 for path in git("ls-tree", "-r", "-z", "--name-only", head).split(b"\0"):
-    parts = name(path).split("/")
+    parts = [fs_name(part) for part in name(path).split("/")]
     for index in range(1, len(parts)):
-        folder = "/".join(parts[:index])
-        listed.setdefault(folder, set()).add(parts[index].casefold())
+        listed.setdefault("/".join(parts[:index]), set()).add(parts[index])
 layouts = {folder for folder, names in listed.items()
            if "head" in names and ("commondir" in names or {"objects", "refs"} <= names)}
 bare = [e[0] for e in entries if e[2] != "000000" and any(
-    e[0].startswith(folder + "/") for folder in layouts)]
+    "/".join(map(fs_name, e[0].split("/"))).startswith(folder + "/")
+    for folder in layouts)]
 
 # New files the ignore rules will hide from "git status" after applying.
 git("reset", "-q", "--hard", head)
@@ -1216,15 +1226,21 @@ def _describe(engine, args):
                 {"path": shown, "status": status, "added": added, "removed": removed}
             )
             found = set(factory_result.categories((new or old)[0], path))
-            if any(fnmatch.fnmatchcase(path, glob) for glob in protect):
+            folded = factory_result.fs_path(path)
+            plain = factory_result.plain_path(path)
+            if factory_result.glob_matches(path, protect):
                 found.add("required-check")
-            if path.split("/")[-1] == ".gitignore":
+            if plain.split("/")[-1] == ".gitignore":
                 found.add("ignore-rules")  # can hide new files from status
             if hidden:
                 found.add("not-shown")
             if path in ignored:
                 found.add("ignored")
-            if hooks and (path == hooks or path.startswith(hooks + "/")):
+            run_from = hooks and factory_result.fs_path(hooks)
+            if run_from and any(
+                name == run_from or name.startswith(run_from + "/")
+                for name in (folded, plain)
+            ):
                 found.add("git-hook")  # the checkout runs hooks from there
             flags.update((shown, category) for category in found)
             reason = blocked_reason(
