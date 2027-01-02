@@ -564,6 +564,20 @@ class PurgeTests(CheckoutFixture):
         self.assertEqual(opened.call_count, 1)  # judged by what was read once
         self.gone()
 
+    def test_a_journal_that_grows_while_read_is_not_judged_by_its_start(self):
+        journal = self.killed_apply() / "journal"
+        finished = json.dumps({**json.loads(journal.read_text()), "state": "committed"})
+        journal.write_text(finished + " " * (8 * 1024 * 1024 + 200) + "more")
+        real = checkout._checkout_journal
+
+        @contextlib.contextmanager
+        def smaller_when_looked_at(git_fd):
+            with real(git_fd) as (handle, _):
+                yield handle, len(finished)
+
+        with patch.object(checkout, "_checkout_journal", smaller_when_looked_at):
+            self.assertIsNotNone(checkout.unfinished_staging(str(self.project / ".git")))
+
     # ---- what cannot be told ------------------------------------------------------
     def test_unreadable_factory_records_hold_purge(self):
         def damaged():

@@ -1103,8 +1103,12 @@ def unfinished_staging(git_dir):
                 return staging
             if size > _CHECKED_BYTES:
                 return staging
-            # Once: the workspace can change the file between two reads.
-            record = _valid_journal(opening + handle.read(_CHECKED_BYTES))
+            # Once: the workspace can change the file between two reads, and make
+            # it longer than it was, so the limit is on what was read.
+            data = opening + handle.read(_CHECKED_BYTES + 1 - len(opening))
+            if len(data) > _CHECKED_BYTES:
+                return staging
+            record = _valid_journal(data)
     except FileNotFoundError:
         return None
     except ApplyError:  # a journal that cannot be understood
