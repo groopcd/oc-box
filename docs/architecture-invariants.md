@@ -503,7 +503,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   could then not start. Inspect Podman's runtime directory before running
   Podman, which creates or repairs it even for `--version`.
 - **Never cut a Podman start or container removal off:** run it inside
-  `_finish_despite_interrupt` (own session; Ctrl+C and hangup held, bounded).
+  `_finish_despite_interrupt` (own session; Ctrl+C and hangup held, each bounded;
+  one fixed line goes straight to descriptor 2, so a closed terminal cannot fail
+  it). A held hangup at its default still ends the command without cleanup, like
+  any closed window.
   Ordinary starts go through `_start_existing_container`, which first stops an
   `initialized` container; `stop_container` stops one too, because it holds a
   live process while not reporting Running. Never repeat an interrupted removal
