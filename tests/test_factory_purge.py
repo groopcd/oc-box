@@ -551,7 +551,17 @@ class PurgeTests(CheckoutFixture):
             with self.subTest(name):
                 journal.write_text(content)
                 self.assertIn("did not finish", self.refused(all=True))
+        # Its opening says one thing and the record it parses as another.
+        journal.write_text(finished[:-1] + ', "state": "applying"}')
+        self.assertIn("did not finish", self.refused(all=True))
         journal.write_text(finished)
+        with patch.object(
+            checkout, "_checkout_journal", wraps=checkout._checkout_journal
+        ) as opened:
+            self.assertIsNone(
+                checkout.unfinished_staging(str(self.project / ".git"))
+            )
+        self.assertEqual(opened.call_count, 1)  # judged by what was read once
         self.gone()
 
     # ---- what cannot be told ------------------------------------------------------

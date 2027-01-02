@@ -1089,25 +1089,27 @@ def _glance(git_fd):
 def unfinished_staging(git_dir):
     """The staging folder of an apply that ``git_dir`` keeps unfinished, or
     None; for ``purge``, on the host, so only how its journal begins is read.
-    One that says it finished is also checked whole, up to a size: ``purge``
-    deletes the originals beside it. An OSError means that it cannot be told."""
+    One that says it finished is also read whole, up to a size, and judged by the
+    record: ``purge`` deletes the originals beside it. An OSError means that it
+    cannot be told."""
     staging = os.path.join(git_dir, _STAGE)
     try:
-        with _open(git_dir) as git_fd:
-            found = _glance(git_fd)
-            if found is None:
+        with _open(git_dir) as git_fd, _checkout_journal(git_fd) as (handle, size):
+            if handle is None:
                 return None
-            if found[0] != "committed":
+            opening = handle.read(128)
+            found = _OPENING.match(opening)
+            if found is None or found.group(1) != b"committed":
                 return staging
-            with _checkout_journal(git_fd) as (handle, size):
-                if handle is None or size > _CHECKED_BYTES:
-                    return staging
-                _valid_journal(handle.read(size + 1))
+            if size > _CHECKED_BYTES:
+                return staging
+            # Once: the workspace can change the file between two reads.
+            record = _valid_journal(opening + handle.read(_CHECKED_BYTES))
     except FileNotFoundError:
         return None
     except ApplyError:  # a journal that cannot be understood
         return staging
-    return None
+    return None if record["state"] == "committed" else staging
 
 
 def _read_journal(git_fd):
