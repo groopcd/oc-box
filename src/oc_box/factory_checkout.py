@@ -69,6 +69,7 @@ else:
 # Every path shows at least twice in a diff of DIFF_LIMIT, so those of a result
 # take 4 MiB at most. With folders by number that holds its journal, escaped.
 _JOURNAL_LIMIT = 64 * 1024 * 1024
+_CHECKED_BYTES = 8 * 1024 * 1024  # of the workspace's journal, parsed on the host
 _PLAIN_LIMIT = 16 * 1024 * 1024  # the largest journal a release from before reads
 _DEPTHS = 64  # more than the parts of any folder above a safe path
 # The workspace can write the journal in the checkout and add to the staging
@@ -1088,16 +1089,25 @@ def _glance(git_fd):
 def unfinished_staging(git_dir):
     """The staging folder of an apply that ``git_dir`` keeps unfinished, or
     None; for ``purge``, on the host, so only how its journal begins is read.
-    An OSError means that it cannot be told."""
+    One that says it finished is also checked whole, up to a size: ``purge``
+    deletes the originals beside it. An OSError means that it cannot be told."""
     staging = os.path.join(git_dir, _STAGE)
     try:
         with _open(git_dir) as git_fd:
             found = _glance(git_fd)
+            if found is None:
+                return None
+            if found[0] != "committed":
+                return staging
+            with _checkout_journal(git_fd) as (handle, size):
+                if handle is None or size > _CHECKED_BYTES:
+                    return staging
+                _valid_journal(handle.read(size + 1))
     except FileNotFoundError:
         return None
     except ApplyError:  # a journal that cannot be understood
         return staging
-    return None if found is None or found[0] == "committed" else staging
+    return None
 
 
 def _read_journal(git_fd):

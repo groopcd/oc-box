@@ -539,8 +539,20 @@ class PurgeTests(CheckoutFixture):
             checkout, "_valid_journal", side_effect=AssertionError("parsed")
         ):
             self.assertIn("no saved Factory run", self.refused())
-        (staging / "journal").write_text('{"state": "committed", "ops": [')
-        self.gone()  # nothing of it is read past its state
+
+    def test_a_journal_says_finished_only_as_a_whole_record(self):
+        # Where it does, purge --all deletes the originals beside it.
+        journal = self.killed_apply() / "journal"
+        finished = json.dumps({**json.loads(journal.read_text()), "state": "committed"})
+        for name, content in (
+            ("cut off", '{"state": "committed", "ops": ['),
+            ("too long to check", finished + " " * (8 * 1024 * 1024)),
+        ):
+            with self.subTest(name):
+                journal.write_text(content)
+                self.assertIn("did not finish", self.refused(all=True))
+        journal.write_text(finished)
+        self.gone()
 
     # ---- what cannot be told ------------------------------------------------------
     def test_unreadable_factory_records_hold_purge(self):
