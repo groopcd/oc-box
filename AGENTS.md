@@ -241,6 +241,8 @@ may be no Factory tool in your tool list, but a window that offers `/factory`
 gives the workspace a socket in `/run/oc-box-factory-ui/`. Through it you can
 start a run, approve its plan, answer its requests, follow it and read its diff.
 Do not tell the user Factory is unavailable before trying the snippet below.
+For what Factory does and its limits, load the `oc-box-guide` skill and read
+`references/commands/factory*.md`; those pages show the host commands.
 
 - **Use it** for a second opinion from another model family, or for independent
   work that needs no real host. Prefer subagents when the work needs a VM,
