@@ -754,10 +754,13 @@ Package installation inside a new or recreated container can be interrupted
 with Ctrl-C. The next start or `sync` repairs what that usually leaves in the
 package manager and finishes installing. This covers Ubuntu, Debian, openSUSE
 and Arch; interrupted installations on Fedora and Alpine have not been tested.
-On openSUSE and Arch a package's own setup script that was cut off may not run
-again: if the container then misbehaves, `reset` rebuilds it. On Arch, a kill while core libraries are being upgraded can
-leave the container unable to run any command, which only `reset` fixes. Until
-the installation has finished, plain `purge` refuses and says to run `sync`.
+Run that first; `reset` is still needed in two cases. On openSUSE and Arch a
+package's own setup script that was cut off may not run again: if the container
+misbehaves after the repair, `reset` rebuilds it. On Arch, a kill while core
+libraries are being upgraded can leave the container unable to run any command,
+which only `reset` fixes. Until the installation has finished, plain `purge` of a
+host-linked workspace refuses and says to run `sync`. A standalone workspace has
+no such check: `purge` removes it, conversations included.
 
 For V2, this command records stop intent before waiting for a private transition
 lock (up to 45 seconds). On a very slow machine, a start that `sync --persisted`,
@@ -2296,6 +2299,8 @@ and names the remedy when:
 
 * the container is missing, for example after `podman system prune`: run
   `oc-box sync`, which recreates it, then purge again;
+* the container's package installation has not finished: run `oc-box sync`,
+  which finishes it, then purge again;
 * the container is missing and `oc-box` no longer recognises the directory as
   this workspace's, because its `.oc-box-id` is gone or unreadable or its
   identity changed: run `oc-box repair`, then `oc-box sync`, then purge again;
