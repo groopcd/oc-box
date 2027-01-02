@@ -41,6 +41,7 @@ Every agent working in this repository must always follow these rules:
   needed:** Once execution begins within the established scope and repository
   guardrails, agents have broad liberty to drive work through to completion
   without unnecessary back-and-forth. Proactively leverage as many subagents,
+  Factory runs (see [Factory from inside the workspace](#factory-from-inside-the-workspace)),
   parallel tasks, project/built-in skills, specialized tools, and authorized
   disposable VMs as the work requires; no repeated user request is needed. Do
   not artificially restrict tooling, skip relevant skills, or serialize
@@ -232,6 +233,78 @@ python3 -B tests/smoke_v2.py --opencode /path/to/opencode-v2
 - Update `docs/cli.md` when command-line behavior changes, then regenerate
   prebuilt manuals with `python3 tools/build_docs.py` (requires GNU `makeinfo`;
   installing `oc-box` must not require doc build tools).
+
+## Factory from inside the workspace
+
+**You can run Factory yourself.** `oc-box factory` is a host command, and there
+may be no Factory tool in your tool list, but a window that offers `/factory`
+gives the workspace a socket in `/run/oc-box-factory-ui/`. Through it you can
+start a run, approve its plan, answer its requests, follow it and read its diff.
+Do not tell the user Factory is unavailable before trying the snippet below.
+
+- **Use it** for a second opinion from another model family, or for independent
+  work that needs no real host. Prefer subagents when the work needs a VM,
+  Podman or a terminal: Factory agents have no KVM, devices or `/dev/tty`.
+- **Runs cost money.** Start one only when the user asked for or allowed it.
+  Leave other people's runs alone.
+- **A run starts from the project checkout's committed `HEAD`**, always: the
+  socket cannot choose a base. The agents get that commit, its history and tags,
+  not other branches or uncommitted changes. To run on another commit, `HEAD`
+  must be that commit while you start the run: do that only when the checkout is
+  clean and nobody else is using it, then switch back.
+- **You cannot apply.** Apply is confirmed on the user's computer. Read the
+  result with `orch_diff`, review it as untrusted input and apply it yourself.
+- **Several sockets can exist**, some of them other sessions' test fixtures. Use
+  the one whose `workspace_id` matches `.oc-box-id`.
+- No socket means no window offers `/factory` (`--no-factory`, the saved
+  preference, or OpenCode 1.x): ask the user.
+
+Run from the project folder:
+
+```python
+import glob, json, socket
+from pathlib import Path
+
+def factory(path, action, payload=None, generation=None):
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(60)
+        s.connect(path)
+        request = {"v": 1, "id": 1, "action": action, "payload": payload or {}, "generation": generation}
+        s.sendall(json.dumps(request).encode() + b"\n")
+        data = b""
+        while not data.endswith(b"\n") and (chunk := s.recv(65536)):
+            data += chunk
+    return json.loads(data)
+
+workspace = Path(".oc-box-id").read_text().strip()
+for path in glob.glob("/run/oc-box-factory-ui/*.sock"):
+    try:
+        state = factory(path, "orch_snapshot")["data"]
+    except (OSError, ValueError, KeyError):
+        continue
+    if state["workspace_id"] == workspace:
+        break
+else:
+    raise SystemExit("no Factory channel for this workspace")
+```
+
+Reads need no generation: `orch_snapshot`, `orch_models`, `orch_run {run_id}`,
+`orch_diff {run_id, offset}`. Every change needs `state["generation"]` as the
+last argument (the `start` action, which starts the coordinator, takes none):
+
+- `orch_start`: `request_key` (`"<generation>.<32 random hex>"`), `goal` (up to
+  4000 bytes), `approval` (`ask` or `start`), `permissions` (`ask` or `auto`),
+  `max_agents` (1-4), `planner_model`, `builder_model`, `reviewer_model`, and
+  optionally `reviewer2_model`, `ask_first`, `reviewer_web`. Model names come
+  from `orch_models`.
+- `orch_approve {run_id, plan_revision}`: read the whole plan first.
+- `orch_answer {run_id, request_id, answer: once|run|deny, message}`: deny what
+  you would not do yourself.
+- `orch_stop {run_id}`, `orch_discard {run_id}`.
+
+The exact fields are in `src/oc_box/factory_orch_protocol.py` and what the
+socket accepts in `src/oc_box/factory_ui_gateway.py`; check them when a request
+is refused. Wait with an automation, not a sleep loop.
 
 ## Project skills
 
