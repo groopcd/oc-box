@@ -19,8 +19,6 @@ updates are distinct; read its source and scope qualifications.
 
 ## Parts that `oc-box web` uses
 
-- [Stock plain-text Send](studio-manager-stock-send.md): Send from the Original
-  OpenCode view.
 - [Chat transcript check after Send](studio-manager-chat-updates.md): the single
   follow-up read in Send-only mode.
 - [Conversation reader](web-studio-conversation.md): bounded transcript
@@ -37,6 +35,13 @@ updates are distinct; read its source and scope qualifications.
   refusals and backup custody.
 - [Named owner and stop fence](web-named-stop-fence.md): durable stop intent for
   a named owner.
+
+## Removed parts, kept as wire records
+
+Studio no longer contains this code.
+
+- [Stock plain-text Send](studio-manager-stock-send.md): Send from the former
+  Original OpenCode view.
 - [Stock composer context](studio-manager-stock-composer.md): provider, model
   and agent projections.
 
