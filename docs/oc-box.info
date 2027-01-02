@@ -923,12 +923,14 @@ interrupt them.
 
 Package installation inside a new or recreated container can be
 interrupted with Ctrl-C. The next start or ‘sync’ repairs what that
-leaves in the package manager and finishes installing, so ‘reset’ is not
-needed.  This covers Ubuntu, Debian, openSUSE and Arch; interrupted
-installations on Fedora and Alpine have not been tested.  On Arch, a
-kill while core libraries are being upgraded can leave the container
-unable to run any command, which only ‘reset’ fixes.  Until the
-installation has finished, plain ‘purge’ refuses and says to run ‘sync’.
+usually leaves in the package manager and finishes installing.  This
+covers Ubuntu, Debian, openSUSE and Arch; interrupted installations on
+Fedora and Alpine have not been tested.  On openSUSE and Arch a
+package's own setup script that was cut off may not run again: if the
+container then misbehaves, ‘reset’ rebuilds it.  On Arch, a kill while
+core libraries are being upgraded can leave the container unable to run
+any command, which only ‘reset’ fixes.  Until the installation has
+finished, plain ‘purge’ refuses and says to run ‘sync’.
 
 For V2, this command records stop intent before waiting for a private
 transition lock (up to 45 seconds).  On a very slow machine, a start
@@ -9365,20 +9367,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7239
 Node: Commands13416
-Node: Options321101
-Node: Lifecycle and persistence431683
-Node: Distribution images435364
-Node: Sessions and recovery441023
-Node: Devices and host permissions448693
-Node: Resource reports451050
-Node: Configuration and environment454030
-Node: Files475221
-Node: Exit status486219
-Node: Examples487627
-Node: Troubleshooting489795
-Node: Installation and manuals505241
-Node: Authors and license516032
-Node: See also516639
+Node: Options321225
+Node: Lifecycle and persistence431807
+Node: Distribution images435488
+Node: Sessions and recovery441147
+Node: Devices and host permissions448817
+Node: Resource reports451174
+Node: Configuration and environment454154
+Node: Files475345
+Node: Exit status486343
+Node: Examples487751
+Node: Troubleshooting489919
+Node: Installation and manuals505365
+Node: Authors and license516156
+Node: See also516763
 
 End Tag Table
 

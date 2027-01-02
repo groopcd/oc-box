@@ -174,7 +174,7 @@ clears "prior container transition is uncertain": back the workspace up first,
 and do not delete control files.
 
 **Start or sync fails while installing packages after a Ctrl+C.** Run
-`oc-box sync` (or `oc-box`) again: it repairs the half-done package state on
+`oc-box sync` (or `oc-box`) again: it usually repairs the half-done package state on
 Ubuntu, Debian, openSUSE and Arch. Do not suggest `purge`, and suggest `reset`
 only if nothing in an Arch container can run any more. Fedora and
 Alpine have not been tested for this.
