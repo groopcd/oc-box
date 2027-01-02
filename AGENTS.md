@@ -250,6 +250,20 @@ For what Factory does and its limits, load the `oc-box-guide` skill and read
   and approve its plan and answer its requests only within what they allowed.
   Leave other people's runs alone, and never discard or delete a run: removing
   runs is the user's choice.
+- **Limits.** Each agent gets 100 model requests or about 3 million tokens, a
+  run 300 requests or 8 million; a fix round, move or verification adds 150 and
+  4 million. They are fixed for cloud models (only the user can raise them, for
+  models on their computer). A request reserves the model's largest reply, so a
+  limit can be reached early. A planner that spends one fails the run, a builder
+  waits for you, and a reviewer counts as a missing review.
+- **Keep goals small.** Every request resends all the agent has read, so a
+  builder that opens large files lasts only a few dozen requests (seen: 3M gone
+  in about 45). Give each builder one narrow question, ask a review for findings
+  rather than fixes, and say to search `docs/architecture-invariants.md` and
+  `src/oc_box/oc_box.py` instead of reading them through. Do not tell agents to
+  read `AGENTS.md`: they already get it.
+- **Stopping a run loses what its builders made,** finished tasks included. Their
+  notes and transcripts stay readable; read them before you call a run useless.
 - **A run starts from the project checkout's committed `HEAD`**, always: the
   socket cannot choose a base. The agents get that commit, its history and tags,
   not other branches or uncommitted changes. To run on another commit, `HEAD`
@@ -292,7 +306,8 @@ else:
 ```
 
 Reads need no generation: `orch_snapshot`, `orch_models`, `orch_run {run_id}`,
-`orch_diff {run_id, offset}`. Every change needs `state["generation"]` as the
+`orch_diff {run_id, offset}`, `orch_transcript {run_id, agent_id, offset}`.
+Every change needs `state["generation"]` as the
 last argument (the `start` action, which starts the coordinator, takes none):
 
 - `orch_start`: `request_key` (`"<generation>.<32 random hex>"`), `goal` (up to
@@ -303,6 +318,8 @@ last argument (the `start` action, which starts the coordinator, takes none):
 - `orch_approve {run_id, plan_revision}`: read the whole plan first.
 - `orch_answer {run_id, request_id, answer: once|run|deny, message}`: deny what
   you would not do yourself.
+- `orch_retry_agent {run_id, agent_id}`, for a failed builder, if the run's
+  limits still allow it.
 - `orch_stop {run_id}`, for a run you started.
 
 The exact fields are in `src/oc_box/factory_orch_protocol.py` and what the
