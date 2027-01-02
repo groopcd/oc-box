@@ -35,6 +35,7 @@ if __package__:
         factory_sandbox,
         factory_setup,
     )
+    from .factory_text import LINE_ROOM, fitting, fitting_end, line_size
 else:
     import factory_agent
     import factory_engine_stages
@@ -42,6 +43,7 @@ else:
     import factory_relay
     import factory_sandbox
     import factory_setup
+    from factory_text import LINE_ROOM, fitting, fitting_end, line_size
 
 
 LINE_LIMIT = 1024 * 1024
@@ -61,7 +63,7 @@ _NOTE_BYTES = 500
 _COMMAND_BYTES, _COMMAND_PARTS = 32 * 1024, 64
 _NOTE_TARGETS = ("coordinator", "all", "t1", "t2", "t3", "t4", "t5", "t6")
 _NOTE_KINDS = ("finding", "interface", "blocker", "question")
-_REPLY_LIMIT = 200 * 1024  # an agent's final reply, within one protocol line
+_REPLY_LIMIT = 200 * 1024  # of an agent's final reply; less if escapes fill a line
 _API_LIMIT = 16 * 1024 * 1024
 _MODELS = 3000
 _ROOT = ".local/state/oc-box-factory/runs"
@@ -1155,6 +1157,8 @@ class Engine:
             self.project, "ls-tree", "--name-only", "-z", args["base"], "--"
         ).split("\0")
         files = [n for n in names if _CHECKOUT_FILES.fullmatch(n)][:2000]
+        if line_size(files) > LINE_ROOM // 2:  # the rules seek short names
+            files = fitting(sorted(files, key=line_size), LINE_ROOM // 2)
         return {"files": files, "links": self._links(args["base"])}
 
     def _committed_instructions(self, commit):
@@ -1180,7 +1184,7 @@ class Engine:
             [path, read("cat-file", "blob", info.split()[2])] for info, _, path in found
         ]
         short = all(len(p) + len(t) <= _LINK_CHARS for p, t in links)
-        return links if short else None
+        return links if short and line_size(links) <= LINE_ROOM // 2 else None
 
     def op_setup(self, args):
         """What builders get of the workspace's setup, for the plan to list.
@@ -1677,7 +1681,7 @@ class Engine:
                 "idle",
                 sent=sent,
                 outcome=str(page[0].get("outcome")),
-                reply="\n".join(reply)[-_REPLY_LIMIT:],
+                reply=fitting_end("\n".join(reply)[-_REPLY_LIMIT:]),
                 spent=member.ended[1],
             )
 
@@ -1747,12 +1751,18 @@ class Engine:
             latest = member.latest
         if entries or latest != member.latest:
             member.latest = latest
-            self._tell(member, "update", latest=latest, entries=entries[-50:])
+            rest = entries[-50:]
+            while True:  # in as many events as their lines need
+                batch = fitting(rest) or rest[:1]
+                self._tell(member, "update", latest=latest, entries=batch)
+                rest = rest[len(batch) :]
+                if not rest:
+                    break
 
     def op_changes(self, args):
         member = self._member(args["agent"])
         changes = member.agent.changes()
-        return {"changes": changes[:200], "total": len(changes)}
+        return {"changes": fitting(changes[:200]), "total": len(changes)}
 
     def _quiet(self, member):
         member.stopping.set()
@@ -1777,7 +1787,7 @@ class Engine:
             commits = result.commits
         agent.cleanup(keep_result=True)
         return {
-            "changes": changes[:200],
+            "changes": fitting(changes[:200]),
             "total": len(changes),
             "commits": commits,
             "spend": agent.spend()["agent"],

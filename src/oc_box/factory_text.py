@@ -3,9 +3,16 @@
 Invisible, default-ignorable and right-to-left characters can disguise or reorder
 a command, path or diff. The engine, the coordinator and the screens show such
 text through ``visible``, so what is read is what is there.
+
+The engine also measures here how much of a protocol line such text takes.
 """
 
+import json
 import unicodedata
+
+# What a value may take of a protocol line, which holds 1 MiB and escapes all but
+# ASCII: "é" is six bytes there. The rest of the line is for what goes with it.
+LINE_ROOM = 900 * 1024
 
 # Unicode's Default_Ignorable_Code_Point, which Python does not expose, and the
 # printable characters that draw nothing.
@@ -75,3 +82,24 @@ def visible(text, *, prose=False, raw=False):
         else _escape(char)
         for char in text
     )
+
+
+def line_size(value):
+    """The bytes ``value`` takes in a protocol line."""
+    return len(json.dumps(value, separators=(",", ":")))
+
+
+def fitting(items, room=LINE_ROOM):
+    """As many of the first ``items`` as take at most ``room`` of a line."""
+    for count, item in enumerate(items):
+        room -= line_size(item) + 1
+        if room < 0:
+            return items[:count]
+    return items
+
+
+def fitting_end(text, room=LINE_ROOM):
+    """The end of ``text`` that takes at most ``room`` of a line."""
+    while (size := line_size(text)) > room:
+        text = text[len(text) - len(text) * room // size :]
+    return text
