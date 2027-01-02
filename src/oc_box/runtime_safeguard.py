@@ -1038,43 +1038,46 @@ class Admission:
                     ),
                 )
                 self._unchanged(box)
-                if self.require_current_start_token:
-                    if not workspace_control.mark_uncertain_if_current(
-                        self.path, self.stop_token
-                    ):
-                        self._unchanged(box)
-                        raise box.BoxError("The guarded start token changed.")
-                else:
-                    workspace_control.mark_uncertain(self.path)
-                with history_recovery.fresh_budget(15):
-                    box.podman(
-                        *prefix,
-                        "start",
-                        self.record.container,
-                        capture=True,
-                        private=True,
-                        timeout=15,
-                        **engine_options,
-                    )
-                # One engine read more than the checks before the start, so a
-                # speed that passed those within 20 seconds also fits here.
-                with history_recovery.fresh_budget(30):
-                    info = box.inspect_owned(
-                        {**data, "container": self.record.container},
-                        **({"local_only": True} if local else {}),
-                        **engine_options,
-                    )
-                    self.require_live(box, data, running=True)
-                    if (
-                        entrypoint_migration.RETIRE in data
-                        and not entrypoint_migration.running_replacement(info)
-                    ):
-                        raise box.BoxError(
-                            "Could not verify the staged replacement running; the original is retained."
+                # A start cut off here would leave the fence set, and a guarded
+                # workspace cannot be started while it is.
+                with workspace_control.finish_despite_interrupt():
+                    if self.require_current_start_token:
+                        if not workspace_control.mark_uncertain_if_current(
+                            self.path, self.stop_token
+                        ):
+                            self._unchanged(box)
+                            raise box.BoxError("The guarded start token changed.")
+                    else:
+                        workspace_control.mark_uncertain(self.path)
+                    with history_recovery.fresh_budget(15):
+                        box.podman(
+                            *prefix,
+                            "start",
+                            self.record.container,
+                            capture=True,
+                            private=True,
+                            timeout=15,
+                            **engine_options,
                         )
-                    if verify_transition is not None:
-                        verify_transition()
-                workspace_control.finish_transition(self.path)
+                    # One engine read more than the checks before the start, so a
+                    # speed that passed those within 20 seconds also fits here.
+                    with history_recovery.fresh_budget(30):
+                        info = box.inspect_owned(
+                            {**data, "container": self.record.container},
+                            **({"local_only": True} if local else {}),
+                            **engine_options,
+                        )
+                        self.require_live(box, data, running=True)
+                        if (
+                            entrypoint_migration.RETIRE in data
+                            and not entrypoint_migration.running_replacement(info)
+                        ):
+                            raise box.BoxError(
+                                "Could not verify the staged replacement running; the original is retained."
+                            )
+                        if verify_transition is not None:
+                            verify_transition()
+                    workspace_control.finish_transition(self.path)
                 self._unchanged(box)
             # A restored base image may not have Python before bootstrap.
             # This passive check uses no forwarded credentials or native CLI.

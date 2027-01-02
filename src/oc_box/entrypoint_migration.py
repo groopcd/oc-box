@@ -959,7 +959,8 @@ class Conversion:
         if present:
             # Use only the independently verified parked original's full ID.
             # Never remove the private volume, and never force-stop an object.
-            self._run("container", "rm", state["intent"]["source"])
+            with workspace_control.finish_despite_interrupt():
+                self._run("container", "rm", state["intent"]["source"])
         _, present = self._verify_retirement(candidate_id, after_start=after_start)
         _require(not present)
         self._unchanged()
@@ -1032,7 +1033,11 @@ def stop_staged(box, data, *, env=None, guarded_candidate=None):
             info = inspected()
             if _stopped(info, stopped):
                 return
-            _require(running_replacement(info))
+            # A start that was cut off holds a process without running.
+            _require(
+                running_replacement(info)
+                or info["State"].get("Status") == "initialized"
+            )
             box.podman(
                 "--remote=false",
                 "stop",
