@@ -128,6 +128,10 @@ class ApplyError(Exception):
 
 
 # ---- the approved result ------------------------------------------------------
+def _fs_path(parts):
+    return "/".join(map(factory_result.fs_name, parts))
+
+
 def unsafe_path(path):
     """A path that must never be written, or that could mislead a reader."""
     try:
@@ -139,8 +143,9 @@ def unsafe_path(path):
     return len(parts) > _DEPTH_LIMIT or any(
         part in ("", ".", "..")
         or len(part.encode("utf-8")) > _NAME_BYTES
-        # Also the spellings other filesystems read as ".git".
-        or part.casefold().partition(":")[0].rstrip(". ") in (".git", "git~1")
+        # Also the spellings other filesystems read as "..", or as ".git".
+        or factory_result.folded_name(part) in ("", ".", "..")
+        or factory_result.fs_name(part) in (".git", "git~1")
         or any(unicodedata.category(c) in ("Cc", "Cf", "Cs", "Zl", "Zp") for c in part)
         for part in parts
     )
@@ -171,7 +176,8 @@ def blocked_reason(path, old_mode, new_mode, data):
     """Why apply would refuse this change whatever the checkout holds."""
     if unsafe_path(path):
         return "unsafe"
-    if "160000" in (old_mode, new_mode) or path.split("/")[-1] == ".gitmodules":
+    name = factory_result.fs_name(path.split("/")[-1])
+    if "160000" in (old_mode, new_mode) or name == ".gitmodules":
         return "submodule"
     if new_mode == "120000" and _link_target(path, data) is None:
         return "symlink"
@@ -517,25 +523,31 @@ def _repository_layout(names):
 
 def _inside_repository_layouts(root_fd, entries, gone):
     """New or changed paths below a folder that would look like a repository."""
-    added = {}
+    added, spelled = {}, {}
     new = [path for path, (_, mode, _) in entries.items() if mode]
     for path in new:
         parts = path.split("/")
         for index in range(1, len(parts)):
-            folder = "/".join(parts[:index])
-            added.setdefault(folder, set()).add(parts[index].casefold())
+            folder = _fs_path(parts[:index])
+            added.setdefault(folder, set()).add(factory_result.fs_name(parts[index]))
+            spelled.setdefault(folder, set()).add("/".join(parts[:index]))
     found = set()
     for folder, names in added.items():
-        with contextlib.suppress(OSError):
-            with _parent(root_fd, folder + "/_") as (descriptor, _):
-                names |= {
-                    name.casefold()
-                    for name in os.listdir(descriptor)
-                    if f"{folder}/{name}" not in gone
-                }
+        for actual in spelled[folder]:
+            with contextlib.suppress(OSError):
+                with _parent(root_fd, actual + "/_") as (descriptor, _):
+                    names |= {
+                        factory_result.fs_name(name)
+                        for name in os.listdir(descriptor)
+                        if f"{actual}/{name}" not in gone
+                    }
         if _repository_layout(names):
             found.add(folder)
-    return sorted(path for path in new if found.intersection(_parents(path)))
+    return sorted(
+        path
+        for path in new
+        if found.intersection(_fs_path(parent.split("/")) for parent in _parents(path))
+    )
 
 
 def _attribute_names(descriptor):
@@ -702,6 +714,12 @@ def _plan(project, root_fd, git_fd, forbidden, base, entries, filemode):
             remove.append(folder)
 
     make, writes, groups = set(), {}, {}
+    # The links this apply makes, however a folding filesystem may spell them.
+    links = {
+        _fs_path(name.split("/"))
+        for name, (_, mode, _) in entries.items()
+        if mode == "120000"
+    }
     for path, (old, mode, data) in sorted(entries.items()):
         if not mode:
             continue
@@ -719,7 +737,7 @@ def _plan(project, root_fd, git_fd, forbidden, base, entries, filemode):
         if info is not None and stat.S_ISDIR(info.st_mode) and path not in remove:
             problems.append(("untracked", path))
         if mode == "120000" and not _link_stays(
-            root_fd, path, data, entries, gone, forbidden
+            root_fd, path, data, links, gone, forbidden
         ):
             problems.append(("symlink", path))
         if path in crlf and b"\0" not in data and b"\r" not in data:
@@ -742,12 +760,12 @@ def _plan(project, root_fd, git_fd, forbidden, base, entries, filemode):
     return _Plan(existing, writes, crlf & entries.keys(), groups, make, remove)
 
 
-def _link_stays(root_fd, path, data, entries, gone, forbidden):
+def _link_stays(root_fd, path, data, links, gone, forbidden):
     """A new link must not pass through another link, which could leave the tree."""
     parts, above = _link_target(path, data)
     for end in range(above + 1, len(parts) + 1):
         step = "/".join(parts[:end])
-        if step in entries and entries[step][1] == "120000":
+        if _fs_path(parts[:end]) in links:
             return False
         if step in gone:
             continue
@@ -1525,6 +1543,7 @@ done({"head": commit, "changed": changed})
 # and hunks as they are, so that nothing has to hold them all.
 _DERIVE_SCRIPT = (
     _PRELUDE
+    + f"IGNORED = {factory_result.IGNORED_CHARACTERS!r}\n"
     + r"""
 base = args[0]
 shown, most_diff = map(int, args[1:3])
@@ -1548,16 +1567,26 @@ for side in (0, 1):
         over("content")
 
 # A folder Git would treat as a repository runs the commands in its config.
+# Names are compared as a filesystem that folds case may read them.
+import unicodedata
+
+
+def fs_name(part):
+    text = unicodedata.normalize("NFD", part.partition(":")[0])
+    text = re.sub(IGNORED, "", text).casefold()
+    return unicodedata.normalize("NFD", text).rstrip(". ")
+
+
 listed = {}
 for path in git("ls-tree", "-r", "-z", "--name-only", head).split(b"\0"):
-    parts = name(path).split("/")
+    parts = [fs_name(part) for part in name(path).split("/")]
     for index in range(1, len(parts)):
-        folder = "/".join(parts[:index])
-        listed.setdefault(folder, set()).add(parts[index].casefold())
+        listed.setdefault("/".join(parts[:index]), set()).add(parts[index])
 layouts = {folder for folder, names in listed.items()
            if "head" in names and ("commondir" in names or {"objects", "refs"} <= names)}
 bare = [e[0] for e in entries if e[2] != "000000" and any(
-    e[0].startswith(folder + "/") for folder in layouts)]
+    "/".join(map(fs_name, e[0].split("/"))).startswith(folder + "/")
+    for folder in layouts)]
 
 # New files the ignore rules will hide from "git status" after applying.
 git("reset", "-q", "--hard", head)
@@ -1998,7 +2027,7 @@ _FLAG_LIMIT = 100
 
 def _runs_by_itself(path, category):
     """Plugins, hooks and the settings that start them."""
-    parts = path.lower().split("/")
+    parts = factory_result.fs_path(path).split("/")
     if category == "git-hook":
         return True
     return category == "opencode" and (
@@ -2403,6 +2432,7 @@ def _describe(engine, args):
     protect = args.get("protect", [])
     if not (isinstance(protect, list) and all(isinstance(g, str) for g in protect)):
         raise StageError("engine")
+    globs = {*protect, *map(factory_result.folded_name, protect)}
     project = os.path.realpath(engine.project)
     excludes, hooks, excludes_file = _local_rules(project)
     files, flags, blocked, sections, size = [], set(), [], [], 0
@@ -2433,15 +2463,26 @@ def _describe(engine, args):
                 {"path": shown, "status": status, "added": added, "removed": removed}
             )
             found = set(factory_result.categories((new or old)[0], path))
-            if any(fnmatch.fnmatchcase(path, glob) for glob in protect):
+            folded = factory_result.fs_path(path)
+            plain = _fs_path(path.split("/"))
+            spellings = {path, factory_result.folded_name(path), folded, plain}
+            if any(
+                fnmatch.fnmatchcase(spelled, glob)
+                for spelled in spellings
+                for glob in globs
+            ):
                 found.add("required-check")
-            if path.split("/")[-1] == ".gitignore":
+            if plain.split("/")[-1] == ".gitignore":
                 found.add("ignore-rules")  # can hide new files from status
             if hidden:
                 found.add("not-shown")
             if path in ignored:
                 found.add("ignored")
-            if hooks and (path == hooks or path.startswith(hooks + "/")):
+            run_from = hooks and factory_result.fs_path(hooks)
+            if run_from and any(
+                name == run_from or name.startswith(run_from + "/")
+                for name in (folded, plain)
+            ):
                 found.add("git-hook")  # the checkout runs hooks from there
             flags.update((shown, category) for category in found)
             reason = blocked_reason(

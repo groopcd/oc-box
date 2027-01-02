@@ -1279,6 +1279,40 @@ class VerifyTests(SeamFixture):
         self.assertEqual(stages.run_apply(ctx), ("ready", "checkout", None))
         self.assert_checkout_untouched()
 
+    def test_a_repository_layout_spelled_in_different_cases_fails_the_run(self):
+        ctx = self.context(
+            {
+                "vendor/HEAD": "ref: refs/heads/main\n",
+                "Vendor/config": "[core]\n",
+                "VENDOR/obj\ufe0fects/keep": "",
+                "vendoR/refs/keep": "",
+            }
+        )
+        self.assertEqual(self.run_stages(ctx)[:2], ("failed", "artifact"))
+        self.assert_checkout_untouched()
+
+    def test_equivalent_spellings_keep_their_warnings(self):
+        ctx = self.context(
+            {".GitIgnore": "x\n", "Make\ufe0ffile": "all:\n", "x/.gitignore:s": "y\n"},
+        )
+        self.assertEqual(self.run_stages(ctx).state, "ready")
+        flags = {(item["path"], item["category"]) for item in ctx.result["flags"]}
+        self.assertIn(("x/.gitignore:s", "ignore-rules"), flags)
+        self.assertIn(".GitIgnore:ignore-rules", {f"{p}:{c}" for p, c in flags})
+        self.assertIn("build", {c for _, c in flags})
+
+    def test_a_repository_layout_spelled_with_trailing_dots_fails_the_run(self):
+        ctx = self.context(
+            {
+                "vendor/HEAD.": "ref: refs/heads/main\n",
+                "vendor./config": "[core]\n",
+                "vendor/objects /keep": "",
+                "vendor/refs./keep": "",
+            }
+        )
+        self.assertEqual(self.run_stages(ctx)[:2], ("failed", "artifact"))
+        self.assert_checkout_untouched()
+
     def test_checks_see_the_bytes_apply_writes(self):
         ctx = self.context(
             {".gitattributes": "app.py ident\n", "app.py": 'v = "$Id$"\n'},
