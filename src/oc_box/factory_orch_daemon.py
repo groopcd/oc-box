@@ -169,12 +169,14 @@ def _inside_refusal(path, data, *, discard):
         f"'oc-box purge --workspace {ident}'"
     )
     try:
-        for other, row in _workspaces_inside(path, project):
-            if reason := purge_refusal(other, row, discard=discard):
-                return (
-                    f"{reason}\nThat workspace's project is inside {project}, which "
-                    "--all deletes."
-                )
+        reasons = [
+            f"{reason}\nThat workspace's project is inside {project}, which --all "
+            "deletes."
+            for other, row in _workspaces_inside(path, project)
+            if (reason := purge_refusal(other, row, discard=discard))
+        ]
+        if reasons:
+            return "\n".join(reasons)
         staging, unread = _unfinished_inside(project)
     except _UNREAD:
         staging, unread = None, path.parent.parent
@@ -263,14 +265,14 @@ def _coordinator_held_off(path, ident):
 
 
 @contextlib.contextmanager
-def held_for_purge(path, data, *, discard, everything=False):
+def held_for_purge(path, data, *, discard, everything=False, also=""):
     """Yield why ``purge`` may not remove the workspace yet, or None.
 
     With None, no coordinator of what is deleted serves, or can start to, until
     the caller is done, so nothing changes what was looked at.
     """
     look = functools.partial(
-        purge_refusal, path, data, discard=discard, everything=everything
+        purge_refusal, path, data, discard=discard, everything=everything, also=also
     )
     with contextlib.ExitStack() as held:
         reason = look()
@@ -302,21 +304,24 @@ def held_for_purge(path, data, *, discard, everything=False):
         yield reason
 
 
-def purge_refusal(path, data, *, discard, everything=False):
+def purge_refusal(path, data, *, discard, everything=False, also=""):
     """Why ``purge`` may not remove the workspace yet, or None.
 
     ``path`` is the workspace registration. Only files are read: nothing is
     started, unlocked or changed. ``discard`` gives up results that wait to be
     applied. It covers neither an unfinished apply nor what cannot be read.
-    ``everything`` is ``--all``, which deletes the project folder too.
+    ``everything`` is ``--all``, which deletes the project folder too. ``also``
+    is the other options the user gave, for the command a refusal prints.
     """
-    reason = _own_refusal(path, data, discard=discard)
-    if reason is None and everything:
-        reason = _inside_refusal(path, data, discard=discard)
+    reason = _own_refusal(path, data, discard=discard, also=also)
+    if everything:
+        # All of it at once: what the user then discards has been named.
+        inside = _inside_refusal(path, data, discard=discard)
+        reason = "\n".join(filter(None, (reason, inside))) or None
     return reason
 
 
-def _own_refusal(path, data, *, discard):
+def _own_refusal(path, data, *, discard, also):
     """``purge_refusal`` for the workspace and its checkout."""
     if __package__:
         from . import factory_checkout, factory_orch
@@ -354,6 +359,11 @@ def _own_refusal(path, data, *, discard):
         f"Git folder and move {folder} aside (which forgets this workspace's "
         "Factory runs), then purge again."
     )
+    listed = "".join(
+        f"\n  {run}  {'checks failed, kept' if failed else 'waiting to be applied'}"
+        for run, failed in (runs[1] if runs else ())
+    )
+    also_waiting = f"\nThese results also wait, not applied:{listed}" if listed else ""
 
     if runs and runs[0]:
         return (
@@ -361,6 +371,7 @@ def _own_refusal(path, data, *, discard):
             f"run {', '.join(runs[0])}). {kept} First {open_it}, then run "
             f"'oc-box factory recover {runs[0][0]} --workspace {ident}'. If recovery "
             f"{by_hand}"
+            f"{also_waiting}"
         )
     if runs is None:
         return (
@@ -378,6 +389,7 @@ def _own_refusal(path, data, *, discard):
             f"{kept} A newer oc-box may have written it, so update first. If it is "
             "damaged, check the project with 'git status', move that folder aside, "
             "then purge again."
+            f"{also_waiting}"
         )
     if record is not None and record["state"] != "committed":
         return (
@@ -385,6 +397,7 @@ def _own_refusal(path, data, *, discard):
             f"record of it is {own}. {kept} Factory offers recovery once a run "
             f"meets it: {open_it}, take a run as far as apply, then run 'oc-box "
             f"factory recover RUN_ID --workspace {ident}'. If that {by_hand}"
+            f"{also_waiting}"
         )
     if journal:
         return (
@@ -395,24 +408,22 @@ def _own_refusal(path, data, *, discard):
             f"cannot run, your original files are in {journal}/old, as "
             f"{journal}/journal lists them: put your files right yourself, move "
             f"{journal} out of the Git folder, then purge again."
+            f"{also_waiting}"
         )
     if not looked:
         return (
             f"Nothing was deleted: purge cannot tell whether an apply to {project} "
             f"finished, because it cannot read the project's Git folder. {kept} "
             "Make .git there readable, then purge again."
+            f"{also_waiting}"
         )
     if runs[1] and not discard:
-        listed = "".join(
-            f"\n  {run}  {'checks failed, kept' if failed else 'waiting to be applied'}"
-            for run, failed in runs[1]
-        )
         return (
             "Nothing was deleted: these Factory results are not applied, and purge "
             f"would delete them:{listed}\nTo keep them, {open_it} and run "
             f"'oc-box factory show RUN_ID --workspace {ident}', which says how to "
             "apply or discard each. To purge anyway and lose them, add "
-            f"--discard-factory-results to 'oc-box purge --workspace {ident}'."
+            f"--discard-factory-results to 'oc-box purge --workspace {ident}{also}'."
         )
     return None
 

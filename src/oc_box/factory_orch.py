@@ -2134,6 +2134,8 @@ class Orchestrator:
             run.rounds -= 1
             run.fixes -= kind == "fix"
             raise FactoryError("storage")
+        # The pass before this one is over: its engine ending must not end this.
+        self._close_link(run, keep=True)
         thread = threading.Thread(target=self._round, args=(run, body), daemon=True)
         thread.start()
         self._drivers.append(thread)
@@ -5797,7 +5799,9 @@ def _recoverable(run):
 
 
 def _removable(run):
-    return protocol.removable({"state": run.state, "recoverable": _recoverable(run)})
+    # A round that was just stopped still closes its engine.
+    listed = {"state": run.state, "recoverable": _recoverable(run)}
+    return not run.driving and protocol.removable(listed)
 
 
 def _shown_result(result):

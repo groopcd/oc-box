@@ -1327,6 +1327,15 @@ class WorkspaceTests(unittest.TestCase):
         ):
             return box._uncopied_conversations(self.path, self.data)
 
+    def test_the_command_for_uncovered_conversations_keeps_the_factory_choice(self):
+        self.record(ready=True)
+        with self.assertRaisesRegex(
+            box.BoxError, "--discard-unsynced --discard-factory-results"
+        ):
+            self.purge_with_container(
+                None, left=["ses_left"], discard_factory_results=True
+            )
+
     def test_uncovered_conversations_are_main_ones_with_something_in_them(self):
         for major in (1, 2):
             with self.subTest(major=major):

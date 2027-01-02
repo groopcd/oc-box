@@ -8732,6 +8732,11 @@ def _factory_purge_options(args):
     return {
         "discard": getattr(args, "discard_factory_results", False),
         "everything": getattr(args, "all", False),
+        "also": "".join(
+            f" --{name.replace('_', '-')}"
+            for name in ("all", "delete_sessions", "discard_unsynced")
+            if getattr(args, name, False)
+        ),
     }
 
 
@@ -8811,6 +8816,11 @@ def purge(path, data, args, *, before_effects=None, held=None):
     discard_hint = (
         "To remove the workspace anyway, losing whatever is not on the host: "
         f"oc-box purge --workspace {data['id']} --discard-unsynced"
+        + (
+            " --discard-factory-results"
+            if getattr(args, "discard_factory_results", False)
+            else ""
+        )
     )
     # Shown with every refusal of a plain purge that the option would get past.
     hint = "" if args.all or args.delete_sessions or standalone else f" {discard_hint}"

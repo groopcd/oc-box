@@ -4229,6 +4229,16 @@ class RemovingRunsTests(OrchestratorCase):
         self.start_coordinator()
         self.until(lambda: self.asked() == [True, True])
 
+    def test_a_run_whose_round_is_still_closing_is_not_removed_yet(self):
+        applied = self.apply_run(self.ready(), "applied")
+        run = self.orchestrator.runs[applied]
+        run.driving = True
+        self.refused("not-removable", "orch_delete", run_id=applied)
+        self.assertEqual(self.call("orch_clear", run_ids=[applied])["removed"], 0)
+        run.driving = False
+        self.call("orch_delete", run_id=applied)
+        self.assertNotIn(applied, self.orchestrator.runs)
+
     def test_only_a_finished_run_can_be_removed(self):
         ready = self.ready()
         doubtful = self.apply_run(self.ready(), "uncertain", "uncertain")
@@ -5737,6 +5747,31 @@ class FixRoundTests(FixRoundCase):
                 return made
 
             with patch.object(factory_orch.Orchestrator, "_engine", started):
+                self.fix(run_id)
+                self.until(lambda: not run.driving)
+            release.set()
+            first.join(10)
+        self.assertEqual(self.viewed(run_id)["round"]["outcome"], "adopted")
+
+    def test_the_earlier_engine_ending_before_a_round_begins_does_not_fail_it(self):
+        phases = factory_orch.Orchestrator._phases
+        round_ = factory_orch.Orchestrator._round
+        release, self.engines.hold = threading.Event(), set()
+
+        def held(orchestrator, run):
+            phases(orchestrator, run)
+            release.wait(10)
+
+        with patch.object(factory_orch.Orchestrator, "_phases", held):
+            run_id = self.done(findings=True)
+            run = self.orchestrator.runs[run_id]
+            first, earlier = self.orchestrator._drivers[-1], run.link
+
+            def began(orchestrator, run, body):
+                earlier.on_exit(earlier)  # as the round's thread starts
+                round_(orchestrator, run, body)
+
+            with patch.object(factory_orch.Orchestrator, "_round", began):
                 self.fix(run_id)
                 self.until(lambda: not run.driving)
             release.set()
