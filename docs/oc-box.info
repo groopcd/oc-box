@@ -2163,9 +2163,9 @@ and verified recovery provenance; it never adds ‘--all’ or
 ‘--delete-sessions’.  Exit owning clients first.  Purge can briefly
 start the container for final history synchronization; no forced stop or
 lock bypass is offered.  A purge refused before anything was removed is
-reported as refused, with nothing deleted; run ‘oc-box purge --workspace
-ID’ in a host terminal to see the reason and the remedy.  A failure once
-removal was requested, or an interrupt, is reported as unverified:
+reported as refused, with nothing deleted, and the command's reason is
+printed in the terminal before you return to the dashboard.  A failure
+once removal was requested, or an interrupt, is reported as unverified:
 inspect the workspace before retrying.
 
 Backup creation, inspection and restore run **inside the dashboard**,
@@ -7318,20 +7318,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6797
 Node: Commands12777
-Node: Options218264
-Node: Lifecycle and persistence321130
-Node: Distribution images323613
-Node: Sessions and recovery329269
-Node: Devices and host permissions336897
-Node: Resource reports339254
-Node: Configuration and environment341594
-Node: Files360701
-Node: Exit status371611
-Node: Examples373019
-Node: Troubleshooting375187
-Node: Installation and manuals388685
-Node: Authors and license399269
-Node: See also399876
+Node: Options218261
+Node: Lifecycle and persistence321127
+Node: Distribution images323610
+Node: Sessions and recovery329266
+Node: Devices and host permissions336894
+Node: Resource reports339251
+Node: Configuration and environment341591
+Node: Files360698
+Node: Exit status371608
+Node: Examples373016
+Node: Troubleshooting375184
+Node: Installation and manuals388682
+Node: Authors and license399266
+Node: See also399873
 
 End Tag Table
 

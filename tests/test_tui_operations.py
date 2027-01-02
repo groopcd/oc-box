@@ -1148,10 +1148,15 @@ class OperationTests(unittest.TestCase):
         self.assertEqual(notice.title, "Workspace purge refused")
         self.assertIn("Nothing was deleted", notice.message)
         self.assertIn("oc-box purge --workspace ID", notice.message)
-        self.assertIn("--discard-unsynced", notice.message)
+        self.assertIn("reason was printed in the terminal", notice.message)
         self.assertNotIn(self.ident, notice.message)
-        self.assertNotIn(str(self.project), terminal)
-        self.assertNotIn("PRIVATE", terminal)
+        self.assertNotIn("cannot copy", notice.message)
+        reason = "oc-box: Purge cannot copy this workspace's conversations"
+        self.assertEqual(terminal.count(reason), 1)
+        self.assertIn(f"--workspace {self.ident} --discard-unsynced", terminal)
+        self.assertLess(
+            terminal.index(reason), terminal.index("Workspace purge refused")
+        )
         self.assertTrue(self.record.exists())
         self.assertTrue((self.project / box.MARKER).exists())
 
@@ -1163,11 +1168,14 @@ class OperationTests(unittest.TestCase):
 
     def test_purge_refusals_after_history_sync_started_are_refusals(self):
         running = {"State": {"Running": True}}
-        for name, sync, uncopied in (
-            ("sync failed", box.BoxError("PRIVATE_SYNC_ERROR"), None),
-            ("unexpected", RuntimeError("PRIVATE_SYNC_ERROR"), None),
-            ("not covered", None, ["ses_PRIVATE"]),
-            ("unchecked", None, box.BoxError("PRIVATE_CHECK_ERROR")),
+        reported = box.BoxError("SYNC_REASON")
+        reported.history_outcome_reported = True
+        for name, sync, uncopied, printed, shown in (
+            ("sync failed", box.BoxError("SYNC_REASON"), [], 1, True),
+            ("already reported", reported, [], 0, True),
+            ("unexpected", RuntimeError("SYNC_REASON"), [], 0, False),
+            ("not covered", None, ["ses_example"], 1, True),
+            ("unchecked", None, box.BoxError("CHECK_REASON"), 1, True),
         ):
             options = (
                 {"side_effect": uncopied}
@@ -1177,15 +1185,24 @@ class OperationTests(unittest.TestCase):
             with (
                 self.subTest(name),
                 patch.object(box, "inspect_owned", return_value=running),
-                patch.object(box, "sync_sessions", side_effect=sync),
+                # Beneath the real sync_sessions, which may report on its own.
+                patch.object(box, "_sync_sessions", side_effect=sync),
                 patch.object(box, "_uncopied_conversations", **options),
                 patch.object(box, "stop_container"),
                 patch.object(box, "remove_resources") as remove,
             ):
-                code, notice, _ = self.purge_in_child()
+                code, notice, terminal = self.purge_in_child()
                 self.assertEqual(code, 1)
                 self.assertEqual(notice.title, "Workspace purge refused")
-                self.assertNotIn("PRIVATE", notice.message)
+                self.assertEqual(
+                    "reason was printed in the terminal" in notice.message, shown
+                )
+                reason = {
+                    "not covered": "sync does not cover them: ses_example",
+                    "unchecked": "oc-box: CHECK_REASON Nothing was deleted.",
+                }.get(name, "SYNC_REASON")
+                self.assertEqual(terminal.count(reason), printed)
+                self.assertNotIn(reason, notice.message)
                 remove.assert_not_called()
 
     def test_purge_failure_once_removal_started_stays_unverified(self):
