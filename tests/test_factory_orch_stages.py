@@ -1386,6 +1386,19 @@ class VerifyTests(SeamFixture):
         self.assertEqual(self.run_stages(ctx)[:2], ("failed", "artifact"))
         self.assert_checkout_untouched()
 
+    def test_a_repository_layout_spelled_with_composed_letters_fails_the_run(self):
+        one, other = "\u1fb3\u0301", "\u03b1\u03b9\u0301"
+        ctx = self.context(
+            {
+                f"{one}/HEAD": "ref: refs/heads/main\n",
+                f"{one}/config": "[core]\n",
+                f"{other}/objects/keep": "",
+                f"{other}/refs/keep": "",
+            }
+        )
+        self.assertEqual(self.run_stages(ctx)[:2], ("failed", "artifact"))
+        self.assert_checkout_untouched()
+
     def test_checks_see_the_bytes_apply_writes(self):
         ctx = self.context(
             {".gitattributes": "app.py ident\n", "app.py": 'v = "$Id$"\n'},

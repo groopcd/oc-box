@@ -428,9 +428,11 @@ import unicodedata
 
 
 def fs_name(part):
-    text = unicodedata.normalize("NFD", part.partition(":")[0])
-    text = re.sub(IGNORED, "", text).casefold()
-    return unicodedata.normalize("NFD", text).rstrip(". ")
+    text = part.partition(":")[0]
+    if text.isascii():
+        return text.lower().rstrip(". ")
+    text = "".join(unicodedata.normalize("NFD", c).casefold() for c in text)
+    return unicodedata.normalize("NFD", re.sub(IGNORED, "", text)).rstrip(". ")
 
 
 listed = {}

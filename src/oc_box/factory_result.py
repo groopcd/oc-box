@@ -370,8 +370,12 @@ IGNORED_CHARACTERS = (
 
 def folded_name(name):
     """A name, or a path, as a filesystem that folds case may read it."""
-    text = re.sub(IGNORED_CHARACTERS, "", unicodedata.normalize("NFD", name))
-    return unicodedata.normalize("NFD", text.casefold())
+    if name.isascii():
+        return name.lower()
+    # One character at a time, as Linux does: decomposing a whole name first
+    # would reorder the marks around a mark that folds to a letter.
+    text = "".join(unicodedata.normalize("NFD", c).casefold() for c in name)
+    return unicodedata.normalize("NFD", re.sub(IGNORED_CHARACTERS, "", text))
 
 
 def fs_path(path):

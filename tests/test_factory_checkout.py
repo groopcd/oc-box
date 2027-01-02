@@ -1235,6 +1235,18 @@ class HardeningTests(CheckoutFixture):
         for name in ("...", "notes ", ":odd", "a./b"):
             self.assertFalse(stages.unsafe_path(name), ascii(name))
 
+    def test_names_are_folded_one_character_at_a_time_as_linux_does(self):
+        # Folding a whole name would leave the accent on the other letter.
+        one, other = "\u1fb3\u0301", "\u03b1\u03b9\u0301"
+        self.assertEqual(factory_result.fs_name(one), factory_result.fs_name(other))
+        spelled = (
+            (f"{one}/HEAD", b"ref: refs/heads/main\n"),
+            (f"{one}/config", b"[core]\n"),
+            (f"{other}/objects/k", b""),
+            (f"{other}/refs/k", b""),
+        )
+        self.assert_refused("bare", self.payload(*spelled))
+
     def test_a_link_may_name_a_file_that_differs_from_it_in_case_only(self):
         payload = self.payload(("Keep.txt", b"keep.txt", "120000"))
         self.assertEqual(self.apply(payload)["state"], "applied")
