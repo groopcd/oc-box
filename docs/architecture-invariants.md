@@ -527,6 +527,13 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   Guarded stop clears `initialized`; guarded start still requires a stopped
   container. A guarded workspace gets no by-hand removal advice. Removal in
   `guarded_purge.py` and `guarded_discard.py` is not held yet.
+- **An interrupted package installation must repair itself:** Ctrl+C during
+  `install_baseline` kills the package manager inside the container. Every
+  `dependencies.baseline_install` command therefore first repairs what that
+  leaves (dpkg's half-done transaction, zypper's stale PID lock, pacman's lock
+  and half-written database entries), does nothing for it on a clean system,
+  and never removes a lock while that manager runs. Fedora and Alpine are
+  untested. Plain purge of a container that is not `ready` names `sync`.
 - **Plain purge never discards unsynced conversations on its own:** whenever no
   final sync can run or it fails, keep everything unless `--discard-unsynced`
   was given; an interrupt is never treated as a failed sync. A successful sync

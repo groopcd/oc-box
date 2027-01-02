@@ -867,6 +867,15 @@ never prints ‘podman rm --force’ for it.  The removal steps of guarded
 ‘purge’ and ‘purge --discard-guarded’ are not yet protected: do not
 interrupt them.
 
+Package installation inside a new or recreated container can be
+interrupted with Ctrl-C. The next start or ‘sync’ repairs what that
+leaves in the package manager and finishes installing, so ‘reset’ is not
+needed.  This covers Ubuntu, Debian, openSUSE and Arch; interrupted
+installations on Fedora and Alpine have not been tested.  On Arch, a
+kill while core libraries are being upgraded can leave the container
+unable to run any command, which only ‘reset’ fixes.  Until the
+installation has finished, plain ‘purge’ refuses and says to run ‘sync’.
+
 For V2, this command records stop intent before waiting for a private
 transition lock (up to 45 seconds).  On a very slow machine, a start
 that ‘sync --persisted’, recovery or guarded startup is still making can
@@ -7356,20 +7365,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6797
 Node: Commands12777
-Node: Options220417
-Node: Lifecycle and persistence323543
-Node: Distribution images326026
-Node: Sessions and recovery331682
-Node: Devices and host permissions339310
-Node: Resource reports341667
-Node: Configuration and environment344007
-Node: Files363114
-Node: Exit status374024
-Node: Examples375432
-Node: Troubleshooting377600
-Node: Installation and manuals391098
-Node: Authors and license401682
-Node: See also402289
+Node: Options220986
+Node: Lifecycle and persistence324112
+Node: Distribution images326595
+Node: Sessions and recovery332251
+Node: Devices and host permissions339879
+Node: Resource reports342236
+Node: Configuration and environment344576
+Node: Files363683
+Node: Exit status374593
+Node: Examples376001
+Node: Troubleshooting378169
+Node: Installation and manuals391667
+Node: Authors and license402251
+Node: See also402858
 
 End Tag Table
 

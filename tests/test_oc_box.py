@@ -1094,6 +1094,17 @@ class WorkspaceTests(unittest.TestCase):
                 self.output = output.getvalue() + errors.getvalue()
         return self.output
 
+    def test_purge_says_how_to_finish_an_interrupted_container_setup(self):
+        # Ctrl+C during the package installation leaves no OpenCode to ask.
+        self.record(ready=False)
+        with self.assertRaisesRegex(
+            box.BoxError,
+            "setup did not finish.*oc-box sync --workspace.*--discard-unsynced",
+        ):
+            self.purge_with_container(box.BoxError("podman failed (exit 1)"))
+        self.synced.assert_not_called()
+        self.remove.assert_not_called()
+
     def test_purge_keeps_a_moved_project_even_with_its_container_present(self):
         self.record(ready=True)
         self.project.rename(self.root / "moved")
