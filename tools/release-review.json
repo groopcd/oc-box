@@ -1,8 +1,8 @@
 {
-  "commit": "1cee156aca93b03aad9c9f94b94f3270f5ab687c",
+  "commit": "5dc39e1ad18af0b634b86f3540497f93e59cc33a",
   "covered": {
-    "src": "8761583c847ab9230cc95114c3d27449c43718b5",
-    "docs": "8038a635a80fecca09faf757731f7b0fd958592e",
+    "src": "c4e699591544d9fb8618806328c525e8eabe200a",
+    "docs": "2455e977db3e29398c43a1044abcd063ffe7c87d",
     ".opencode/skills": "f4ee71fe5a8992ff12a3eba30e01de096c1344a1",
     "README.md": "cfe1bbd6c1a8b1a8db51ef53ece3151257e758e0",
     "CONTRIBUTING.md": "336bf6298bbc343a570793159d48e1f1ab7cc648",
