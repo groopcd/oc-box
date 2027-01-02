@@ -1396,6 +1396,11 @@ class HalfStartedContainerTests(unittest.TestCase):
 
     data = {"id": "a" * 32, "container": "oc-box-" + "a" * 32}
 
+    def setUp(self):
+        # A test run started in the background inherits an ignored SIGINT.
+        previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, previous)
+
     def podman_calls(self, action, *args, **kwargs):
         calls = []
 
