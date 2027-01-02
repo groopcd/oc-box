@@ -496,6 +496,17 @@ def section(path, old, new, hunks, note=""):
     return header + summary, None, None, True
 
 
+def _readable(data):
+    """Whether a diff can show this content."""
+    if data is None or len(data) > FILE_SHOWN or b"\0" in data:
+        return False
+    try:
+        data.decode("utf-8")
+    except UnicodeError:
+        return False
+    return True
+
+
 def _lines(data):
     parts = data.split(b"\n")
     last = parts.pop()
@@ -584,16 +595,21 @@ def describe(writeset, before, *, reported=(), bare=(), protect=()):
         note = ""
         if shown in ignored:
             note = "(ignored here: git status will not show this file)\n"
-        change, spent, alone = None, 0, False
-        if known:
-            change, spent = hunks(content or b"", data, min(left, _DIFF_CELLS))
-        if change is None and mode and (not known or content not in (None, data)):
-            # The workspace may leave the old content out of its export, or it
-            # cannot be shown: what would be written is shown whole then.
+        change, spent = None, 0
+        # The workspace may leave the old content out of its export, or it cannot
+        # be shown: what would be written is shown whole then.
+        alone = (
+            bool(old and mode)
+            and content != data
+            and not _readable(content)
+            and _readable(data)
+        )
+        if alone:
+            why = "binary or large" if known else "not sent"
+            note += f"(old content {why}: the whole new content follows)\n"
             change, spent = hunks(b"", data, min(left, _DIFF_CELLS))
-            if alone := change is not None:
-                why = "binary or large" if known else "not sent"
-                note += f"(old content {why}: the whole new content follows)\n"
+        elif known:
+            change, spent = hunks(content or b"", data, min(left, _DIFF_CELLS))
         left -= spent
         text, added, removed, hidden = section(path, old_side, new_side, change, note)
         size += len(text.encode("utf-8", "replace"))

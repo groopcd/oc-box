@@ -347,12 +347,16 @@ class DescribeTests(unittest.TestCase):
         self.assertIn("old content not sent", shown["diff"])
         self.assertIn({"path": "auth.py", "category": "not-shown"}, shown["flags"])
 
-    def test_a_large_old_file_does_not_hide_what_replaces_it(self):
-        old = b"x\n" * writesets.FILE_SHOWN
-        shown = self.describe([("big.txt", b"run me\n")], {"big.txt": old})
-        self.assertIn("+run me", shown["diff"])
-        self.assertIn("old content binary or large", shown["diff"])
-        self.assertIn({"path": "big.txt", "category": "not-shown"}, shown["flags"])
+    def test_an_old_file_that_cannot_be_shown_does_not_hide_what_replaces_it(self):
+        large = b"x\n" * writesets.FILE_SHOWN
+        for old in (large, b"a\0b\n", b"caf\xe9\n"):
+            with self.subTest(old=old[:6]):
+                shown = self.describe([("f.txt", b"run me\n")], {"f.txt": old})
+                self.assertIn("+run me", shown["diff"])
+                self.assertIn("old content binary or large", shown["diff"])
+                self.assertIn(
+                    {"path": "f.txt", "category": "not-shown"}, shown["flags"]
+                )
 
     def test_flags_the_workspace_reports_cannot_push_out_real_ones(self):
         entries = [
