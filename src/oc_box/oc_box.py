@@ -1607,7 +1607,7 @@ def _finish_despite_interrupt(limit=60):
     that arrived meanwhile is delivered afterwards, or after ``limit`` seconds
     if the step is still running.
     """
-    received, previous, timers = {}, {}, {}
+    received, previous, timers, ending = {}, {}, {}, False
 
     def hold(number, frame):
         since = received.setdefault(number, time.monotonic())
@@ -1618,7 +1618,7 @@ def _finish_despite_interrupt(limit=60):
             else:
                 signal.signal(number, previous[number])
                 signal.raise_signal(number)
-        elif number not in timers:
+        elif number not in timers and not ending:
             first = not timers
             timers[number] = timer = threading.Timer(
                 limit, signal.pthread_kill, (threading.get_ident(), number)
@@ -1646,6 +1646,7 @@ def _finish_despite_interrupt(limit=60):
         yield
     finally:
         _UNINTERRUPTIBLE.reset(token)
+        ending = True  # a signal from here on is only recorded
         for timer in timers.values():
             timer.cancel()
         for number, handler in previous.items():
@@ -8899,7 +8900,10 @@ def purge(path, data, args, *, before_effects=None):
             sync_source = inspect_owned(data)
             if sync_source is None:
                 blocked = _why_sync_cannot_rebuild(data, project)
-    elif uninitialized_slot and not (args.delete_sessions or args.all):
+    elif uninitialized_slot and not (
+        # An unfinished restore cannot be started; its backup holds the history.
+        data.get("restore_incomplete") or args.delete_sessions or args.all
+    ):
         # The record alone cannot show that OpenCode never ran here.
         if not _home_without_opencode_data(data):
             blocked = (
