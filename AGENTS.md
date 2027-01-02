@@ -41,7 +41,6 @@ Every agent working in this repository must always follow these rules:
   needed:** Once execution begins within the established scope and repository
   guardrails, agents have broad liberty to drive work through to completion
   without unnecessary back-and-forth. Proactively leverage as many subagents,
-  Factory runs (see [Factory from inside the workspace](#factory-from-inside-the-workspace)),
   parallel tasks, project/built-in skills, specialized tools, and authorized
   disposable VMs as the work requires; no repeated user request is needed. Do
   not artificially restrict tooling, skip relevant skills, or serialize
@@ -247,8 +246,10 @@ For what Factory does and its limits, load the `oc-box-guide` skill and read
 - **Use it** for a second opinion from another model family, or for independent
   work that needs no real host. Prefer subagents when the work needs a VM,
   Podman or a terminal: Factory agents have no KVM, devices or `/dev/tty`.
-- **Runs cost money.** Start one only when the user asked for or allowed it.
-  Leave other people's runs alone.
+- **Runs cost money.** Start one only when the user asked for or allowed it,
+  and approve its plan and answer its requests only within what they allowed.
+  Leave other people's runs alone, and never discard or delete a run: removing
+  runs is the user's choice.
 - **A run starts from the project checkout's committed `HEAD`**, always: the
   socket cannot choose a base. The agents get that commit, its history and tags,
   not other branches or uncommitted changes. To run on another commit, `HEAD`
@@ -302,7 +303,7 @@ last argument (the `start` action, which starts the coordinator, takes none):
 - `orch_approve {run_id, plan_revision}`: read the whole plan first.
 - `orch_answer {run_id, request_id, answer: once|run|deny, message}`: deny what
   you would not do yourself.
-- `orch_stop {run_id}`, `orch_discard {run_id}`.
+- `orch_stop {run_id}`, for a run you started.
 
 The exact fields are in `src/oc_box/factory_orch_protocol.py` and what the
 socket accepts in `src/oc_box/factory_ui_gateway.py`; check them when a request
