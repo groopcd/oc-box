@@ -222,7 +222,7 @@ class PurgeTests(CheckoutFixture):
         self.gone(on_stop=lambda _data: self.cannot_serve(self.path))
         self.stop.assert_called_once()
 
-    def stuck_coordinator(self, path=None):
+    def stuck_coordinator(self, path=None, argv=("factory", "serve")):
         """A process of its own that holds the coordinator's lock and hangs."""
         code = (
             "import signal, sys, time\n"
@@ -236,7 +236,7 @@ class PurgeTests(CheckoutFixture):
             "    time.sleep(600)\n"
         )
         process = subprocess.Popen(
-            [sys.executable, "-B", "-c", code, str(path or self.path)],
+            [sys.executable, "-B", "-c", code, str(path or self.path), *argv],
             stdout=subprocess.PIPE,
             text=True,
         )
@@ -268,11 +268,23 @@ class PurgeTests(CheckoutFixture):
                 process = self.stuck_coordinator()
                 message = self.refused()
                 self.assertIn(why, message)
-                self.assertIn(f"'kill -9 {process.pid}'", message)
+                self.assertNotIn("kill", message)
+                self.assertNotIn(str(process.pid), message)
+                self.assertIn(f"oc-box stop --workspace {self.ident}", message)
+                self.assertIn("restarting this computer", message)
                 self.end(process)
                 message = self.refused()
                 self.assertIn(why, message)
                 self.assertNotIn("kill", message)
+
+    def test_another_purge_holding_the_lock_is_never_named_to_end(self):
+        self.save(run_facts(KEPT, "building"))
+        process = self.stuck_coordinator(argv=("purge",))
+        message = self.refused()
+        self.assertNotIn("kill", message)
+        self.assertNotIn(str(process.pid), message)
+        self.assertNotIn("restart", message)
+        self.assertIn("Wait for it to finish", message)
 
     # ---- what --all deletes besides this workspace --------------------------------
     def repository(self, folder):
@@ -298,8 +310,10 @@ class PurgeTests(CheckoutFixture):
 
     def test_all_names_a_stuck_coordinator_inside_beside_another_reason(self):
         path, _ = self.nested(run_facts(READY, "ready"))
-        process = self.stuck_coordinator(path)
-        self.assertIn(f"'kill -9 {process.pid}'", self.refused(all=True))
+        self.stuck_coordinator(path)
+        message = self.refused(all=True)
+        self.assertNotIn("kill", message)
+        self.assertIn("restarting this computer", message)
 
     def test_all_keeps_the_results_of_a_workspace_inside_the_project(self):
         path, data = self.nested(run_facts(READY, "ready"))
