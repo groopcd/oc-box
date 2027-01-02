@@ -298,9 +298,16 @@ def held_for_purge(path, data, *, discard, everything=False):
                     break
             else:
                 reason = look()  # it may have written just before it ended
-        # A stuck coordinator also stops what the refusal asks the user to run.
-        elif advice := _stuck_advice(path.parent / "factory" / "lock"):
-            reason = f"{reason}\n{advice}"
+        else:
+            # A stuck coordinator also stops what the refusal asks the user to run.
+            registrations = [path]
+            if everything:
+                with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+                    inside = _workspaces_inside(path, data["project"])
+                    registrations += [found for found, _ in inside]
+            for registration in registrations:
+                if advice := _stuck_advice(registration.parent / "factory" / "lock"):
+                    reason = f"{reason}\n{advice}"
         yield reason
 
 

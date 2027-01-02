@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from oc_box import factory_service
+from oc_box.factory_client import FactoryError
 from oc_box import (
     entrypoint_migration as migration,
     guarded_discard as discard,
@@ -1253,6 +1254,21 @@ class GuardedDiscardTests(unittest.TestCase):
         with patch.object(box, "check_backend"):
             self.assertEqual(box.main([*arguments, "--discard-factory-results"]), 0)
         self.assertTrue(self.engine.removals)
+
+    def test_guarded_disposal_keeps_a_coordinator_off_while_it_removes(self):
+        held = []
+
+        def confirm(*_args):
+            try:
+                with factory_service._state_directory(self.path, self.path.parent.name):
+                    held.append(False)
+            except FactoryError as error:
+                held.append(error.code == "already-serving")
+            return True
+
+        self.confirm.side_effect = confirm
+        self.run_discard()
+        self.assertEqual(held, [True])
 
     def test_guarded_purge_rechecks_studio_custody_after_confirmation(self):
         guard, events, _ = self.plain_purge_fixture()

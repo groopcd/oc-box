@@ -2100,6 +2100,8 @@ def discard(box, ident, *, discard_results=False):
 
             check_scope()
             engine = stack.enter_context(Engine(box))
+            # No coordinator starts or serves until the removal is over.
+            stack.enter_context(_factory_work_held(path, data, discard_results))
 
             def check(*, reviewed=None):
                 check_scope()
