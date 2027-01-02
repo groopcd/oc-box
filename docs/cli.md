@@ -2095,9 +2095,9 @@ and verified recovery provenance; it never adds `--all` or `--delete-sessions`.
 Exit owning clients first. Purge can briefly start the container for final
 history synchronization; no forced stop or lock bypass is offered.
 A purge refused before anything was removed is reported as refused, with nothing
-deleted; run `oc-box purge --workspace ID` in a host terminal to see the reason
-and the remedy. A failure once removal was requested, or an interrupt, is
-reported as unverified: inspect the workspace before retrying.
+deleted, and the command's reason is printed in the terminal before you return to
+the dashboard. A failure once removal was requested, or an interrupt, is reported
+as unverified: inspect the workspace before retrying.
 
 Backup creation, inspection and restore run **inside the dashboard**, using the
 same pinned runtime in a separate private child. Enter the archive path; restore
