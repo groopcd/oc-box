@@ -1,13 +1,13 @@
 {
-  "commit": "cb720ac1f85e3cc284a0a9e2f53a52abdf9822ea",
+  "commit": "1cee156aca93b03aad9c9f94b94f3270f5ab687c",
   "covered": {
-    "src": "8f53da5772f9c55a9771544d8fa16274a83ec15d",
-    "docs": "77b903a97a7cb92b217bd10bda953dcdcd79f8a0",
-    ".opencode/skills": "cc90c095928d6116681294d7606bcd8e4182f0f2",
-    "README.md": "c1f1f09f4e53b613789fa90dca704258beb92429",
-    "CONTRIBUTING.md": "558b639ae19dce3ed4937395ce14cd21cd7c7196",
-    "website/src": "5c98294cfd195fa859211578833d8d382051bc9c",
-    "SECURITY.md": "db45acda19cc83fd5d3d6c01ebc8934af39678f6",
+    "src": "8761583c847ab9230cc95114c3d27449c43718b5",
+    "docs": "8038a635a80fecca09faf757731f7b0fd958592e",
+    ".opencode/skills": "f4ee71fe5a8992ff12a3eba30e01de096c1344a1",
+    "README.md": "cfe1bbd6c1a8b1a8db51ef53ece3151257e758e0",
+    "CONTRIBUTING.md": "336bf6298bbc343a570793159d48e1f1ab7cc648",
+    "website/src": "799e9236629b7b76628eb5d6dc785b089ce5968d",
+    "SECURITY.md": "751cdc82c96fbf23f929ee3acee35e83ee8aa35a",
     "install.py": "e9fde682e2d9d89727b20e9610c676f8be1afbcc",
     "install.sh": "d150fbcc2dc7d421f346b289ccf6afffbddc0da4"
   }
