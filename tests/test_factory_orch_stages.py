@@ -1,3 +1,4 @@
+import base64
 import contextlib
 import errno
 import json
@@ -372,6 +373,16 @@ class SeamFixture(unittest.TestCase):
             self.assertIsNotNone(ctx.verify(summary, export))
         ctx.head = head
         ctx.write()
+
+    def test_an_export_sent_in_slivers_is_not_read_to_its_end(self):
+        asked = []
+
+        def sliver(offset):
+            asked.append(offset)
+            return {"data": base64.b64encode(b"x").decode(), "next": offset + 1}
+
+        with stages.exported(sliver) as export:
+            self.assertEqual((export.read(), asked), (b"", [0]))
 
     def assert_checkout_untouched(self):
         self.assertEqual(git(self.project, "status", "--porcelain"), "")

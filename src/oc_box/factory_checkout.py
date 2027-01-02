@@ -69,6 +69,7 @@ else:
 # Every path shows at least twice in a diff of DIFF_LIMIT, so those of a result
 # take 4 MiB at most. With folders by number that holds its journal, escaped.
 _JOURNAL_LIMIT = 64 * 1024 * 1024
+_CRLF_BYTES = 2 * MAX_CONTENT  # all old content, were every line ending CRLF
 _CHECKED_BYTES = 8 * 1024 * 1024  # of the workspace's journal, parsed on the host
 _PLAIN_LIMIT = 16 * 1024 * 1024  # the largest journal a release from before reads
 _DEPTHS = 64  # more than the parts of any folder above a safe path
@@ -523,7 +524,7 @@ def line_endings(project, writeset, *, filemode=True):
     now: their bytes then differ from what the diff shows. They hold the
     committed content with CRLF, among those the workspace says Git checks out
     so. Without ``filemode``, an executable bit that differs does not matter."""
-    found = set()
+    found, left = set(), _CRLF_BYTES
     algorithm = "sha1" if len(writeset.base) == 40 else "sha256"
     with contextlib.suppress(OSError), _open(project) as root_fd:
         for path in sorted(writeset.crlf):
@@ -531,6 +532,10 @@ def line_endings(project, writeset, *, filemode=True):
             if not old or mode in (None, "120000") or not _converts(data):
                 continue
             with contextlib.suppress(OSError), _parent(root_fd, path) as (folder, name):
+                info = _lstat(folder, name)
+                if info is None or info.st_size > left:
+                    continue  # it cannot be the old content, which is limited
+                left -= info.st_size
                 if not _matches(folder, name, *old, algorithm, filemode) and _matches(
                     folder, name, *old, algorithm, filemode, crlf=True
                 ):

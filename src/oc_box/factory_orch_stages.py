@@ -161,6 +161,9 @@ def _extra(ctx, name, *args):
         method(*args)
 
 
+_LEAST_PART = 64 * 1024  # the engine sends far larger ones
+
+
 @contextlib.contextmanager
 def exported(page):
     """The engine's export, read part by part into a private file, which is left
@@ -174,8 +177,13 @@ def exported(page):
                 part = base64.b64decode(data, validate=True)
             except (TypeError, ValueError):
                 break
+            # A part with more to come is a whole one, or reading it all could
+            # take as many calls as it has bytes.
             if stream.tell() + len(part) > factory_writeset.EXPORT_LIMIT or not (
-                after is None or part and type(after) is int and after > offset
+                after is None
+                or len(part) >= _LEAST_PART
+                and type(after) is int
+                and after > offset
             ):
                 break
             stream.write(part)

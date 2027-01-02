@@ -3775,6 +3775,22 @@ class UnrestoredTests(OrchestratorCase):
         self.until(lambda: self.view(run_id)["state"] != "applying")
         self.assertEqual((self.view(run_id)["state"], replies), ("ready", []))
 
+    def test_pages_of_names_without_names_end_the_reading(self):
+        asked = []
+
+        def empty(link, args):
+            asked.append(args["offset"])
+            paths = ["a" * 5000] if len(asked) > 3 else []
+            return {"paths": paths, "next": args["offset"] + 1}
+
+        self.engines.override["stage-recover"] = lambda link, args: {
+            "code": "incomplete",
+            "unrestored": 1,
+        }
+        self.engines.override["stage-unrestored"] = empty
+        self.recovered(None)
+        self.assertEqual(asked, [0])
+
     def test_a_recovery_that_did_not_finish(self):
         error = factory_checkout.ApplyError("incomplete", self.NAMES)
         run_id = self.recovered(error)

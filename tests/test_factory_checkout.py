@@ -1,5 +1,6 @@
 import base64
 import contextlib
+import dataclasses
 import errno
 import fcntl
 import functools
@@ -1511,6 +1512,26 @@ class HostileWorkspaceTests(CheckoutFixture):
         self.assert_refused("dirty", payload, ["app.py"], crlf=frozenset())
         self.apply(payload, crlf=endings)
         self.assertEqual((self.project / "app.py").read_bytes(), b"value = 2\r\n")
+
+    def test_line_endings_are_not_looked_for_in_files_too_large_to_be_them(self):
+        payload = self.payload(("app.py", b"value = 2\n"), ("keep.txt", b"new\n"))
+        writeset = self.writeset(payload)
+        writeset = dataclasses.replace(writeset, crlf=frozenset(writeset.entries))
+        with (self.project / "app.py").open("wb") as handle:
+            handle.truncate(10_000)  # sparse, and longer than all old content
+        read = []
+        fingerprint = checkout._fingerprint
+
+        def noted(folder, name, *rest, **options):
+            read.append(name)
+            return fingerprint(folder, name, *rest, **options)
+
+        with (
+            unittest.mock.patch.object(checkout, "_CRLF_BYTES", 1000),
+            unittest.mock.patch.object(checkout, "_fingerprint", noted),
+        ):
+            checkout.line_endings(str(self.project), writeset)
+        self.assertEqual(set(read), {"keep.txt"})
 
     def test_a_written_file_changed_before_the_end_fails_the_apply(self):
         payload = self.payload(("app.py", b"value = 2\n"), ("keep.txt", b"new\n"))

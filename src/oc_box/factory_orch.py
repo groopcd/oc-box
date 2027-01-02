@@ -173,6 +173,7 @@ _REMOVALS = 2  # engines removing results or old programs at once
 _STARTS = 1024  # remembered start keys
 _CHANGE_TICKS = 5
 _RECOVER_SECONDS = 2400  # an engine putting the originals back
+_NAMES_CHARACTERS = 64 * 1024 * 1024  # of all paths a recovery named
 _RELOAD_SECONDS = 30  # before a failed reload is tried again, doubling each time
 _RELOAD_LIMIT_SECONDS = 3600
 _RELOAD_ASKED_SECONDS = 5  # the least between tries for someone who is waiting
@@ -4826,15 +4827,19 @@ class _Stages:
     def _engine_names(self):
         """The paths the engine's recovery named, read in pages. The engine is
         the workspace's: what it says is bounded and only ever shown."""
-        names, offset = [], 0
-        while offset is not None and len(names) < protocol.MAX_UNRESTORED:
+        names, offset, room = [], 0, _NAMES_CHARACTERS
+        while offset is not None and len(names) < protocol.MAX_UNRESTORED and room > 0:
             args = {"offset": offset}
             page = self.engine("stage-unrestored", args, timeout=_RECOVER_SECONDS)
             paths, after = page.get("paths"), page.get("next")
-            if not (isinstance(paths, list) and all(isinstance(p, str) for p in paths)):
+            if not isinstance(paths, list) or not all(
+                isinstance(p, str) and len(p) <= protocol.UNRESTORED_BYTES
+                for p in paths
+            ):
                 raise protocol.EngineError("reply")
             names += paths
-            offset = after if type(after) is int and after > offset else None
+            room -= sum(map(len, paths))
+            offset = after if paths and type(after) is int and after > offset else None
         return names
 
     def _name(self, paths, *, shown=False):

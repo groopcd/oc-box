@@ -19,8 +19,8 @@ _TABLE_LIMIT = 64 * 1024 * 1024  # all reftables together
 _TABLES = 1000
 _INDEX_LIMIT = 512 * 1024 * 1024
 # Names share their start there, so a small file could spell out very long ones.
-_NAME_LIMIT = 4096  # no path or ref is longer
-_NAMES_LIMIT = 256 * 1024 * 1024  # all names of one index, or of all reftables
+_NAME_LIMIT = 64 * 1024  # far past any path Git can check out
+_NAMES_LIMIT = 64 * 1024 * 1024  # all names of one index, or of all reftables
 _LINKS = 5  # symbolic refs followed
 _REFTABLE_HEAD = "refs/heads/.invalid"  # what Git leaves in HEAD for reftable
 _REF = re.compile(r"refs(/[^/\x00-\x20~^:?*\[\\\x7f]+)+")

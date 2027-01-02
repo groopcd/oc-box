@@ -506,10 +506,10 @@ class GitStateNameTests(unittest.TestCase):
         body += (entry + b"\0" + name + b"\0") * count
         return self.git_folder({"index": body + bytes(20)})
 
-    def test_a_name_longer_than_a_path_can_be_is_refused(self):
-        self.assertEqual(len(gitstate.index(self.index(4000), 40)), 4000)
+    def test_a_name_no_path_could_be_is_refused(self):
+        self.assertEqual(len(gitstate.index(self.index(60, b"a" * 1000), 40)), 60)
         with self.assertRaises(gitstate.GitStateError):
-            gitstate.index(self.index(5000), 40)
+            gitstate.index(self.index(70, b"a" * 1000), 40)
 
     def test_names_that_add_up_to_too_much_are_refused(self):
         with unittest.mock.patch.object(gitstate, "_NAMES_LIMIT", 100_000):
