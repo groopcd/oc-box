@@ -897,11 +897,15 @@ class _Confirm(_OrchModal):
         payload,
         check,
         keep="Keep",
+        success=None,
+        then=None,
     ):
         super().__init__(scope, generation, run_id)
         self.title_text, self.text, self.label = title, text, label
         self.action_name, self.payload, self.check = action, payload, check
         self.keep = keep
+        self.success = success or f"{label}: requested."
+        self.then = then
 
     def compose(self):
         with Vertical():
@@ -922,7 +926,12 @@ class _Confirm(_OrchModal):
         self.hold(problem)
 
     def submit(self):
-        self.write(self.action_name, self.payload, f"{self.label}: requested.")
+        self.write(self.action_name, self.payload, self.success)
+
+    def finished(self, code):
+        super().finished(code)
+        if code is None and self.then is not None:
+            self.then()
 
 
 class _PlanReview(_OrchModal):
@@ -1902,6 +1911,7 @@ class OrchPanel(Vertical, can_focus=True):
         Binding("V", "verify", "Verify again", show=False),
         Binding("R", "recover", "Recover apply", show=False),
         Binding("D", "discard", "Discard", show=False),
+        Binding("delete", "delete_run", "Delete run", show=False),
         Binding("escape", "back", "Runs", show=False),
     ]
 
@@ -1990,6 +2000,7 @@ class OrchPanel(Vertical, can_focus=True):
                 ("diff", "v", "Diff"),
                 ("output", "o", "Check output"),
                 ("discard", "D", "Discard"),
+                ("delete_run", "Del", "Delete run"),
             ):
                 yield _Action(action, key, label, id=f"orch-do-{action}")
 
@@ -2852,6 +2863,8 @@ class OrchPanel(Vertical, can_focus=True):
                 and not _active(run)
                 and (run["result"] is not None or protocol.keeps_work(run))
             )
+        if action == "delete_run":
+            return writer and protocol.removable(run)
         return False
 
     def check_action(self, action, parameters):
@@ -2878,6 +2891,7 @@ class OrchPanel(Vertical, can_focus=True):
             "verify",
             "recover",
             "discard",
+            "delete_run",
             "back",
         ):
             # False passes the key on, so e.g. r still refreshes elsewhere.
@@ -3327,6 +3341,26 @@ class OrchPanel(Vertical, can_focus=True):
                 and (run["result"] is not None or protocol.keeps_work(run))
                 and not run.get("recoverable")
             ),
+        )
+
+    def action_delete_run(self):
+        if self._writing():
+            return
+        kept = protocol.keeps_work(self._run)
+        self._confirm(
+            title="Delete this run?",
+            text=f"{_line(self._run['title'])}\n\n{protocol.delete_text(self._run)}",
+            label="Delete run",
+            action="orch_delete",
+            payload={"run_id": self._run["id"], "kept": kept},
+            # Never more than was said: work may have been kept meanwhile.
+            check=lambda run: (
+                run is not None
+                and protocol.removable(run)
+                and (kept or not protocol.keeps_work(run))
+            ),
+            success="Removed from the list.",
+            then=self.action_back,
         )
 
     def action_recover(self):

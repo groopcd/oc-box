@@ -432,6 +432,84 @@ class OrchestratorChangeTests(OrchestratorViewCase):
             self.assertTrue(app.screen.query_one("#orch-confirm", Button).disabled)
             self.assertEqual(fake.calls, [])
 
+    async def test_a_finished_run_is_deleted_only_after_confirming(self):
+        async with self.dashboard("failed", size=(60, 20)) as (app, pilot, fake, panel):
+            run_id, second = fake.run_ids[:2]
+            await self.press(app, pilot, "enter")
+            self.assertTrue(panel.has_class("-detail"))
+            self.assertTrue(app.query_one("#orch-do-delete_run").display)
+            await self.press(app, pilot, "delete")
+            said = text(app, ".orch-modal-body Static")
+            self.assertIn("Record and kept changes go for good.", said)
+            self.assertIn("Your checkout is not changed.", said)
+            self.assertIn(protocol.REPORTS_KEPT_TEXT, said)
+            self.assertEqual(app.screen.focused.id, "orch-cancel")
+            await self.click(app, pilot, "#orch-cancel")
+            self.assertEqual(fake.calls, [])
+            await self.press(app, pilot, "delete")
+            await self.click(app, pilot, "#orch-confirm")
+            self.assertEqual(
+                fake.calls, [("orch_delete", {"run_id": run_id, "kept": True})]
+            )
+            self.assertEqual(len(app.screen_stack), 1)
+            self.assertEqual(panel._selected, second)
+            self.assertNotIn(run_id, [row["id"] for row in panel.snapshot["runs"]])
+            self.assertFalse(panel.has_class("-detail"))
+            self.assertIn("Removed from the list.", text(app, "#notice"))
+            await self.press(app, pilot, "delete")  # this one keeps no work
+            said = text(app, ".orch-modal-body Static")
+            self.assertIn("Its record goes for good.", said)
+
+    async def test_only_a_removable_run_can_be_deleted(self):
+        async with self.dashboard("ready") as (app, pilot, fake, panel):
+            run = fake._runs[-1]
+            for state in protocol.RUN_STATES:
+                with self.subTest(state=state):
+                    run.view.update(state=state, result=None, plan=None)
+                    fake._touch(run)
+                    await self.refresh(app, pilot, panel)
+                    offered = state in protocol.REMOVABLE_STATES
+                    button = app.query_one("#orch-do-delete_run")
+                    self.assertEqual(button.display, offered)
+                    if not offered:
+                        await self.press(app, pilot, "delete")
+                        self.assertEqual(len(app.screen_stack), 1)
+        async with self.dashboard("failed", read_only=True) as (app, pilot, fake, _):
+            self.assertFalse(app.query_one("#orch-do-delete_run").display)
+            await self.press(app, pilot, "delete")
+            self.assertEqual((len(app.screen_stack), fake.calls), (1, []))
+
+    async def test_a_run_that_changed_meanwhile_is_not_deleted(self):
+        async with self.dashboard("failed") as (app, pilot, fake, panel):
+            run = fake._runs[-1]
+            await self.press(app, pilot, "delete")
+            run.view.update(state="verifying")  # a round started elsewhere
+            fake._touch(run)
+            await self.refresh(app, pilot, panel)
+            self.assertTrue(app.screen.query_one("#orch-confirm", Button).disabled)
+            self.assertIn("no longer possible", text(app, ".orch-modal-status"))
+        async with self.dashboard("failed") as (app, pilot, fake, panel):
+            await self.press(app, pilot, "delete")
+            fake.fail_next("not-removable")  # changed since the last read
+            await self.click(app, pilot, "#orch-confirm")
+            self.assertIn("can be removed", text(app, ".orch-modal-status"))
+            self.assertEqual(len(fake.run_ids), 3)
+
+    async def test_deleting_never_loses_more_than_was_said(self):
+        async with self.dashboard("failed") as (app, pilot, fake, panel):
+            run = fake._runs[-1]
+            kept = run.view["summary"]
+            run.view["reason"] = "conflicts"
+            fake._touch(run)
+            await self.refresh(app, pilot, panel)
+            await self.press(app, pilot, "delete")
+            self.assertFalse(app.screen.query_one("#orch-confirm", Button).disabled)
+            run.view["reason"] = "checks"
+            fake._touch(run)
+            self.assertEqual(run.view["summary"], kept)
+            await self.refresh(app, pilot, panel)
+            self.assertTrue(app.screen.query_one("#orch-confirm", Button).disabled)
+
     @needs_recovery
     async def test_recovery_is_offered_only_for_recoverable_runs(self):
         async with self.dashboard() as (app, pilot, fake, panel):

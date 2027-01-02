@@ -70,6 +70,7 @@ ERRORS = {
     "bad-comment": "A comment names a file or line that is not in this result's diff, or a finding that is not in its reviews. Read the result again.",
     "no-rounds-left": "This run has had all 6 rounds, so no more can be started.",
     "not-stoppable": "This Factory run or agent cannot be stopped or removed now.",
+    "loss-changed": "The run keeps changes it did not before. Read it again before deleting it.",
     "not-removable": "Only an applied, discarded, failed or stopped run can be removed. Discard a ready run first, and recover an unfinished apply.",
     "orch-outdated": "The running Factory coordinator is from an older release. Run 'oc-box stop' (it interrupts working runs; runs waiting to be applied carry over), open the workspace again and retry. With no run unfinished, 'oc-box factory shutdown' is enough.",
     "orch-restarted": "Factory restarted while you were deciding, so nothing was sent. Check the run and try again.",

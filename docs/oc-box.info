@@ -3068,6 +3068,11 @@ earlier releases left in the workspace home (and under ‘/root’, where
 ‘v2.1.338.dev0’ kept them), where no process can still be using them.
 With no finished run to remove, a running coordinator does that once.
 
+On a screen, delete one such run with **Delete run** in Studio, ‘Del’ in
+the dashboard or ‘X’ in ‘/factory’.  Each asks first and says what goes.
+Studio offers it only on the computer that runs oc-box.  Neither Studio
+nor the dashboard clears all finished runs at once.
+
 A plan or review that cannot be read is asked for once more, saying what
 was wrong, within the same limits.  Asking again never takes an
 objection back: if the first reply asked for changes or listed findings,
@@ -3204,11 +3209,11 @@ Studio with a reduced Factory view:
 | Over SSH you can | Only on the computer that runs oc-box | | -- | -- |
 | Read runs, plans, transcripts, diffs and check output | Start Factory
 or a run | | Approve a plan | Apply or recover | | Allow a command once;
-approve a Python or npm package; deny anything | Discard or remove | |
-Message or stop an agent, drop a failed task | Allow for the whole run;
-approve a system package, local service or website | | Pause, resume or
-stop a run | Retry a failed task, fix, move or verify | | Answer or skip
-a planner's question | Ask for changes to a plan |
+approve a Python or npm package; deny anything | Discard or delete a run
+| | Message or stop an agent, drop a failed task | Allow for the whole
+run; approve a system package, local service or website | | Pause,
+resume or stop a run | Retry a failed task, fix, move or verify | |
+Answer or skip a planner's question | Ask for changes to a plan |
 
 The host checks this for every request, not only the page, and never
 starts Factory for one.  An approved Python or npm package is for the
@@ -9397,20 +9402,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7295
 Node: Commands13472
-Node: Options322065
-Node: Lifecycle and persistence433336
-Node: Distribution images437017
-Node: Sessions and recovery442676
-Node: Devices and host permissions450346
-Node: Resource reports452703
-Node: Configuration and environment455683
-Node: Files476874
-Node: Exit status487872
-Node: Examples489280
-Node: Troubleshooting491448
-Node: Installation and manuals506894
-Node: Authors and license517685
-Node: See also518292
+Node: Options322354
+Node: Lifecycle and persistence433625
+Node: Distribution images437306
+Node: Sessions and recovery442965
+Node: Devices and host permissions450635
+Node: Resource reports452992
+Node: Configuration and environment455972
+Node: Files477163
+Node: Exit status488161
+Node: Examples489569
+Node: Troubleshooting491737
+Node: Installation and manuals507183
+Node: Authors and license517974
+Node: See also518581
 
 End Tag Table
 

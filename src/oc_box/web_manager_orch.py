@@ -7,9 +7,9 @@ unconfirmed, and one that was never sent as refused.
 ``access`` says where the launch may be used from. ``"local"`` may do what Studio
 offers; anything else is treated as ``"remote"`` (``web --ssh``): it follows and
 steers runs, which includes answering a planner's question, while applying,
-recovering, discarding and starting wait for the computer that runs oc-box. This
-is checked here, not only in the page. It limits this view, not what the rest of
-full Studio can do in the workspace.
+recovering, discarding, deleting and starting wait for the computer that runs
+oc-box. This is checked here, not only in the page. It limits this view, not what
+the rest of full Studio can do in the workspace.
 
 Every string in a reply that came from the coordinator is untrusted plain text.
 """
@@ -23,8 +23,8 @@ else:
 
 
 _PAGES = ("orch_models", "orch_diff", "orch_output", "orch_transcript")
-# Studio never shuts the coordinator down, and has no control to remove runs.
-_HOST_ONLY = ("orch_shutdown", "orch_delete", "orch_clear")
+# Studio never shuts the coordinator down, and has no control to clear runs.
+_HOST_ONLY = ("orch_shutdown", "orch_clear")
 _WRITES = tuple(a for a in protocol.WRITE_ACTIONS if a not in _HOST_ONLY)
 _TYPED = ("goal", "message", "text", "comment")
 # The writes of a remote launch. Everything else, and starting the coordinator,
@@ -120,10 +120,18 @@ def _words(run, remote=False):
         option.append(f"Second reviewer: {second}. {protocol.REVIEWER2_TEXT}")
     if run.get("reviewer_web"):
         option.append(protocol.REVIEWER_WEB_TEXT)
+    listed = {"state": run.get("state"), "recoverable": run.get("recoverable")}
     return {
         "reason": reason,
         # Set only for a failed run whose work stays until it is discarded.
         "kept": protocol.kept_text(run) if kept else "",
+        "keeps": bool(kept),
+        # Set only where this launch may delete the run.
+        "delete": (
+            protocol.delete_text(run)
+            if not remote and protocol.removable(listed)
+            else ""
+        ),
         "warnings": [protocol.WARNING_TEXT[name] for name in run["warnings"]] + option,
         "blockers": [protocol.BLOCKER_TEXT[name] for name in apply.get("blockers", ())],
         "network": protocol.NETWORK_WARNING,

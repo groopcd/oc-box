@@ -155,6 +155,7 @@ _FACTORY = b"""\
             <button type="button" class="studio-orch-primary" data-orch-act="verify" hidden>Verify again\xe2\x80\xa6</button>
             <button type="button" class="studio-orch-primary" data-orch-act="recover" hidden>Recover unfinished apply</button>
             <button type="button" class="studio-orch-danger" data-orch-act="discard">Discard results</button>
+            <button type="button" class="studio-orch-danger" data-orch-act="delete" hidden>Delete run</button>
           </div>
         </div>
         <h3 id="studio-orch-run-title" data-orch-run-title tabindex="-1"></h3>

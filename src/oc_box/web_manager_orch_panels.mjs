@@ -129,7 +129,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     "earlier-box", "earlier", "remote", "host", "host-commands",
   ].map(name => [name, find(name)]));
   const ROUNDS = ["fix", "move", "verify"];
-  const actions = Object.fromEntries(["pause", "resume", "stop", ...ROUNDS, "recover", "discard"].map(
+  const actions = Object.fromEntries(["pause", "resume", "stop", ...ROUNDS, "recover", "discard", "delete"].map(
     name => [name, panel.querySelector(`[data-orch-act="${name}"]`)]));
   const goal = ui.goal.elements;
   const roleSelects = [goal.planner_model, goal.builder_model, goal.reviewer_model];
@@ -996,8 +996,14 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     for (const kind of ROUNDS) actions[kind].hidden = remote || !offers(current, kind);
     actions.recover.hidden = remote || current.recoverable !== true;
     actions.discard.hidden = remote || !discards(current);
+    actions.delete.hidden = remote || !words.delete;
     for (const node of Object.values(actions)) node.disabled = !mayWrite();
     actions.recover.disabled ||= !snapshot().owner;  // it writes into the checkout
+    // A deletion is confirmed for what it was said to lose.
+    if (confirm?.action === "orch_delete" && confirm.lost !== words.delete) {
+      confirm = null;
+      say("The run changed. Nothing was removed.");
+    }
     if (confirm?.box === "run" && confirm.opener.hidden) confirm = null;
     // A round's confirmation names the result and the round it was shown for.
     if (ROUNDS.some(kind => confirm?.action === `orch_${kind}`) && (confirm.payload.head !== current.result?.head ||
@@ -1990,6 +1996,11 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     text: view.words.kept ? "Discard the kept changes, check output and reviews? They cannot be brought back." :
       "Discard this run's results? They cannot be brought back.",
     yes: "Discard", no: "Keep them", done: "Discarded.",
+  }));
+  on(actions.delete, "click", () => askConfirm({
+    box: "run", action: "orch_delete", payload: { run_id: selectedRun, kept: view.words.keeps }, opener: actions.delete,
+    lost: view.words.delete, text: `Delete this run? ${view.words.delete}`,
+    yes: "Delete run", no: "Keep it", done: "Removed from the list.",
   }));
   on(actions.recover, "click", () => askConfirm({
     box: "run", action: "orch_recover", payload: { run_id: selectedRun }, opener: actions.recover,
