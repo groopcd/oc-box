@@ -1236,7 +1236,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     object itself and takes each old mode and object from a walk that starts at
     the base commit ID it already holds. File list, flags, blockers and diff are
     derived there; the engine's report may add the `ignored` and `git-hook`
-    flags, never remove one. Never show or apply anything else as the result.
+    flags to changed paths, listed last, never remove one. Where the export
+    leaves out old content, show the new content whole. Never show or apply
+    anything else as the result.
   - A confirmation names the digest of the write set it showed (`write_set`), a
     head being only a name the workspace gave. The coordinator writes the object
     it holds, rechecked under the lock that enters `applying`; it never fetches
@@ -1285,7 +1287,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   - The journal is written to the host's Factory state before the first change
     and recovery follows only that; the copy in the Git folder has a state that
     makes older releases refuse. A journal with no host copy is theirs: recover
-    it with the engine (`stage-recover`), never on the host. Rollback is
+    it with the engine (`stage-recover`), never on the host, and then follow any
+    record the host holds: the engine's word does not settle it. Rollback is
     uninterruptible, never replaces or deletes a later edit, leaves recovery
     incomplete while an original is missing, and reports every path that does
     not hold what it held.

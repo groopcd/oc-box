@@ -96,7 +96,9 @@ record, keeping the new content.
   the top (the host's workspace marker; new).
 - Flags come from the host's own classification. The engine's "ignored" and
   "git-hook" flags, which need Git configuration, are added on top: it can add a
-  warning, never remove one.
+  warning for a changed path, listed after the host's own, never remove one.
+- Where the export leaves out what a file held before, the whole new content is
+  shown and the file is flagged.
 - The diff is rendered on the host with `difflib`. Beyond a size limit, per file
   and for the whole result, a changed stretch is shown as removed and added
   whole, so crafted content cannot stall the coordinator or hide anything. Binary and large files are summed up and
@@ -262,7 +264,8 @@ says when the checkout did not hold it when it finished.
 - Each record has a random ID, also in the copy. If the staging folder holds an
   unfinished journal with another ID (an older release ran an apply after a
   downgrade), the host's record must not be replayed on it: that one is
-  recovered first, in the container.
+  recovered first, in the container. The host then follows its own record, which
+  the container's word does not settle.
 - An interrupted apply keeps the run `uncertain`/blocked and offers recovery, as
   now. `close()` and SIGTERM wait for a running apply.
 
