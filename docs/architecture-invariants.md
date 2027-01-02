@@ -214,6 +214,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   `args._purge_removing`; guarded purge while no removal stage was recorded. A
   new removal step must come after that flag. Every other failure, and every
   interrupt, stays unverified.
+  Only for a marked `BoxError`, the child also prints the CLI's `oc-box:` line on
+  the suspended foreground terminal (bounded, without control text), unless
+  `history_outcome_reported` says it is there already. The notice, result channel
+  and logs never carry that text.
 
 ## Activity journal and logging
 
