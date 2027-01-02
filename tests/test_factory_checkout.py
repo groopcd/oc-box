@@ -1596,6 +1596,15 @@ class HostileWorkspaceTests(CheckoutFixture):
         ):
             checkout.line_endings(str(self.project), writeset)
         self.assertEqual(set(read), {"keep.txt"})
+        # Nor in one that grew after its size was counted.
+        git(self.project, "checkout", "-q", "app.py")
+        root = os.open(self.project, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, root)
+        oid = git(self.project, "rev-parse", "HEAD:app.py")
+        self.assertTrue(checkout._matches(root, "app.py", "100644", oid, "sha1"))
+        self.assertFalse(
+            checkout._matches(root, "app.py", "100644", oid, "sha1", most=3)
+        )
 
     def test_a_written_file_changed_before_the_end_fails_the_apply(self):
         payload = self.payload(("app.py", b"value = 2\n"), ("keep.txt", b"new\n"))

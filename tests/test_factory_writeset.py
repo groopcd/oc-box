@@ -347,6 +347,13 @@ class DescribeTests(unittest.TestCase):
         self.assertIn("old content not sent", shown["diff"])
         self.assertIn({"path": "auth.py", "category": "not-shown"}, shown["flags"])
 
+    def test_a_large_old_file_does_not_hide_what_replaces_it(self):
+        old = b"x\n" * writesets.FILE_SHOWN
+        shown = self.describe([("big.txt", b"run me\n")], {"big.txt": old})
+        self.assertIn("+run me", shown["diff"])
+        self.assertIn("old content binary or large", shown["diff"])
+        self.assertIn({"path": "big.txt", "category": "not-shown"}, shown["flags"])
+
     def test_flags_the_workspace_reports_cannot_push_out_real_ones(self):
         entries = [
             (".github/workflows/ci.yml", b"on: push\n"),
@@ -510,6 +517,11 @@ class GitStateNameTests(unittest.TestCase):
         self.assertEqual(len(gitstate.index(self.index(60, b"a" * 1000), 40)), 60)
         with self.assertRaises(gitstate.GitStateError):
             gitstate.index(self.index(70, b"a" * 1000), 40)
+
+    def test_more_entries_than_a_repository_has_are_refused(self):
+        with unittest.mock.patch.object(gitstate, "_ENTRIES_LIMIT", 100):
+            with self.assertRaises(gitstate.GitStateError):
+                gitstate.index(self.index(101), 40)
 
     def test_names_that_add_up_to_too_much_are_refused(self):
         with unittest.mock.patch.object(gitstate, "_NAMES_LIMIT", 100_000):

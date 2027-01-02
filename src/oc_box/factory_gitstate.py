@@ -21,6 +21,7 @@ _INDEX_LIMIT = 512 * 1024 * 1024
 # Names share their start there, so a small file could spell out very long ones.
 _NAME_LIMIT = 64 * 1024  # far past any path Git can check out
 _NAMES_LIMIT = 64 * 1024 * 1024  # all names of one index, or of all reftables
+_ENTRIES_LIMIT = 2_000_000  # of the index, or refs: each costs far more than its bytes
 _LINKS = 5  # symbolic refs followed
 _REFTABLE_HEAD = "refs/heads/.invalid"  # what Git leaves in HEAD for reftable
 _REF = re.compile(r"refs(/[^/\x00-\x20~^:?*\[\\\x7f]+)+")
@@ -187,6 +188,8 @@ def _table(data, size, refs, spelled):
                 raise GitStateError
             key = name.decode("utf-8", "surrogateescape")
             refs[key] = (value, target) if kind else None
+            if len(refs) > _ENTRIES_LIMIT:
+                raise GitStateError
         start = start + block_size if block_size else end
         if start < end:
             raise GitStateError
@@ -203,7 +206,7 @@ def index(git_fd, length):
     size = length // 2
     try:
         magic, version, count = struct.unpack_from(">4sII", data)
-        if magic != b"DIRC" or version not in (2, 3, 4):
+        if magic != b"DIRC" or version not in (2, 3, 4) or count > _ENTRIES_LIMIT:
             raise GitStateError
         # A split index replaces shared entries with unnamed ones, ahead of the
         # extension that says so. None is kept: a file of zeros is all unnamed.

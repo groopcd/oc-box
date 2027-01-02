@@ -317,18 +317,18 @@ def _identity(info):
     return info.st_dev, info.st_ino
 
 
-def _fingerprint(dir_fd, name, info, algorithm=None, crlf=False):
+def _fingerprint(dir_fd, name, info, algorithm=None, crlf=False, most=2 * MAX_CONTENT):
     """``(mode, digest)`` of a file or link; the Git blob ID given an algorithm.
 
     With ``crlf`` the digest is of the content with LF line endings, and None
-    unless every line ends in CRLF.
+    unless every line ends in CRLF. None also for a file of over ``most`` bytes.
     """
     if stat.S_ISLNK(info.st_mode):
         return _link_digest(os.readlink(name, dir_fd=dir_fd), algorithm)
     if not stat.S_ISREG(info.st_mode):
         return None
     with os.fdopen(os.open(name, _READ, dir_fd=dir_fd), "rb") as handle:
-        return _file_digest(handle, algorithm, crlf)
+        return _file_digest(handle, algorithm, crlf, most)
 
 
 def _link_digest(target, algorithm):
@@ -340,11 +340,11 @@ def _link_digest(target, algorithm):
     return "120000", hasher.hexdigest()
 
 
-def _file_digest(handle, algorithm, crlf):
+def _file_digest(handle, algorithm, crlf, most=2 * MAX_CONTENT):
     hasher = hashlib.new(algorithm or "sha256")
     current = os.fstat(handle.fileno())
     # Git or apply wrote what can match: at most this, with CRLF endings.
-    if not stat.S_ISREG(current.st_mode) or current.st_size > 2 * MAX_CONTENT:
+    if not stat.S_ISREG(current.st_mode) or current.st_size > most:
         return None
     if crlf:
         if not _hash_as_lf(handle, hasher, algorithm, current.st_size):
@@ -411,10 +411,21 @@ def _converts(data):
     return b"\n" in data and b"\0" not in data and b"\r" not in data
 
 
-def _matches(dir_fd, name, mode, expected, algorithm, filemode=True, crlf=False):
+def _matches(
+    dir_fd,
+    name,
+    mode,
+    expected,
+    algorithm,
+    filemode=True,
+    crlf=False,
+    most=2 * MAX_CONTENT,
+):
     info = _lstat(dir_fd, name)
     found = (
-        None if info is None else _fingerprint(dir_fd, name, info, algorithm, crlf=crlf)
+        None
+        if info is None
+        else _fingerprint(dir_fd, name, info, algorithm, crlf=crlf, most=most)
     )
     return (
         found is not None
@@ -547,8 +558,11 @@ def line_endings(project, writeset, *, filemode=True):
                 if info is None or info.st_size > left:
                     continue  # it cannot be the old content, which is limited
                 left -= info.st_size
-                if not _matches(folder, name, *old, algorithm, filemode) and _matches(
-                    folder, name, *old, algorithm, filemode, crlf=True
+                most = info.st_size  # no more is read, should it grow meanwhile
+                if not _matches(
+                    folder, name, *old, algorithm, filemode, most=most
+                ) and _matches(
+                    folder, name, *old, algorithm, filemode, crlf=True, most=most
                 ):
                     found.add(path)
     return frozenset(found)

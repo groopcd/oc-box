@@ -3788,7 +3788,12 @@ class UnrestoredTests(OrchestratorCase):
             "unrestored": 1,
         }
         self.engines.override["stage-unrestored"] = empty
-        self.recovered(None)
+        run_id = self.recovered(None)
+        self.assertEqual(asked, [0])
+        # Nor are pages asked for without end: they share one time limit.
+        with unittest.mock.patch.object(factory_orch, "_NAMES_SECONDS", 0):
+            self.call("orch_recover", run_id=run_id)
+            self.until(lambda: self.view(run_id)["state"] != "applying")
         self.assertEqual(asked, [0])
 
     def test_a_recovery_that_did_not_finish(self):
