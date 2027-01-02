@@ -659,6 +659,12 @@ def keeps_work(run):
     return run.get("state") == "failed" and kept
 
 
+def delete_text(run):
+    """What deleting a removable run loses and leaves, before it is confirmed."""
+    kept = "Record and kept changes go" if keeps_work(run) else "Its record goes"
+    return f"{kept} for good. Your checkout is not changed. {REPORTS_KEPT_TEXT}"
+
+
 def kept_text(run):
     """What can be done with work a failed run keeps."""
     return KEPT_TEXT if run.get("reason") == "checks" else UNVERIFIED_TEXT

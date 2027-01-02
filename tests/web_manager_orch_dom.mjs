@@ -441,4 +441,39 @@ const { words } = data;
   assert.deepEqual(studio.writes, []);
 }
 
+// A finished run is deleted only after its confirmation, and not once it changed.
+{
+  const studio = await mount(data.views.ready);
+  const control = studio.find('[data-orch-act="delete"]');
+  const box = studio.find("[data-orch-run-confirm]");
+  const asked = `Delete this run? ${data.views.failed.words.delete}`;
+  assert.equal(control.hidden, true);  // it waits to be applied
+  studio.state.view = data.views.failed;
+  await studio.read();
+  assert.equal(control.hidden, false);
+  await studio.press(control);
+  assert.ok(box.textContent.includes(asked));
+  await studio.press(studio.button("Keep it", box));
+  assert.equal(box.hidden, true);
+  await studio.press(control);
+  studio.state.view = data.views.ready;
+  await studio.read();
+  assert.equal(box.hidden, true);
+  assert.equal(studio.said(), "The run changed. Nothing was removed.");
+  assert.deepEqual(studio.writes, []);
+  studio.state.view = data.views.failed;
+  await studio.read();
+  await studio.press(control);
+  await studio.press(studio.button("Delete run", box));
+  assert.equal(studio.said(), "Removed from the list.");
+  assert.deepEqual(studio.writes, [["orch_delete", { run_id: data.views.failed.run.id }]]);
+  sent.push(...studio.writes);
+}
+
+// Over SSH there is no such control.
+{
+  const studio = await mount(data.views.remote);
+  assert.equal(studio.find('[data-orch-act="delete"]').hidden, true);
+}
+
 process.stdout.write(JSON.stringify(sent));

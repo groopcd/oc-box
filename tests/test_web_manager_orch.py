@@ -398,10 +398,7 @@ class StudioOrchestratorTests(_StudioCase):
             self.text("orch_stop", workspace="", generation=fake.generation),
             self.text("orch_stop", {"run_id": "F-" + "0" * 16}),  # no generation
             self.text("orch_shutdown", generation=fake.generation),
-            # Runs are removed from the host terminal only.
-            self.text(
-                "orch_delete", {"run_id": "F-" + "0" * 16}, generation=fake.generation
-            ),
+            # Runs are cleared from the host terminal only.
             self.text("orch_clear", {"run_ids": []}, generation=fake.generation),
             self.text("view", generation=fake.generation),
         ):
@@ -504,6 +501,54 @@ class StudioOrchestratorTests(_StudioCase):
         self.assertEqual(reply["status"], "ok")
         self.assertEqual(fake.calls, [("orch_recover", payload)])
 
+    def test_a_finished_run_is_deleted_for_a_local_launch_only(self):
+        fake = self.fake("failed")
+        run_id = self.read(self.text("view"))["snapshot"]["runs"][0]["id"]
+        payload = {"run_id": run_id, "revision": -1}
+        view = self.text("view", payload, generation=fake.generation)
+        delete = self.text(
+            "orch_delete", {"run_id": run_id}, generation=fake.generation
+        )
+        self.assertEqual(
+            self.read(view)["words"]["delete"],
+            "Record and kept changes go for good. Your checkout is not changed. "
+            + protocol.REPORTS_KEPT_TEXT,
+        )
+        for access in ("remote", "", "Local", None):
+            self.access = access
+            with self.subTest(access=access), patch.object(
+                factory_orch_daemon, "ensure", Mock()
+            ) as ensure:
+                self.assertEqual(self.read(view)["words"]["delete"], "")
+                self.assertEqual(self.write(delete)["code"], "host-only")
+                ensure.assert_not_called()
+        self.assertEqual(fake.calls, [])
+        self.access = "local"
+        with patch.object(factory_orch_daemon, "ensure", Mock()):
+            fake.fail_next("not-removable")  # it changed since it was shown
+            reply = self.write(delete)
+            self.assertEqual(
+                (reply["status"], reply["code"]), ("refused", "not-removable")
+            )
+            self.assertEqual(self.write(delete)["status"], "ok")
+            self.assertNotIn(run_id, fake.run_ids)
+            self.assertEqual(self.write(delete)["code"], "not-found")
+
+    def test_only_a_removable_run_is_worded_for_deletion(self):
+        run = self.shown("ready")["run"]
+        for state, recoverable in itertools.product(
+            protocol.RUN_STATES, (False, True)
+        ):
+            with self.subTest(state=state, recoverable=recoverable):
+                words = web_manager_orch._words(
+                    {**run, "state": state, "recoverable": recoverable}
+                )
+                offered = state in protocol.REMOVABLE_STATES and not recoverable
+                self.assertEqual(
+                    words["delete"].startswith("Its record goes for good."), offered
+                )
+                self.assertEqual(bool(words["delete"]), offered)
+
     def test_attached_owner_serves_only_a_verified_local_workspace(self):
         owner = SimpleNamespace(
             _factory_access=None,
@@ -519,6 +564,13 @@ class StudioOrchestratorTests(_StudioCase):
         self.assertEqual(
             write(owner, stop, check=Mock()), {"orch": {"status": "refused"}}
         )
+        # As is a deletion, which --read-only and --send-only may not reach.
+        delete = self.text(
+            "orch_delete", {"run_id": "F-" + "0" * 16}, generation=fake.generation
+        )
+        self.assertEqual(
+            write(owner, delete, check=Mock()), {"orch": {"status": "refused"}}
+        )
         self.assertEqual(fake.calls, [])
         owner._factory_access = "local"
         view = read(owner, self.text("view"), check=Mock())["orch"]
@@ -526,10 +578,10 @@ class StudioOrchestratorTests(_StudioCase):
         owner._factory_access = "remote"
         view = read(owner, self.text("view"), check=Mock())["orch"]
         self.assertEqual((view["status"], view["remote"]), ("ready", True))
-        apply = self.text("orch_apply", generation=fake.generation)
-        self.assertEqual(
-            write(owner, apply, check=Mock())["orch"]["code"], "host-only"
-        )
+        for refused in (self.text("orch_apply", generation=fake.generation), delete):
+            self.assertEqual(
+                write(owner, refused, check=Mock())["orch"]["code"], "host-only"
+            )
         self.assertEqual(fake.calls, [])
 
     def test_a_run_view_asks_for_replies_and_words_the_new_options(self):
@@ -660,6 +712,14 @@ class StudioOrchestratorTests(_StudioCase):
             run["result"]["unused_comments"] = [quotes] * protocol.COMMENTS
             run["result"]["unused_message"] = '"' * protocol.MESSAGE_BYTES
 
+        def failed(run):
+            run.update(
+                state="failed",
+                group=protocol.RUN_GROUPS["failed"],
+                reason="checks",
+                summary=f"Check failed: Unit tests{protocol.KEPT_SUFFIX}",
+            )
+
         planned, result = self.shown("plan"), self.shown("ready")
         views = {
             "plan": self.changed(planned, plan),
@@ -667,6 +727,13 @@ class StudioOrchestratorTests(_StudioCase):
             "ready": self.changed(result, ready),
             "replaced": self.changed(result, replaced),
             "large": self.changed(result, large),
+            "failed": self.changed(result, failed),
+        }
+        # What a launch over SSH is sent about the same run.
+        views["remote"] = {
+            **views["failed"],
+            "remote": True,
+            "words": web_manager_orch._words(views["failed"]["run"], True),
         }
         head = result["run"]["result"]["head"]
         cut = DIFF.index("print(summary)") + 3
@@ -700,7 +767,7 @@ class StudioOrchestratorTests(_StudioCase):
         writes = json.loads(done.stdout)
         self.assertEqual(
             {action for action, _ in writes},
-            {"orch_start", "orch_revise", "orch_answer", "orch_fix"},
+            {"orch_start", "orch_revise", "orch_answer", "orch_fix", "orch_delete"},
         )
         for action, payload in writes:
             if action == "orch_start":

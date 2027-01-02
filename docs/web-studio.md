@@ -172,7 +172,10 @@ lists orchestrator runs, starts one from a goal, shows the plan, agents, open
 questions, notes, changed and flagged files, checks and reviews, and applies the
 changes when you say so. A failed builder or resolver keeps its run waiting:
 select it to **Retry** it, or to **Drop task**, where offered. A run whose checks
-failed keeps its changes until you discard it. Looking at it starts no coordinator or agent. While
+failed keeps its changes until you discard it. **Delete run** removes an applied,
+discarded, failed or stopped run that needs no recovery from the list, once you
+confirm it: its record and any changes it keeps go for good, your checkout is not
+changed and saved run reports stay. Looking at a run starts no coordinator or agent. While
 Factory is stopped it lists the saved runs, and **Start Factory** starts it.
 Buttons that allow, approve or apply unlock once their text has been on screen,
 and wait 0.8 seconds after they appear or change. The view is absent with
@@ -184,7 +187,7 @@ approve a plan, answer or skip a planner's question (an answer becomes part of
 the goal), allow a command once, approve a Python or npm package, deny any
 request, message or stop an agent, and pause, resume or stop a run. System
 packages, local services and websites can only be denied there. Starting,
-applying, recovering, discarding, removing, retries, fix rounds, moves,
+applying, recovering, discarding, deleting a run, retries, fix rounds, moves,
 verifications and plan changes are left to the computer that runs oc-box; for a
 run's apply, recovery, discarding, further agent work and plan changes the page
 shows the command. It fits a phone's screen. See

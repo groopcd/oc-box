@@ -1022,6 +1022,8 @@ A retry is offered only once the last attempt is confirmed stopped and its copy 
 
 @code{delete-run RUN_ID --confirm} removes an applied, discarded, failed or stopped run from the list (a saved run report stays), and @code{clear-finished --confirm} removes all of those at once. A run whose checks failed or whose verification did not finish loses the work it keeps. Without @code{--confirm} they only say what would go. A run that is unfinished, waits to be applied or still needs recovery is never removed: discard a waiting one first. Neither command changes your checkout. @code{clear-finished} also removes the program folders that earlier releases left in the workspace home (and under @code{/root}, where @code{v2.1.338.dev0} kept them), where no process can still be using them. With no finished run to remove, a running coordinator does that once.
 
+On a screen, delete one such run with **Delete run** in Studio, @code{Del} in the dashboard or @code{X} in @code{/factory}. Each asks first and says what goes. Studio offers it only on the computer that runs oc-box. Neither Studio nor the dashboard clears all finished runs at once.
+
 A plan or review that cannot be read is asked for once more, saying what was wrong, within the same limits. Asking again never takes an objection back: if the first reply asked for changes or listed findings, the review requests changes, and a second reply can approve only if the first one already plainly did. A reviewer whose reply still cannot be read, or that fails or reaches a limit, counts as a missing review, which blocks apply; a review is not repeated unless you verify again. Time limits count while an agent works, not while it waits for your answer: 15 minutes for the planner and each reviewer, 45 for a builder, the resolver or the fixer, and 15 for each installation or check command.
 
 @section factory — the @code{/factory} screens
@@ -1065,7 +1067,7 @@ Turn all of them off with @code{oc-box preferences --factory-alerts off}, which 
 
 @code{oc-box web --ssh}, and @code{--ssh-host}, which runs it for you, serve Studio with a reduced Factory view:
 
-| Over SSH you can | Only on the computer that runs oc-box | | --- | --- | | Read runs, plans, transcripts, diffs and check output | Start Factory or a run | | Approve a plan | Apply or recover | | Allow a command once; approve a Python or npm package; deny anything | Discard or remove | | Message or stop an agent, drop a failed task | Allow for the whole run; approve a system package, local service or website | | Pause, resume or stop a run | Retry a failed task, fix, move or verify | | Answer or skip a planner's question | Ask for changes to a plan |
+| Over SSH you can | Only on the computer that runs oc-box | | --- | --- | | Read runs, plans, transcripts, diffs and check output | Start Factory or a run | | Approve a plan | Apply or recover | | Allow a command once; approve a Python or npm package; deny anything | Discard or delete a run | | Message or stop an agent, drop a failed task | Allow for the whole run; approve a system package, local service or website | | Pause, resume or stop a run | Retry a failed task, fix, move or verify | | Answer or skip a planner's question | Ask for changes to a plan |
 
 The host checks this for every request, not only the page, and never starts Factory for one. An approved Python or npm package is for the rest of the run, as everywhere. For a run's apply, recovery, discarding and further agent work, and a change to its plan, the page shows the command to run on the computer.
 
