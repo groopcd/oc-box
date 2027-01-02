@@ -1433,6 +1433,8 @@ the project directory is not there (deleted, moved or on a drive that is not mou
 .IP "\(bu" 2
 the container is missing and the directory now belongs to another workspace: it cannot be recreated;
 .IP "\(bu" 2
+a \fB\-\-runtime\-slots\fR workspace is recorded as never having finished its setup, but its private home volume holds OpenCode data or cannot be checked. To keep the history, run \fBoc\-box start\fR, which finishes the setup and copies it to the host on exit, then remove the workspace with \fBpurge \-\-discard\-guarded\fR, because plain purge does not support that layout;
+.IP "\(bu" 2
 the final sync fails.
 .PP
 Sync covers the project folder and, on 2.x, its git repository. After the final sync, plain purge also looks in the workspace for main conversations sync did not cover: from any other folder, or left in the database of the other OpenCode major after a version change. If it finds some, or cannot look, it deletes nothing and lists them. \fBoc\-box backup\fR keeps all of them. Those from other folders can also be saved as files in \fBoc\-box terminal\fR: with the workspace open, run \fBopencode session export ID > FILE\fR; on 1.x, with the workspace closed, run \fBopencode export ID > FILE\fR\&. Export cannot see the other major's database. Then purge with \fB\-\-discard\-unsynced\fR\&. Empty conversations and subagents' do not count.

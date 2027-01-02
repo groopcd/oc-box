@@ -8557,6 +8557,31 @@ def _may_hold_conversations(path, data):
     return _home_volume_exists(data)
 
 
+def _home_without_opencode_data(data):
+    """True only when the private home volume provably holds no OpenCode data."""
+    if not _home_volume_exists(data):
+        return True
+    found = podman("volume", "inspect", data["home_volume"], capture=True, check=False)
+    try:
+        folder = Path(json.loads(found.stdout)[0]["Mountpoint"])
+        # A mountpoint this computer cannot see proves nothing.
+        if not folder.is_absolute() or not stat.S_ISDIR(folder.lstat().st_mode):
+            return False
+    except (OSError, ValueError, LookupError, TypeError):
+        return False
+    for name in (".local", "share", "opencode"):
+        folder /= name
+        try:
+            # A link resolves differently on the host, so it proves nothing.
+            if not stat.S_ISDIR(folder.lstat().st_mode):
+                return False
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+    return False
+
+
 # Main conversations holding something, read from the workspace's own databases.
 # A change between 1.x and 2.x leaves the other version's database behind; one
 # of its conversations counts only if the current database does not know it.
@@ -8874,6 +8899,16 @@ def purge(path, data, args, *, before_effects=None):
             sync_source = inspect_owned(data)
             if sync_source is None:
                 blocked = _why_sync_cannot_rebuild(data, project)
+    elif uninitialized_slot and not (args.delete_sessions or args.all):
+        # The record alone cannot show that OpenCode never ran here.
+        if not _home_without_opencode_data(data):
+            blocked = (
+                "its setup is recorded as unfinished, but its private home volume "
+                "holds OpenCode data or could not be checked. To keep the history, run "
+                f"'oc-box start --workspace {data['id']}', which finishes the setup and "
+                "copies it to the host on exit; then remove the workspace with "
+                f"'oc-box purge --workspace {data['id']} --discard-guarded'"
+            )
     if blocked and not discard and _may_hold_conversations(path, data):
         raise BoxError(
             "Purge cannot copy this workspace's conversations to the host, so "

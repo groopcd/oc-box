@@ -1442,6 +1442,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   container; `ready: false` includes portable restores with a filled volume.
   Stale, taken-over and deleted projects are removable only with
   `--discard-unsynced` (or `--cleanup`), and purge then says no final sync ran.
+  A slot workspace's `ready: false` is not proof either: skip the sync only when
+  its home volume is absent or visibly holds no OpenCode data. Never start that
+  container from purge; only guarded admission may start it.
 - **`purge_projection.py` transcript entries**: Plain guarded purge authorizes
   deleting the private home, so an entry qualifies only when it is finished and
   everything it refers to is inside it. Add a kind or field only from captured

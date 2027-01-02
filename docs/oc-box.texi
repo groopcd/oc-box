@@ -1521,6 +1521,8 @@ the project directory is not there (deleted, moved or on a drive that is not mou
 @item
 the container is missing and the directory now belongs to another workspace: it cannot be recreated;
 @item
+a @code{--runtime-slots} workspace is recorded as never having finished its setup, but its private home volume holds OpenCode data or cannot be checked. To keep the history, run @code{oc-box start}, which finishes the setup and copies it to the host on exit, then remove the workspace with @code{purge --discard-guarded}, because plain purge does not support that layout;
+@item
 the final sync fails.
 @end itemize
 
