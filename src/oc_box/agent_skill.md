@@ -77,6 +77,8 @@ follow what the refusal prints if that cannot run. It also refuses while
 Factory's coordinator still runs (wait, or `oc-box stop`; restarting the computer
 ends a stuck one). Never suggest killing a process for it. `--all`
 checks the workspaces and repositories inside the project folder in the same way.
+A runtime-guarded workspace whose project folder was deleted and has unapplied
+results cannot be purged yet.
 
 A **standalone** workspace (`oc-box create --standalone`) has no host copy of its
 conversations: `purge` destroys them. Back it up first. `purge` asks the user to

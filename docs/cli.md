@@ -3959,6 +3959,9 @@ Put your files right yourself and move `oc-box-apply` out of the Git folder. If
 which forgets all of the workspace's Factory runs. A run that is still working
 has no result yet and is not listed: it ends with the workspace.
 `purge --cleanup` skips a workspace that any of this applies to, and names why.
+A runtime-guarded workspace whose project folder was deleted and that holds
+results not applied cannot be removed yet: guarded purge needs the original
+folder, and `--discard-factory-results` does not work with `--cleanup`.
 
 For a **standalone** workspace, conversations, configuration, and authentication
 live only in the container's private home volume and are not mirrored to host

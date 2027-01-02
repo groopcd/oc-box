@@ -4395,7 +4395,10 @@ out of the Git folder.  If ‘purge’ still names the run, also move the
 (or the configured state root), which forgets all of the workspace's
 Factory runs.  A run that is still working has no result yet and is not
 listed: it ends with the workspace.  ‘purge --cleanup’ skips a workspace
-that any of this applies to, and names why.
+that any of this applies to, and names why.  A runtime-guarded workspace
+whose project folder was deleted and that holds results not applied
+cannot be removed yet: guarded purge needs the original folder, and
+‘--discard-factory-results’ does not work with ‘--cleanup’.
 
 For a **standalone** workspace, conversations, configuration, and
 authentication live only in the container's private home volume and are
@@ -9440,20 +9443,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7295
 Node: Commands13472
-Node: Options324838
-Node: Lifecycle and persistence436155
-Node: Distribution images439836
-Node: Sessions and recovery445495
-Node: Devices and host permissions453165
-Node: Resource reports455522
-Node: Configuration and environment458502
-Node: Files479693
-Node: Exit status490691
-Node: Examples492099
-Node: Troubleshooting494267
-Node: Installation and manuals509713
-Node: Authors and license520504
-Node: See also521111
+Node: Options325071
+Node: Lifecycle and persistence436388
+Node: Distribution images440069
+Node: Sessions and recovery445728
+Node: Devices and host permissions453398
+Node: Resource reports455755
+Node: Configuration and environment458735
+Node: Files479926
+Node: Exit status490924
+Node: Examples492332
+Node: Troubleshooting494500
+Node: Installation and manuals509946
+Node: Authors and license520737
+Node: See also521344
 
 End Tag Table
 

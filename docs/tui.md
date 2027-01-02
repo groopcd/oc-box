@@ -736,7 +736,8 @@ and attached clients must exit first; no forced shutdown or lock bypass is added
 Plain purge can briefly start the existing container for final history sync, and
 removes nothing if it cannot copy the history or finds conversations that sync
 does not cover. The dashboard does not offer
-[`--discard-unsynced`](cli.md#purge); use the command line for that.
+[`--discard-unsynced` or `--discard-factory-results`](cli.md#purge); use the
+command line for those.
 
 A purge refused before anything was removed shows **Workspace purge refused** and
 says that the workspace was not removed; the final history sync before it may
