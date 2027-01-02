@@ -343,6 +343,9 @@ class Host:
     def recover(self, state):
         return None  # nothing in the host's journal: the fake engines answer
 
+    def unfinished(self, state):
+        return False
+
 
 RUN_APPLY = factory_orch.factory_orch_stages.run_apply  # before any stands in
 
@@ -3754,6 +3757,23 @@ class UnrestoredTests(OrchestratorCase):
                 box, factory_client, self.registration, {"id": WORKSPACE}, args
             )
         return output.getvalue()
+
+    def test_the_workspace_cannot_settle_an_apply_of_the_computers_own(self):
+        # It may finish another apply's leftovers, and say what it likes of them.
+        self.host.unfinished = lambda state: True
+        self.engines.override["stage-recover"] = lambda link, args: {
+            "state": "applied",
+            "head": HEAD,
+        }
+        run_id = self.recovered(None)
+        self.assertEqual(self.view(run_id)["state"], "uncertain")
+        # Then the computer follows its own record, and that is what counts.
+        own = {"state": "restored", "head": HEAD, "kept": [], "saved": []}
+        replies = [None, own]
+        self.host.recover = lambda state: replies.pop(0)
+        self.call("orch_recover", run_id=run_id)
+        self.until(lambda: self.view(run_id)["state"] != "applying")
+        self.assertEqual((self.view(run_id)["state"], replies), ("ready", []))
 
     def test_a_recovery_that_did_not_finish(self):
         error = factory_checkout.ApplyError("incomplete", self.NAMES)

@@ -575,6 +575,10 @@ def describe(writeset, before, *, reported=(), bare=(), protect=()):
         content = before.get(path)
         old_side = old and (old[0], content)
         new_side = mode and (mode, data)
+        if content is None and old and mode:
+            algorithm = "sha1" if len(writeset.base) == 40 else "sha256"
+            if _object_id(algorithm, b"blob", data) == old[1]:
+                content, old_side = data, (old[0], data)  # only the mode changes
         known = old is None or content is not None
         note = ""
         if shown in ignored:
@@ -582,6 +586,11 @@ def describe(writeset, before, *, reported=(), bare=(), protect=()):
         change, spent = None, 0
         if known:
             change, spent = hunks(content or b"", data, min(left, _DIFF_CELLS))
+        elif mode:
+            # The workspace makes the export and may leave the old content out:
+            # what would be written is shown whole then.
+            note += "(old content not sent: the whole new content follows)\n"
+            change, spent = hunks(b"", data, min(left, _DIFF_CELLS))
         left -= spent
         text, added, removed, hidden = section(path, old_side, new_side, change, note)
         size += len(text.encode("utf-8", "replace"))
@@ -599,25 +608,29 @@ def describe(writeset, before, *, reported=(), bare=(), protect=()):
             found.add("required-check")
         if path.split("/")[-1] == ".gitignore":
             found.add("ignore-rules")  # can hide new files from status
-        if hidden:
+        if hidden or not known:
             found.add("not-shown")
         flags.update((shown, category) for category in found)
         reason = blocked_reason(path, old and old[0], mode, data)
         if reason or path in bare:
             blocked.append([shown, reason or "bare"])
-    flags.update(
+    # What only the checkout's settings show comes from the workspace: taken for
+    # changed paths alone, and listed after what was derived here.
+    changed = {visible(path, raw=True)[:200] for path in writeset.entries}
+    told = {
         (item["path"], item["category"])
         for item in reported
-        if item.get("category") in ("ignored", "git-hook")
-    )
+        if item.get("category") in ("ignored", "git-hook") and item["path"] in changed
+    } - flags
+    listed = [*listed_flags(flags), *sorted(told)][:_FLAG_LIMIT]
     return {
         "files": files[:200],
         "files_total": len(files),
         "flags": [
             {"path": path, "category": category}
-            for path, category in listed_flags(flags)
+            for path, category in listed
         ],
-        "flags_total": len(flags),
+        "flags_total": len(flags) + len(told),
         "blocked": blocked[:20],
         "diff": "".join(sections),
     }

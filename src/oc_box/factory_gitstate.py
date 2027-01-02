@@ -18,6 +18,9 @@ _PACKED_LIMIT = 64 * 1024 * 1024
 _TABLE_LIMIT = 64 * 1024 * 1024  # all reftables together
 _TABLES = 1000
 _INDEX_LIMIT = 512 * 1024 * 1024
+# Names share their start there, so a small file could spell out very long ones.
+_NAME_LIMIT = 4096  # no path or ref is longer
+_NAMES_LIMIT = 256 * 1024 * 1024  # all names of one index, or of all reftables
 _LINKS = 5  # symbolic refs followed
 _REFTABLE_HEAD = "refs/heads/.invalid"  # what Git leaves in HEAD for reftable
 _REF = re.compile(r"refs(/[^/\x00-\x20~^:?*\[\\\x7f]+)+")
@@ -137,17 +140,17 @@ def _reftable(git_fd, length):
         re.fullmatch(r"[A-Za-z0-9_-]+\.(ref|log)", n) for n in names
     ):
         raise GitStateError
-    refs, left = {}, _TABLE_LIMIT
+    refs, left, spelled = {}, _TABLE_LIMIT, 0
     for name in names:
         data = read(git_fd, f"reftable/{name}", left)
         if data is None:
             raise GitStateError
         left -= len(data)
-        _table(data, length // 2, refs)
+        spelled = _table(data, length // 2, refs, spelled)
     return {name: record for name, record in refs.items() if record is not None}
 
 
-def _table(data, size, refs):
+def _table(data, size, refs, spelled):
     if data[:4] != b"REFT" or data[4] not in (1, 2):
         raise GitStateError
     header = 24 if data[4] == 1 else 28
@@ -166,6 +169,9 @@ def _table(data, size, refs):
             if shared > len(name) or at + suffix > stop:
                 raise GitStateError
             name = name[:shared] + data[at : at + suffix]
+            spelled += len(name)
+            if len(name) > _NAME_LIMIT or spelled > _NAMES_LIMIT:
+                raise GitStateError
             _, at = _varint(data, at + suffix)  # update index
             value = target = None
             if kind in (1, 2):
@@ -185,7 +191,7 @@ def _table(data, size, refs):
         if start < end:
             raise GitStateError
         at = start
-    return refs
+    return spelled
 
 
 def index(git_fd, length):
@@ -201,7 +207,7 @@ def index(git_fd, length):
             raise GitStateError
         # A split index replaces shared entries with unnamed ones, ahead of the
         # extension that says so. None is kept: a file of zeros is all unnamed.
-        found, at, name, unnamed = {}, 12, b"", False
+        found, at, name, unnamed, spelled = {}, 12, b"", False, 0
         for _ in range(count):
             start = at
             mode = struct.unpack_from(">I", data, at + 24)[0]
@@ -220,6 +226,9 @@ def index(git_fd, length):
                 end = data.index(b"\0", at)
                 name = data[at:end]
                 at = start + ((end - start + 8) & ~7)
+            spelled += len(name)
+            if len(name) > _NAME_LIMIT or spelled > _NAMES_LIMIT:
+                raise GitStateError
             if not name:
                 unnamed = True
                 continue

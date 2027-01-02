@@ -4789,17 +4789,21 @@ class _Stages:
     def restore(self):
         """Recover an unfinished apply: from the host's journal, or, for one the
         workspace ran, by the engine. Keeps the paths it names for the user."""
-        try:
-            found = self._orchestrator._host.recover(self._orchestrator._directory)
-        except factory_checkout.ApplyError as error:
-            self._name(error.paths)
-            raise
+        found = self._recover_own()
         if found is None:
             self._link, _ = self._orchestrator._engine(self.run_id, "tool")
             reply = self.engine("stage-recover", {}, timeout=_RECOVER_SECONDS)
             if reply.get("unrestored"):
                 self._name(self._engine_names(), shown=True)
-            return reply
+            # The workspace's word does not settle an apply of the computer's
+            # own: where it did what only it could, that record is followed now.
+            done = reply.get("state") in ("clean", "restored", "applied")
+            host, state = self._orchestrator._host, self._orchestrator._directory
+            if not (done and host.unfinished(state)):
+                return reply
+            found = self._recover_own()
+            if found is None:
+                raise factory_checkout.ApplyError("incomplete")
         self._name([*found["kept"], *(path for path, _ in found["saved"])])
 
         def shown(path):
@@ -4810,6 +4814,14 @@ class _Stages:
             "kept": [shown(path) for path in found["kept"][:20]],
             "saved": [[shown(path), place] for path, place in found["saved"][:20]],
         }
+
+    def _recover_own(self):
+        """``recover`` from the host's journal, keeping the paths it names."""
+        try:
+            return self._orchestrator._host.recover(self._orchestrator._directory)
+        except factory_checkout.ApplyError as error:
+            self._name(error.paths)
+            raise
 
     def _engine_names(self):
         """The paths the engine's recovery named, read in pages. The engine is

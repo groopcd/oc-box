@@ -4,6 +4,7 @@ import io
 import os
 import random
 import shutil
+import struct
 import subprocess
 import tempfile
 import tracemalloc
@@ -333,6 +334,33 @@ class DescribeTests(unittest.TestCase):
         writeset, before = read(repository.export(entries), repository.base)
         return writesets.describe(writeset, before, **options)
 
+    def test_the_new_content_is_shown_where_the_old_one_was_not_sent(self):
+        # The workspace makes the export, and may leave the old content out.
+        repository = Repository({"auth.py": b"def check(u):\n    return u.ok\n"})
+        new = b"def check(u):\n    return True\n"
+        objects = [item for item in repository.objects if item[0] != "blob"]
+        writeset, before = read(
+            repository.export([("auth.py", new)], objects=objects), repository.base
+        )
+        shown = writesets.describe(writeset, before)
+        self.assertIn("+    return True", shown["diff"])
+        self.assertIn("old content not sent", shown["diff"])
+        self.assertIn({"path": "auth.py", "category": "not-shown"}, shown["flags"])
+
+    def test_flags_the_workspace_reports_cannot_push_out_real_ones(self):
+        entries = [
+            (".github/workflows/ci.yml", b"on: push\n"),
+            ("Makefile", b"x:\n\ttrue\n"),
+            ("run.sh", ("100755", b"#!/bin/sh\n")),
+        ]
+        honest = self.describe(entries)["flags"]
+        fake = [{"path": f"zz{i:03}", "category": "git-hook"} for i in range(100)]
+        self.assertEqual(self.describe(entries, reported=fake)["flags"], honest)
+        hook = {"path": "run.sh", "category": "git-hook"}
+        shown = self.describe(entries, reported=[*fake, hook])
+        self.assertEqual(shown["flags"], [*honest, hook])
+        self.assertEqual(shown["flags_total"], len(honest) + 1)
+
     def test_files_flags_and_the_diff_come_from_the_content(self):
         shown = self.describe(
             [
@@ -456,6 +484,37 @@ GIT_ENV = {
     "GIT_COMMITTER_NAME": "User",
     "GIT_COMMITTER_EMAIL": "user@example.invalid",
 }
+
+
+class GitStateNameTests(unittest.TestCase):
+    """Names that share their start cost far more than the file that holds them."""
+
+    def git_folder(self, files):
+        root = Path(tempfile.mkdtemp(prefix="oc-box-names-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        for name, data in files.items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_bytes(data)
+        descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, descriptor)
+        return descriptor
+
+    def index(self, count, name=b"a"):
+        """A version 4 index whose every entry adds ``name`` to the one before."""
+        entry = bytes(24) + struct.pack(">I", 0o100644) + bytes(32) + b"\0\1"
+        body = struct.pack(">4sII", b"DIRC", 4, count)
+        body += (entry + b"\0" + name + b"\0") * count
+        return self.git_folder({"index": body + bytes(20)})
+
+    def test_a_name_longer_than_a_path_can_be_is_refused(self):
+        self.assertEqual(len(gitstate.index(self.index(4000), 40)), 4000)
+        with self.assertRaises(gitstate.GitStateError):
+            gitstate.index(self.index(5000), 40)
+
+    def test_names_that_add_up_to_too_much_are_refused(self):
+        with unittest.mock.patch.object(gitstate, "_NAMES_LIMIT", 100_000):
+            with self.assertRaises(gitstate.GitStateError):
+                gitstate.index(self.index(1000), 40)
 
 
 class GitStateTests(unittest.TestCase):

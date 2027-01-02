@@ -448,11 +448,15 @@ class WorkspaceHost:
             project, writeset, filemode=not unprotected
         )
 
+    def unfinished(self, state):
+        """Whether an apply of the host's own is unfinished."""
+        record = factory_checkout.Journal(state).read()
+        return record is not None and record["state"] != "committed"
+
     def before_workspace_write(self, state):
         """The mounts the workspace's writer must leave alone; ApplyError while
         an apply of the host's own is unfinished."""
-        record = factory_checkout.Journal(state).read()
-        if record is not None and record["state"] != "committed":
+        if self.unfinished(state):
             raise factory_checkout.ApplyError("interrupted")
         try:
             return sorted(self.mounted())
