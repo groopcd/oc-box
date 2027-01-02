@@ -845,14 +845,16 @@ afterward if a final history export was missed.
 
 Podman can be left unable to use a container whose start or removal was
 cut off.  oc-box therefore lets that one step finish before Ctrl-C or a
-closed terminal takes effect, for up to a minute if Podman hangs.
-Closing the terminal during a start can therefore leave the container
-running; ‘stop’ stops it, and ‘sync’ copies its history first.  Should a
-start be cut off anyway, Podman reports the container as ‘initialized’:
-‘stop’, ‘sync’, ‘purge’, a maintenance terminal and the next start stop
-it and carry on, keeping the container.  A removal cut off anyway leaves
-it ‘removing’; oc-box does not repeat the removal itself but prints the
-‘podman rm --force’ command that finishes it.
+closed terminal takes effect, for up to a minute if Podman hangs.  It
+prints one line saying so, and pressing Ctrl-C again does not cut the
+step off sooner.  Closing the terminal during a start can therefore
+leave the container running; ‘stop’ stops it, and ‘sync’ copies its
+history first.  Should a start be cut off anyway, Podman reports the
+container as ‘initialized’: ‘stop’, ‘sync’, ‘purge’, a maintenance
+terminal and the next start stop it and carry on, keeping the container.
+A removal cut off anyway leaves it ‘removing’; oc-box does not repeat
+the removal itself but prints the ‘podman rm --force’ command that
+finishes it.
 
 None of this covers a [runtime-guarded](#-runtime-guard) workspace yet.
 A start cut off there may need stopping by hand: find the container with
@@ -7339,20 +7341,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6797
 Node: Commands12777
-Node: Options219595
-Node: Lifecycle and persistence322461
-Node: Distribution images324944
-Node: Sessions and recovery330600
-Node: Devices and host permissions338228
-Node: Resource reports340585
-Node: Configuration and environment342925
-Node: Files362032
-Node: Exit status372942
-Node: Examples374350
-Node: Troubleshooting376518
-Node: Installation and manuals390016
-Node: Authors and license400600
-Node: See also401207
+Node: Options219686
+Node: Lifecycle and persistence322552
+Node: Distribution images325035
+Node: Sessions and recovery330691
+Node: Devices and host permissions338319
+Node: Resource reports340676
+Node: Configuration and environment343016
+Node: Files362123
+Node: Exit status373033
+Node: Examples374441
+Node: Troubleshooting376609
+Node: Installation and manuals390107
+Node: Authors and license400691
+Node: See also401298
 
 End Tag Table
 
