@@ -8769,7 +8769,7 @@ def _factory_held_for_purge(path, data, args):
         yield
 
 
-def purge(path, data, args, *, before_effects=None, factory_held=False):
+def purge(path, data, args, *, before_effects=None, held=None):
     # This legacy removal path is only for unguarded workspaces. In particular
     # a caller must never use it after a successful guarded history read.
     if (
@@ -8791,11 +8791,9 @@ def purge(path, data, args, *, before_effects=None, factory_held=False):
                     check_catalog()
 
             return purge(path, data, args, before_effects=recheck)
-    if not factory_held:
-        with _factory_held_for_purge(path, data, args):
-            return purge(
-                path, data, args, before_effects=before_effects, factory_held=True
-            )
+    if held is None:
+        with contextlib.ExitStack() as held:
+            return purge(path, data, args, before_effects=before_effects, held=held)
     standalone = is_standalone(data)
     if standalone and args.delete_sessions:
         raise BoxError(
@@ -8869,6 +8867,7 @@ def purge(path, data, args, *, before_effects=None, factory_held=False):
                     + hint
                 )
             can_sync = False
+    held.enter_context(_factory_held_for_purge(path, data, args))
     if not args.yes:
         summary = "sandbox resources and oc-box metadata"
         if standalone:

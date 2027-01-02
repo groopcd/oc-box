@@ -4324,8 +4324,12 @@ options and from the dashboard too, refuses and deletes nothing while:
      override this either;
    • **Factory's coordinator is still running,** so its results could
      change.  It ends by itself soon after the workspace closes.  If it
-     does not, run ‘oc-box stop’, wait a minute, then purge again.
-     While ‘purge’ works, no coordinator can start.
+     does not, run ‘oc-box stop’, wait a minute, then purge again.  A
+     stuck coordinator does not end that way: ‘purge’ names the process
+     that holds its lock, also beside the reasons above, to end with
+     ‘kill’ (or ‘kill -9’).  Ending it deletes nothing, and ‘purge’ then
+     checks everything again.  While ‘purge’ works, no coordinator can
+     start.
 
 ‘--all’ deletes the project folder, so it applies the same to every
 other workspace whose project is inside that folder, naming the
@@ -9387,20 +9391,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7295
 Node: Commands13472
-Node: Options321459
-Node: Lifecycle and persistence432730
-Node: Distribution images436411
-Node: Sessions and recovery442070
-Node: Devices and host permissions449740
-Node: Resource reports452097
-Node: Configuration and environment455077
-Node: Files476268
-Node: Exit status487266
-Node: Examples488674
-Node: Troubleshooting490842
-Node: Installation and manuals506288
-Node: Authors and license517079
-Node: See also517686
+Node: Options321723
+Node: Lifecycle and persistence432994
+Node: Distribution images436675
+Node: Sessions and recovery442334
+Node: Devices and host permissions450004
+Node: Resource reports452361
+Node: Configuration and environment455341
+Node: Files476532
+Node: Exit status487530
+Node: Examples488938
+Node: Troubleshooting491106
+Node: Installation and manuals506552
+Node: Authors and license517343
+Node: See also517950
 
 End Tag Table
 
