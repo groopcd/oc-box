@@ -725,7 +725,8 @@ Use `sync` afterward if a final history export was missed.
 
 Podman can be left unable to use a container whose start or removal was cut off.
 oc-box therefore lets that one step finish before Ctrl-C or a closed terminal
-takes effect, for up to a minute if Podman hangs. Closing the terminal during a
+takes effect, for up to a minute if Podman hangs. It prints one line saying so,
+and pressing Ctrl-C again does not cut the step off sooner. Closing the terminal during a
 start can therefore leave the container running; `stop` stops it, and `sync`
 copies its history first. Should a start be cut off anyway, Podman reports the
 container as `initialized`: `stop`, `sync`, `purge`, a maintenance terminal and

@@ -1610,10 +1610,9 @@ def _finish_despite_interrupt(limit=60):
     that arrived meanwhile is delivered afterwards, or after ``limit`` seconds
     if the step is still running.
     """
-    received, previous, timer = {}, {}, None
+    received, previous, timers = {}, {}, {}
 
     def hold(number, frame):
-        nonlocal timer
         since = received.setdefault(number, time.monotonic())
         if time.monotonic() - since >= limit:
             del received[number]
@@ -1622,12 +1621,22 @@ def _finish_despite_interrupt(limit=60):
             else:
                 signal.signal(number, previous[number])
                 signal.raise_signal(number)
-        elif timer is None:
-            timer = threading.Timer(
+        elif number not in timers:
+            first = not timers
+            timers[number] = timer = threading.Timer(
                 limit, signal.pthread_kill, (threading.get_ident(), number)
             )
             timer.daemon = True
             timer.start()
+            if first:
+                # Not print(): a handler must not re-enter a stream, and the
+                # terminal may be gone.
+                with contextlib.suppress(OSError):
+                    os.write(
+                        2,
+                        b"\noc-box: Interrupt received; finishing this Podman step "
+                        b"first (up to a minute).\n",
+                    )
 
     if threading.current_thread() is threading.main_thread():
         for number in (signal.SIGINT, signal.SIGHUP):
@@ -1640,7 +1649,7 @@ def _finish_despite_interrupt(limit=60):
         yield
     finally:
         _UNINTERRUPTIBLE.reset(token)
-        if timer is not None:
+        for timer in timers.values():
             timer.cancel()
         for number, handler in previous.items():
             signal.signal(number, handler)
