@@ -73,7 +73,9 @@ applied and names the runs; `oc-box factory show RUN_ID` says how to apply them.
 `--discard-factory-results` loses them: suggest it only after saying so. It
 refuses too while an apply to the checkout has not finished, which that option
 does not override: have the user run `oc-box factory recover RUN_ID` first, and
-follow what the refusal prints if that cannot run.
+follow what the refusal prints if that cannot run. It also refuses while
+Factory's coordinator still runs (wait, or `oc-box stop`). `--all` checks the
+workspaces and repositories inside the project folder in the same way.
 
 A **standalone** workspace (`oc-box create --standalone`) has no host copy of its
 conversations: `purge` destroys them. Back it up first. `purge` asks the user to

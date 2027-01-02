@@ -110,6 +110,20 @@ def _require_no_factory_work(path, data, discard_results):
     _require(reason is None, reason)
 
 
+@contextlib.contextmanager
+def _factory_work_held(path, data, discard_results):
+    """As ``_require_no_factory_work``, and keep a coordinator off until done."""
+    if __package__:
+        from . import factory_orch_daemon
+    else:
+        import factory_orch_daemon
+    with factory_orch_daemon.held_for_purge(
+        path, data, discard=discard_results
+    ) as reason:
+        _require(reason is None, reason)
+        yield
+
+
 def _history_worker_source(package):
     if __package__:
         from .web_named_native_profile import named_native_worker_source

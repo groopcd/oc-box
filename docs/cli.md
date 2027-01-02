@@ -3932,7 +3932,17 @@ the dashboard too, refuses and deletes nothing while:
   run names the unfinished apply, start a run, take it as far as `apply` and
   recover that one. `--discard-factory-results` does not override this;
 * **it cannot tell,** because Factory's saved runs or the project's Git folder
-  cannot be read. `--discard-factory-results` does not override this either.
+  cannot be read. `--discard-factory-results` does not override this either;
+* **Factory's coordinator is still running,** so its results could change. It
+  ends by itself soon after the workspace closes. If it does not, run
+  `oc-box stop`, wait a minute, then purge again. While `purge` works, no
+  coordinator can start.
+
+`--all` deletes the project folder, so it applies the same to every other
+workspace whose project is inside that folder, naming the workspace. It also
+refuses, whatever `--discard-factory-results` says, while a repository inside the
+folder (a nested repository, submodule or worktree) has an unfinished apply, or a
+folder there cannot be read. Plain `purge` keeps all of those files.
 
 If recovery cannot run at all, your original files are in `old` inside the
 `oc-box-apply` folder of the project's Git folder, as `journal` there lists them.
@@ -3940,7 +3950,7 @@ Put your files right yourself and move `oc-box-apply` out of the Git folder. If
 `purge` still names the run, also move the `factory` folder out of
 `workspaces/ID/` below `~/.local/state/oc-box/` (or the configured state root),
 which forgets all of the workspace's Factory runs. A run that is still working
-has no result yet and does not stop `purge`: it ends with the workspace.
+has no result yet and is not listed: it ends with the workspace.
 `purge --cleanup` skips a workspace that any of this applies to, and names why.
 
 For a **standalone** workspace, conversations, configuration, and authentication

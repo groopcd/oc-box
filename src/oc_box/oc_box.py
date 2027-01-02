@@ -8728,19 +8728,41 @@ _GUARDED_PURGE_RESELECT = (
 )
 
 
+def _factory_purge_options(args):
+    return {
+        "discard": getattr(args, "discard_factory_results", False),
+        "everything": getattr(args, "all", False),
+    }
+
+
 def _refuse_purge_of_factory_work(path, data, args):
     if __package__:
         from . import factory_orch_daemon
     else:
         import factory_orch_daemon
     reason = factory_orch_daemon.purge_refusal(
-        path, data, discard=getattr(args, "discard_factory_results", False)
+        path, data, **_factory_purge_options(args)
     )
     if reason:
         raise BoxError(reason)
 
 
-def purge(path, data, args, *, before_effects=None):
+@contextlib.contextmanager
+def _factory_held_for_purge(path, data, args):
+    """Refuse a purge of Factory work, and keep coordinators off until done."""
+    if __package__:
+        from . import factory_orch_daemon
+    else:
+        import factory_orch_daemon
+    with factory_orch_daemon.held_for_purge(
+        path, data, **_factory_purge_options(args)
+    ) as reason:
+        if reason:
+            raise BoxError(reason)
+        yield
+
+
+def purge(path, data, args, *, before_effects=None, factory_held=False):
     # This legacy removal path is only for unguarded workspaces. In particular
     # a caller must never use it after a successful guarded history read.
     if (
@@ -8762,6 +8784,11 @@ def purge(path, data, args, *, before_effects=None):
                     check_catalog()
 
             return purge(path, data, args, before_effects=recheck)
+    if not factory_held:
+        with _factory_held_for_purge(path, data, args):
+            return purge(
+                path, data, args, before_effects=before_effects, factory_held=True
+            )
     standalone = is_standalone(data)
     if standalone and args.delete_sessions:
         raise BoxError(
@@ -8835,7 +8862,6 @@ def purge(path, data, args, *, before_effects=None):
                     + hint
                 )
             can_sync = False
-    _refuse_purge_of_factory_work(path, data, args)
     if not args.yes:
         summary = "sandbox resources and oc-box metadata"
         if standalone:
