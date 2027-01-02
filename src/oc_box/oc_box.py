@@ -8563,6 +8563,8 @@ def _home_without_opencode_data(data):
     if not _home_volume_exists(data):
         return True
     found = podman("volume", "inspect", data["home_volume"], capture=True, check=False)
+    if found.returncode:
+        return False
     try:
         folder = Path(json.loads(found.stdout)[0]["Mountpoint"])
         # A mountpoint this computer cannot see proves nothing.

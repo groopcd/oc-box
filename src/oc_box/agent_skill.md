@@ -71,7 +71,7 @@ A **standalone** workspace (`oc-box create --standalone`) has no host copy of it
 conversations: `purge` destroys them. Back it up first. `purge` asks the user to
 type part of the workspace ID; never suggest `--yes` to skip that.
 
-In `oc-box tui`, **Workspace purge refused** means nothing was deleted. The
+In `oc-box tui`, **Workspace purge refused** means the workspace was not removed. The
 reason is in the terminal, printed before **Press Enter to return**, not in the
 notice; if the user no longer has it, have them run `oc-box purge --workspace ID`.
 An **outcome unverified** notice means something may have been removed; inspect
