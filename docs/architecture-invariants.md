@@ -1436,6 +1436,13 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   `initialized` container; `stop_container` stops one too, because it holds a
   live process while not reporting Running. Never repeat an interrupted removal
   automatically: name the command that finishes it.
+- **Hold the whole fenced transition:** guarded and recovery starts are held from
+  before the uncertainty fence until verification has cleared it, because a
+  guarded workspace cannot be started while it is set. The helper lives in
+  `workspace_control` so that the pinned engine transport detaches inside it too.
+  Guarded stop clears `initialized`; guarded start still requires a stopped
+  container. A guarded workspace gets no by-hand removal advice. Removal in
+  `guarded_purge.py` and `guarded_discard.py` is not held yet.
 - **Plain purge never discards unsynced conversations on its own:** whenever no
   final sync can run or it fails, keep everything unless `--discard-unsynced`
   was given; an interrupt is never treated as a failed sync. A successful sync

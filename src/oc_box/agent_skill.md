@@ -168,6 +168,10 @@ finishing a Podman step, wait: that takes up to a minute. `oc-box sync` clears
 a half-started container (`initialized`) and keeps it. If a removal was cut off,
 oc-box prints the `podman rm --force` command to run on the host, then
 `oc-box sync`. Do not suggest `reset` or `purge` for either.
+For a runtime-guarded workspace use `oc-box stop` on `initialized`, never remove
+its container by hand, and warn against interrupting a guarded purge. No command
+clears "prior container transition is uncertain": back the workspace up first,
+and do not delete control files.
 
 **Change limits without rebuilding.** Exit OpenCode, `oc-box stop`, then for
 example `oc-box reset --memory 16g`, then `oc-box`.

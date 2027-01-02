@@ -792,6 +792,16 @@ anyway, Podman reports the container as `initialized`: `stop`, `sync`, `purge`,
 removal cut off anyway leaves it `removing`; oc-box does not repeat the removal
 itself but prints the `podman rm --force` command that finishes it.
 
+A runtime-guarded workspace holds Ctrl-C and a closed terminal from just before
+its `start` until that start has been verified, including the start made by
+`sync --persisted`, recovery and guarded purge. Cut off there, the transition
+would stay uncertain and the workspace could not be started again. This does not
+repair a transition that is already uncertain. On a guarded workspace only
+`stop` clears an `initialized` container, because guarded startup requires a
+stopped one, and oc-box never prints `podman rm --force` for it. The removal
+steps of guarded `purge` and `purge --discard-guarded` are not yet protected:
+do not interrupt them.
+
 For V2, this command records stop intent before waiting for a private transition
 lock (up to 45 seconds). On a very slow machine, a start that `sync --persisted`,
 recovery or guarded startup is still making can hold the lock longer; `stop` then

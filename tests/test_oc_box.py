@@ -1500,6 +1500,34 @@ class HalfStartedContainerTests(unittest.TestCase):
                 signal.raise_signal(signal.SIGINT)
         self.assertEqual(seen, [signal.SIGHUP])
 
+    def test_a_guarded_workspace_is_never_told_to_remove_by_hand(self):
+        def podman(*argv, **options):
+            if argv[:2] == ("container", "inspect"):
+                return subprocess.CompletedProcess([], 125, "", "container not known")
+            out = "removing\n" if argv[0] == "ps" else ""
+            return subprocess.CompletedProcess([], 0, out, "")
+
+        receipt = box.runtime_safeguard.entrypoint_migration.RECEIPT
+        with (
+            tempfile.TemporaryDirectory() as state,
+            patch.dict(os.environ, {"OC_BOX_STATE_HOME": state}),
+            patch.object(box, "podman", side_effect=podman),
+        ):
+            folder = box.state_root() / "workspaces" / self.data["id"]
+            folder.mkdir(parents=True)
+            for case, data in (
+                ("converted", {**self.data, receipt: {}}),
+                ("guard record", self.data),
+            ):
+                with self.subTest(case):
+                    if case == "guard record":
+                        (folder / "native-runtime-guard.json").write_text("{}")
+                    with self.assertRaisesRegex(
+                        box.BoxError, "Cannot inspect container"
+                    ) as refused:
+                        box.inspect_owned(data)
+                    self.assertNotIn("podman rm", str(refused.exception))
+
     def test_signals_wait_for_the_step_to_finish(self):
         for number in (signal.SIGINT, signal.SIGHUP):
             seen, done = [], []
