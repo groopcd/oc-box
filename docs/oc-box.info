@@ -902,12 +902,38 @@ afterward if a final history export was missed.
 
 Podman can be left unable to use a container whose start or removal was
 cut off.  oc-box therefore lets that one step finish before Ctrl-C or a
-closed terminal takes effect, for up to a minute if Podman hangs.
-Should a start be cut off anyway, Podman reports the container as
-‘initialized’: ‘stop’, ‘sync’, ‘purge’, ‘terminal’ and the next start
-stop it and carry on, keeping the container.  A removal cut off anyway
-leaves it ‘removing’; oc-box does not repeat the removal itself but
-prints the ‘podman rm --force’ command that finishes it.
+closed terminal takes effect, for up to a minute if Podman hangs.  It
+prints one line saying so, and pressing Ctrl-C again does not cut the
+step off sooner.  Should a start be cut off anyway, Podman reports the
+container as ‘initialized’: ‘stop’, ‘sync’, ‘purge’, ‘terminal’ and the
+next start stop it and carry on, keeping the container.  A removal cut
+off anyway leaves it ‘removing’; oc-box does not repeat the removal
+itself but prints the ‘podman rm --force’ command that finishes it.
+
+A runtime-guarded workspace holds Ctrl-C and a closed terminal from just
+before its ‘start’ until that start has been verified, including the
+start made by ‘sync --persisted’, recovery and guarded purge.  Cut off
+there, the transition would stay uncertain and the workspace could not
+be started again.  This does not repair a transition that is already
+uncertain.  On a guarded workspace only ‘stop’ clears an ‘initialized’
+container, because guarded startup requires a stopped one, and oc-box
+never prints ‘podman rm --force’ for it.  The removal steps of guarded
+‘purge’ and ‘purge --discard-guarded’ are not yet protected: do not
+interrupt them.
+
+Package installation inside a new or recreated container can be
+interrupted with Ctrl-C. The next start or ‘sync’ repairs what that
+usually leaves in the package manager and finishes installing.  This
+covers Ubuntu, Debian, openSUSE and Arch; interrupted installations on
+Fedora and Alpine have not been tested.  Run that first; ‘reset’ is
+still needed in two cases.  On openSUSE and Arch a package's own setup
+script that was cut off may not run again: if the container misbehaves
+after the repair, ‘reset’ rebuilds it.  On Arch, a kill while core
+libraries are being upgraded can leave the container unable to run any
+command, which only ‘reset’ fixes.  Until the installation has finished,
+plain ‘purge’ of a host-linked workspace refuses and says to run ‘sync’.
+A standalone workspace has no such check: ‘purge’ removes it,
+conversations included.
 
 For V2, this command records stop intent before waiting for a private
 transition lock (up to 45 seconds).  On a very slow machine, a start
@@ -2315,7 +2341,11 @@ storage requires a workspace-specific typed review and uses the normal
 and verified recovery provenance; it never adds ‘--all’ or
 ‘--delete-sessions’.  Exit owning clients first.  Purge can briefly
 start the container for final history synchronization; no forced stop or
-lock bypass is offered.
+lock bypass is offered.  A purge refused before anything was removed is
+reported as refused, with the workspace kept, and the command's reason
+is printed in the terminal before you return to the dashboard.  A
+failure once removal was requested, or an interrupt, is reported as
+unverified: inspect the workspace before retrying.
 
 Backup creation, inspection and restore run **inside the dashboard**,
 using the same pinned runtime in a separate private child.  Enter the
@@ -4369,6 +4399,8 @@ deletes nothing and names the remedy when:
 
    • the container is missing, for example after ‘podman system prune’:
      run ‘oc-box sync’, which recreates it, then purge again;
+   • the container's package installation has not finished: run ‘oc-box
+     sync’, which finishes it, then purge again;
    • the container is missing and ‘oc-box’ no longer recognises the
      directory as this workspace's, because its ‘.oc-box-id’ is gone or
      unreadable or its identity changed: run ‘oc-box repair’, then
@@ -4377,6 +4409,12 @@ deletes nothing and names the remedy when:
      that is not mounted): put it back first;
    • the container is missing and the directory now belongs to another
      workspace: it cannot be recreated;
+   • a ‘--runtime-slots’ workspace is recorded as never having finished
+     its setup, but its private home volume holds OpenCode data or
+     cannot be checked.  To keep the history, run ‘oc-box start’, which
+     finishes the setup and copies it to the host on exit, then remove
+     the workspace with ‘purge --discard-guarded’, because plain purge
+     does not support that layout;
    • the final sync fails.
 
 Sync covers the project folder and, on 2.x, its git repository.  After
@@ -4436,7 +4474,10 @@ out of the Git folder.  If ‘purge’ still names the run, also move the
 (or the configured state root), which forgets all of the workspace's
 Factory runs.  A run that is still working has no result yet and is not
 listed: it ends with the workspace.  ‘purge --cleanup’ skips a workspace
-that any of this applies to, and names why.
+that any of this applies to, and names why.  A runtime-guarded workspace
+whose project folder was deleted and that holds results not applied
+cannot be removed yet: guarded purge needs the original folder, and
+‘--discard-factory-results’ does not work with ‘--cleanup’.
 
 For a **standalone** workspace, conversations, configuration, and
 authentication live only in the container's private home volume and are
@@ -7198,11 +7239,11 @@ or ‘reset’.
 Because the guard cannot be switched off, enrolling a workspace needs a
 computer where ‘oc-box’ could later purge it: a local rootless Podman
 6.2.0 or 6.2.1 overlay/SQLite store, and host Python 3.11 or later.
-Elsewhere the start is refused, names the reason and leaves the guard
-off.  A workspace enrolled by an earlier release keeps starting.
-Replacing a legacy container switches the guard on too; that still runs
-elsewhere, with a note, because the workspace could not start without
-it.
+Elsewhere the start is refused, names the reason (with your version, if
+Podman is the reason) and leaves the guard off.  A workspace enrolled by
+an earlier release keeps starting.  Replacing a legacy container
+switches the guard on too; that still runs elsewhere, with a note,
+because the workspace could not start without it.
 
 5.82 -runtime-slots
 ===================
@@ -9481,20 +9522,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7295
 Node: Commands13472
-Node: Options327494
-Node: Lifecycle and persistence438765
-Node: Distribution images442446
-Node: Sessions and recovery448105
-Node: Devices and host permissions455775
-Node: Resource reports458132
-Node: Configuration and environment461112
-Node: Files482303
-Node: Exit status493301
-Node: Examples494709
-Node: Troubleshooting496877
-Node: Installation and manuals512323
-Node: Authors and license523114
-Node: See also523721
+Node: Options330211
+Node: Lifecycle and persistence441528
+Node: Distribution images445209
+Node: Sessions and recovery450868
+Node: Devices and host permissions458538
+Node: Resource reports460895
+Node: Configuration and environment463875
+Node: Files485066
+Node: Exit status496064
+Node: Examples497472
+Node: Troubleshooting499640
+Node: Installation and manuals515086
+Node: Authors and license525877
+Node: See also526484
 
 End Tag Table
 

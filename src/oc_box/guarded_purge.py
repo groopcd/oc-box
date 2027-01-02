@@ -1315,4 +1315,6 @@ def purge(box, path, selected, args, *, before_effects=None):
                 "but removal of the old project marker was not confirmed. "
                 "Inspect the marker and retired recovery record before starting."
             )
-        raise box.BoxError(detail) from None
+        error = box.BoxError(detail)
+        error.nothing_removed = stage is None
+        raise error from None

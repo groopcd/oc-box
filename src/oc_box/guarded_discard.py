@@ -796,10 +796,19 @@ class Engine:
             ),
             None,
         )
-        _require(
-            self.release is not None,
-            "Guarded disposal requires a verified Podman 6.2.0 or 6.2.1 executable.",
-        )
+        if self.release is None:
+            # Name what is installed only when it is a plain release number.
+            installed = code == 0 and re.fullmatch(
+                rb"podman version ([0-9]{1,4}(?:\.[0-9]{1,4}){2})\n", raw
+            )
+            raise Refused(
+                "Guarded disposal requires a verified Podman 6.2.0 or 6.2.1 executable."
+                + (
+                    f" This computer has Podman {installed[1].decode('ascii')}."
+                    if installed
+                    else ""
+                )
+            )
 
     def _check_binding(self):
         self._check_preexec()

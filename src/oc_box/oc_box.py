@@ -22,7 +22,6 @@ import posixpath
 import re
 import shlex
 import shutil
-import signal
 import stat
 import subprocess
 import sys
@@ -1595,54 +1594,8 @@ def _capture_limited(
     return result
 
 
-_UNINTERRUPTIBLE = ContextVar("oc_box_uninterruptible", default=False)
-
-
-@contextlib.contextmanager
-def _finish_despite_interrupt(limit=60):
-    """Let one Podman step finish before Ctrl+C or a closed terminal acts.
-
-    A start or removal that is cut off can leave a container Podman cannot use.
-    The step runs in its own session, so the terminal cannot signal it. A signal
-    that arrived meanwhile is delivered afterwards, or after ``limit`` seconds
-    if the step is still running.
-    """
-    received, previous, timer = {}, {}, None
-
-    def hold(number, frame):
-        nonlocal timer
-        since = received.setdefault(number, time.monotonic())
-        if time.monotonic() - since >= limit:
-            del received[number]
-            if callable(previous[number]):
-                previous[number](number, frame)
-            else:
-                signal.signal(number, previous[number])
-                signal.raise_signal(number)
-        elif timer is None:
-            timer = threading.Timer(
-                limit, signal.pthread_kill, (threading.get_ident(), number)
-            )
-            timer.daemon = True
-            timer.start()
-
-    if threading.current_thread() is threading.main_thread():
-        for number in (signal.SIGINT, signal.SIGHUP):
-            handler = signal.getsignal(number)
-            if handler not in (signal.SIG_IGN, None):
-                previous[number] = handler
-                signal.signal(number, hold)
-    token = _UNINTERRUPTIBLE.set(True)
-    try:
-        yield
-    finally:
-        _UNINTERRUPTIBLE.reset(token)
-        if timer is not None:
-            timer.cancel()
-        for number, handler in previous.items():
-            signal.signal(number, handler)
-        for number in sorted(received):  # a hangup before an interrupt
-            signal.raise_signal(number)
+_UNINTERRUPTIBLE = workspace_control.UNINTERRUPTIBLE
+_finish_despite_interrupt = workspace_control.finish_despite_interrupt
 
 
 def run(
@@ -2397,6 +2350,19 @@ def refresh_workspace_identity(path, data):
         atomic_json(path, data)
 
 
+def _guarded_workspace(data):
+    """True inside a guard session, and for readers outside one."""
+    return (
+        runtime_safeguard.current() is not None
+        or runtime_safeguard.entrypoint_migration.durable_registry(data)
+        or runtime_safeguard.guard_stamp(
+            sys.modules[__name__],
+            state_root() / "workspaces" / data["id"] / "workspace.json",
+        )
+        is not None
+    )
+
+
 def inspect_owned(data, *, env=None, local_only=False, private=False, timeout=None):
     options = {"env": env} if env is not None else {}
     if private:
@@ -2426,7 +2392,7 @@ def inspect_owned(data, *, env=None, local_only=False, private=False, timeout=No
         if exists.returncode == 1:
             return None
         # A guarded container is on a pinned engine and is not removed by hand.
-        if not private and runtime_safeguard.current() is None:
+        if not private and not _guarded_workspace(data):
             listed = podman(
                 *prefix,
                 "ps",
@@ -8548,6 +8514,33 @@ def _may_hold_conversations(path, data):
     return _home_volume_exists(data)
 
 
+def _home_without_opencode_data(data):
+    """True only when the private home volume provably holds no OpenCode data."""
+    if not _home_volume_exists(data):
+        return True
+    found = podman("volume", "inspect", data["home_volume"], capture=True, check=False)
+    if found.returncode:
+        return False
+    try:
+        folder = Path(json.loads(found.stdout)[0]["Mountpoint"])
+        # A mountpoint this computer cannot see proves nothing.
+        if not folder.is_absolute() or not stat.S_ISDIR(folder.lstat().st_mode):
+            return False
+    except (OSError, ValueError, LookupError, TypeError):
+        return False
+    for name in (".local", "share", "opencode"):
+        folder /= name
+        try:
+            # A link resolves differently on the host, so it proves nothing.
+            if not stat.S_ISDIR(folder.lstat().st_mode):
+                return False
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+    return False
+
+
 # Main conversations holding something, read from the workspace's own databases.
 # A change between 1.x and 2.x leaves the other version's database behind; one
 # of its conversations counts only if the current database does not know it.
@@ -8905,6 +8898,26 @@ def purge(path, data, args, *, before_effects=None, held=None):
             sync_source = inspect_owned(data)
             if sync_source is None:
                 blocked = _why_sync_cannot_rebuild(data, project)
+            elif data.get("ready") is False:
+                # Nothing in it can export until package installation finishes.
+                blocked = (
+                    "its container setup did not finish. Run "
+                    f"'oc-box sync --workspace {data['id']}', which finishes it, "
+                    "then purge again"
+                )
+    elif uninitialized_slot and not (
+        # An unfinished restore cannot be started; its backup holds the history.
+        data.get("restore_incomplete") or args.delete_sessions or args.all
+    ):
+        # The record alone cannot show that OpenCode never ran here.
+        if not _home_without_opencode_data(data):
+            blocked = (
+                "its setup is recorded as unfinished, but its private home volume "
+                "holds OpenCode data or could not be checked. To keep the history, run "
+                f"'oc-box start --workspace {data['id']}', which finishes the setup and "
+                "copies it to the host on exit; then remove the workspace with "
+                f"'oc-box purge --workspace {data['id']} --discard-guarded'"
+            )
     if blocked and not discard and _may_hold_conversations(path, data):
         raise BoxError(
             "Purge cannot copy this workspace's conversations to the host, so "
@@ -8989,9 +9002,11 @@ def purge(path, data, args, *, before_effects=None, held=None):
     _refuse_purge_of_factory_work(path, data, args)
     if not standalone:
         if args.delete_sessions or args.all:
+            args._purge_removing = True
             history_sync_engine.delete_host_copies(sys.modules[__name__], path, data)
         else:
             retain_archive_provenance(path, data)
+    args._purge_removing = True
     remove_resources(data)
     marker_matches = _project_marker_matches()
     if args.all and project.exists():
@@ -10240,7 +10255,7 @@ def _stop_selected(path, data, *, admitted=False, guard_binding=None):
             raise BoxError(
                 "The guarded container identity changed; no substitute was stopped."
             )
-        if info["State"]["Running"]:
+        if info["State"]["Running"] or _half_started(info):
             with _live_limit_transition_gate(data):
                 podman(
                     "--remote=false",
@@ -11976,19 +11991,32 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
                 if recheck_bulk is not None:
                     recheck_bulk()
 
-            before_purge()
-            return _locked_workspace_command(
-                path,
-                data,
-                args,
-                launch_context,
-                image_preview_snapshot,
-                before_purge=before_purge,
-            )
+            with _marking_purge_refusals(args):
+                before_purge()
+                return _locked_workspace_command(
+                    path,
+                    data,
+                    args,
+                    launch_context,
+                    image_preview_snapshot,
+                    before_purge=before_purge,
+                )
         result = _locked_workspace_command(
             path, data, args, launch_context, image_preview_snapshot
         )
     return result
+
+
+@contextlib.contextmanager
+def _marking_purge_refusals(args):
+    """Mark an error that leaves before purge has started to remove anything."""
+    args._purge_removing = False
+    try:
+        yield
+    except Exception as error:
+        if not args._purge_removing:
+            error.nothing_removed = True
+        raise
 
 
 def _locked_workspace_command(

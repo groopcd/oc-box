@@ -1133,6 +1133,17 @@ class WorkspaceTests(unittest.TestCase):
                 self.output = output.getvalue() + errors.getvalue()
         return self.output
 
+    def test_purge_says_how_to_finish_an_interrupted_container_setup(self):
+        # Ctrl+C during the package installation leaves no OpenCode to ask.
+        self.record(ready=False)
+        with self.assertRaisesRegex(
+            box.BoxError,
+            "setup did not finish.*oc-box sync --workspace.*--discard-unsynced",
+        ):
+            self.purge_with_container(box.BoxError("podman failed (exit 1)"))
+        self.synced.assert_not_called()
+        self.remove.assert_not_called()
+
     def test_purge_keeps_a_moved_project_even_with_its_container_present(self):
         self.record(ready=True)
         self.project.rename(self.root / "moved")
@@ -1396,6 +1407,11 @@ class HalfStartedContainerTests(unittest.TestCase):
 
     data = {"id": "a" * 32, "container": "oc-box-" + "a" * 32}
 
+    def setUp(self):
+        # A test run started in the background inherits an ignored SIGINT.
+        previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, previous)
+
     def podman_calls(self, action, *args, **kwargs):
         calls = []
 
@@ -1474,6 +1490,55 @@ class HalfStartedContainerTests(unittest.TestCase):
             with self.assertRaisesRegex(box.BoxError, "Cannot inspect container"):
                 box.inspect_owned(self.data)
 
+    def test_a_hangup_while_the_step_ends_is_held_and_delivered(self):
+        seen, fired = [], []
+        previous = signal.signal(signal.SIGHUP, lambda n, frame: seen.append(n))
+        self.addCleanup(signal.signal, signal.SIGHUP, previous)
+
+        class Timer(box.threading.Timer):
+            def cancel(self):
+                if not fired:
+                    fired.append(True)
+                    signal.raise_signal(signal.SIGHUP)
+                super().cancel()
+
+        with (
+            patch.object(box.threading, "Timer", Timer),
+            patch.object(box.os, "write"),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            with box._finish_despite_interrupt():
+                signal.raise_signal(signal.SIGINT)
+        self.assertEqual(seen, [signal.SIGHUP])
+
+    def test_a_guarded_workspace_is_never_told_to_remove_by_hand(self):
+        def podman(*argv, **options):
+            if argv[:2] == ("container", "inspect"):
+                return subprocess.CompletedProcess([], 125, "", "container not known")
+            out = "removing\n" if argv[0] == "ps" else ""
+            return subprocess.CompletedProcess([], 0, out, "")
+
+        receipt = box.runtime_safeguard.entrypoint_migration.RECEIPT
+        with (
+            tempfile.TemporaryDirectory() as state,
+            patch.dict(os.environ, {"OC_BOX_STATE_HOME": state}),
+            patch.object(box, "podman", side_effect=podman),
+        ):
+            folder = box.state_root() / "workspaces" / self.data["id"]
+            folder.mkdir(parents=True)
+            for case, data in (
+                ("converted", {**self.data, receipt: {}}),
+                ("guard record", self.data),
+            ):
+                with self.subTest(case):
+                    if case == "guard record":
+                        (folder / "native-runtime-guard.json").write_text("{}")
+                    with self.assertRaisesRegex(
+                        box.BoxError, "Cannot inspect container"
+                    ) as refused:
+                        box.inspect_owned(data)
+                    self.assertNotIn("podman rm", str(refused.exception))
+
     def test_signals_wait_for_the_step_to_finish(self):
         for number in (signal.SIGINT, signal.SIGHUP):
             seen, done = [], []
@@ -1495,6 +1560,50 @@ class HalfStartedContainerTests(unittest.TestCase):
         started = time.monotonic()
         with self.assertRaises(KeyboardInterrupt):
             with box._finish_despite_interrupt(limit=0.2):
+                signal.raise_signal(signal.SIGINT)
+                time.sleep(20)
+        self.assertLess(time.monotonic() - started, 10)
+
+    @contextlib.contextmanager
+    def stderr_at(self, descriptor):
+        saved = os.dup(2)
+        try:
+            os.dup2(descriptor, 2)
+            yield
+        finally:
+            os.dup2(saved, 2)
+            os.close(saved)
+            os.close(descriptor)
+
+    def test_a_held_interrupt_is_announced_once(self):
+        read, write = os.pipe()
+        self.addCleanup(os.close, read)
+        done = []
+        with self.stderr_at(write), self.assertRaises(KeyboardInterrupt):
+            with box._finish_despite_interrupt():
+                signal.raise_signal(signal.SIGINT)
+                signal.raise_signal(signal.SIGINT)
+                done.append(True)
+        self.assertEqual(done, [True])
+        self.assertRegex(os.read(read, 4096), rb"\A\noc-box: [^\n]*Podman[^\n]*\n\Z")
+
+    def test_a_closed_terminal_does_not_break_the_held_step(self):
+        master, slave = os.openpty()
+        os.close(master)
+        done = []
+        with self.stderr_at(slave), self.assertRaises(KeyboardInterrupt):
+            with box._finish_despite_interrupt():
+                signal.raise_signal(signal.SIGINT)
+                done.append(True)
+        self.assertEqual(done, [True])
+
+    def test_an_interrupt_after_a_hangup_is_also_delivered_at_the_limit(self):
+        previous = signal.signal(signal.SIGHUP, lambda *_: None)
+        self.addCleanup(signal.signal, signal.SIGHUP, previous)
+        started = time.monotonic()
+        with self.assertRaises(KeyboardInterrupt):
+            with box._finish_despite_interrupt(limit=0.2):
+                signal.raise_signal(signal.SIGHUP)
                 signal.raise_signal(signal.SIGINT)
                 time.sleep(20)
         self.assertLess(time.monotonic() - started, 10)

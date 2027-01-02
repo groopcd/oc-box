@@ -56,10 +56,14 @@ Conversations from any other folder are never copied; plain `purge` lists them
 `opencode session export ID > FILE` in `oc-box terminal` while the workspace is open
 (1.x: `opencode export`, while it is closed).
 It likewise refuses when it cannot copy the history first:
-the container or project folder is missing, the folder is no longer recognised
-as the workspace's, host OpenCode is missing or a different major version, or
-the final sync fails. Have the user follow the remedy it
-prints (usually `oc-box sync`, or `oc-box repair` and then `sync`).
+the container or project folder is missing, the container's package
+installation has not finished, the folder is no longer recognised as the
+workspace's, host OpenCode is missing or a different major version, or the final
+sync fails. It also refuses for a `--runtime-slots` workspace whose
+setup is recorded as unfinished but that holds OpenCode data. Have the user
+follow the remedy it prints (usually `oc-box sync`, or `oc-box repair` and then
+`sync`; for the unfinished setup `oc-box start`, exit, then
+`purge --discard-guarded`).
 `oc-box purge --discard-unsynced` removes the workspace anyway and permanently
 loses what is not on the host: suggest it only after saying so, and only if the
 user does not need those conversations.
@@ -73,10 +77,18 @@ follow what the refusal prints if that cannot run. It also refuses while
 Factory's coordinator still runs (wait, or `oc-box stop`; restarting the computer
 ends a stuck one). Never suggest killing a process for it. `--all`
 checks the workspaces and repositories inside the project folder in the same way.
+A runtime-guarded workspace whose project folder was deleted and has unapplied
+results cannot be purged yet.
 
 A **standalone** workspace (`oc-box create --standalone`) has no host copy of its
 conversations: `purge` destroys them. Back it up first. `purge` asks the user to
 type part of the workspace ID; never suggest `--yes` to skip that.
+
+In `oc-box tui`, **Workspace purge refused** means the workspace was not removed. The
+reason is in the terminal, printed before **Press Enter to return**, not in the
+notice; if the user no longer has it, have them run `oc-box purge --workspace ID`.
+An **outcome unverified** notice means something may have been removed; inspect
+the workspace before any retry.
 
 ### Freeing disk space
 
@@ -164,10 +176,22 @@ references/guides/host-clipboard-testing.md.
 **Restart the container.** There is no restart command, and you cannot restart
 your own container. Exit OpenCode, then `oc-box stop`, then `oc-box`.
 
-**Stuck after Ctrl+C during a container start or removal.** `oc-box sync` clears
+**Stuck after Ctrl+C during a container start or removal.** If oc-box says it is
+finishing a Podman step, wait: that takes up to a minute. `oc-box sync` clears
 a half-started container (`initialized`) and keeps it. If a removal was cut off,
 oc-box prints the `podman rm --force` command to run on the host, then
 `oc-box sync`. Do not suggest `reset` or `purge` for either.
+For a runtime-guarded workspace use `oc-box stop` on `initialized`, never remove
+its container by hand, and warn against interrupting a guarded purge. No command
+clears "prior container transition is uncertain": back the workspace up first,
+and do not delete control files.
+
+**Start or sync fails while installing packages after a Ctrl+C.** Run
+`oc-box sync` (or `oc-box`) again: it usually repairs the half-done package state on
+Ubuntu, Debian, openSUSE and Arch. Do not suggest `purge`. `reset` is still
+needed only if an openSUSE or Arch container misbehaves after that repair (a
+package's setup script that was cut off may not run again), or if nothing in an
+Arch container can run any more. Fedora and Alpine have not been tested for this.
 
 **Change limits without rebuilding.** Exit OpenCode, `oc-box stop`, then for
 example `oc-box reset --memory 16g`, then `oc-box`.

@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1367,9 +1368,10 @@ class GuardedDiscardTests(unittest.TestCase):
             patch.object(guarded_purge, "_dispose_verified") as dispose,
             self.assertRaisesRegex(
                 box.BoxError, "Stop intent changed before.*dispatch"
-            ),
+            ) as refused,
         ):
             self.run_plain_purge()
+        self.assertTrue(refused.exception.nothing_removed)
         dispose.assert_not_called()
         self.assertEqual(events, [])
         self.assertEqual(self.engine.removals, [])
@@ -1378,6 +1380,30 @@ class GuardedDiscardTests(unittest.TestCase):
         self.assertTrue(uncertain)
         self.assertEqual(native_runtime_guard.load(self.path), guard)
         self.assert_original_evidence()
+
+    def test_ctrl_c_during_guarded_purge_start_leaves_no_fence(self):
+        guard, events, _ = self.plain_purge_fixture()
+        call, shielded = self.engine.call, []
+
+        def interrupted(*argv, spawn_gate=None):
+            result = call(*argv, spawn_gate=spawn_gate)
+            if argv == ("start", "--", OLD):
+                shielded.append(box._UNINTERRUPTIBLE.get())
+                signal.raise_signal(signal.SIGINT)
+            return result
+
+        with (
+            patch.object(self.engine, "call", side_effect=interrupted),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.checked_history()
+        self.assertEqual(shielded, [True])
+        # The interrupted pass stops what it started and keeps everything.
+        self.assertEqual((events[0], events[-1]), ("start", "stop"))
+        self.assertNotIn("history", events)
+        self.assertEqual(self.engine.removals, [])
+        workspace_control.require_certain(self.path)
+        self.assertEqual(native_runtime_guard.load(self.path), guard)
 
     def test_failed_or_unverified_start_never_stops_a_running_same_id(self):
         guard, events, _ = self.plain_purge_fixture()
@@ -2193,8 +2219,9 @@ class GuardedDiscardTests(unittest.TestCase):
                 with patch.object(self.engine, "remove", side_effect=changed):
                     with self.assertRaisesRegex(
                         box.BoxError, "No further removal was attempted"
-                    ):
+                    ) as uncertain:
                         self.run_plain_purge()
+                self.assertFalse(uncertain.exception.nothing_removed)
                 self.assertEqual(self.engine.removals, expected_commands)
                 self.assertEqual(self.path.read_bytes(), manifest)
                 self.assertEqual(native_runtime_guard.load(self.path), guard)
@@ -2232,8 +2259,9 @@ class GuardedDiscardTests(unittest.TestCase):
         with patch.object(retirement, "activate_project", side_effect=lose_first_ack):
             with self.assertRaisesRegex(
                 box.BoxError, "metadata retirement was not confirmed"
-            ):
+            ) as uncertain:
                 self.run_plain_purge()
+        self.assertFalse(uncertain.exception.nothing_removed)
         self.assertEqual(
             self.engine.removals, [("container", OLD), ("volume", self.name)]
         )
@@ -2267,9 +2295,10 @@ class GuardedDiscardTests(unittest.TestCase):
             patch.object(guarded_purge, "_project_marker", side_effect=marker),
             self.assertRaisesRegex(
                 box.BoxError, "removal of the old project marker was not confirmed"
-            ),
+            ) as uncertain,
         ):
             self.run_plain_purge()
+        self.assertFalse(uncertain.exception.nothing_removed)
         self.assertEqual(
             self.engine.removals, [("container", OLD), ("volume", self.name)]
         )
@@ -2511,6 +2540,27 @@ class PodmanReleaseFenceTests(unittest.TestCase):
             patch.object(discard, "_engine_config", side_effect=AssertionError),
         ):
             yield
+
+    def test_the_refusal_names_only_a_plain_installed_release(self):
+        for raw, code, named in (
+            (b"podman version 5.7.0\n", 0, True),
+            (b"podman version 5.7.0-private\n", 0, False),
+            (b"podman version 5.7.0\n", 1, False),
+        ):
+            with (
+                self.subTest(raw=raw, code=code),
+                patch.object(
+                    discard.workspace_podman,
+                    "_capture_pinned",
+                    return_value=(code, raw),
+                ),
+                patch.object(discard, "_sealed_config", return_value=0),
+                self.assertRaises(discard.Refused) as caught,
+            ):
+                self.engine._verify_version(None)
+            message = str(caught.exception)
+            self.assertEqual("This computer has Podman 5.7.0." in message, named)
+            self.assertNotIn("private", message)
 
     def test_another_release_is_named_before_its_store_is_read(self):
         with self.entering(), self.assertRaisesRegex(discard.Refused, "Podman 6.2"):

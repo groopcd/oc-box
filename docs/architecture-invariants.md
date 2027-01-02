@@ -226,6 +226,15 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   notices. Never show raw errors or journal them. Distinguish preflight refusal,
   unverified mutation acknowledgement, and completed mutation followed by failed
   refresh.
+- **Dashboard purge refusals:** the child reports a refusal only when the error
+  carries `nothing_removed`. Plain purge sets it for any error that leaves before
+  `args._purge_removing`; guarded purge while no removal stage was recorded. A
+  new removal step must come after that flag. Every other failure, and every
+  interrupt, stays unverified.
+  Only for a marked `BoxError`, the child also prints the CLI's `oc-box:` line on
+  the suspended foreground terminal (bounded, without control text), unless
+  `history_outcome_reported` says it is there already. The notice, result channel
+  and logs never carry that text.
 
 ## Activity journal and logging
 
@@ -1494,11 +1503,29 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   could then not start. Inspect Podman's runtime directory before running
   Podman, which creates or repairs it even for `--version`.
 - **Never cut a Podman start or container removal off:** run it inside
-  `_finish_despite_interrupt` (own session; Ctrl+C and hangup held, bounded).
+  `_finish_despite_interrupt` (own session; Ctrl+C and hangup held, each bounded;
+  one fixed line goes straight to descriptor 2, so a closed terminal cannot fail
+  it). A held hangup at its default still ends the command without cleanup, like
+  any closed window.
   Ordinary starts go through `_start_existing_container`, which first stops an
   `initialized` container; `stop_container` stops one too, because it holds a
   live process while not reporting Running. Never repeat an interrupted removal
   automatically: name the command that finishes it.
+- **Hold the whole fenced transition:** guarded and recovery starts are held from
+  before the uncertainty fence until verification has cleared it, because a
+  guarded workspace cannot be started while it is set. The helper lives in
+  `workspace_control` so that the pinned engine transport detaches inside it too.
+  Guarded stop clears `initialized`; guarded start still requires a stopped
+  container. A guarded workspace gets no by-hand removal advice. Removal in
+  `guarded_purge.py` and `guarded_discard.py` is not held yet.
+- **An interrupted package installation must repair itself:** Ctrl+C during
+  `install_baseline` kills the package manager inside the container. Every
+  `dependencies.baseline_install` command therefore first repairs what that
+  leaves (dpkg's half-done transaction, zypper's stale PID lock, pacman's lock
+  and half-written database entries), does nothing for it on a clean system,
+  and never removes a lock while that manager runs. Fedora and Alpine are
+  untested. Plain purge of a host-linked container that is not `ready` names
+  `sync`; a standalone purge has no final sync and does not check.
 - **Plain purge never discards unsynced conversations on its own:** whenever no
   final sync can run or it fails, keep everything unless `--discard-unsynced`
   was given; an interrupt is never treated as a failed sync. A successful sync
@@ -1514,6 +1541,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   container; `ready: false` includes portable restores with a filled volume.
   Stale, taken-over and deleted projects are removable only with
   `--discard-unsynced` (or `--cleanup`), and purge then says no final sync ran.
+  A slot workspace's `ready: false` is not proof either: skip the sync only when
+  its home volume is absent or visibly holds no OpenCode data. Never start that
+  container from purge; only guarded admission may start it.
 - **`purge_projection.py` transcript entries**: Plain guarded purge authorizes
   deleting the private home, so an entry qualifies only when it is finished and
   everything it refers to is inside it. Add a kind or field only from captured

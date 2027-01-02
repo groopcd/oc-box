@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import shutil
 import sys
@@ -640,6 +641,10 @@ class RuntimeSafeguardTests(unittest.TestCase):
             with self.assertRaisesRegex(box.BoxError, "no substitute"):
                 box._stop_selected(self.path, self.data, admitted=True)
             self.assertEqual(stop.call_count, 2)
+            cut_off = {**idle, "State": {**idle["State"], "Status": "initialized"}}
+            inspect.side_effect = [cut_off, idle]
+            box._stop_selected(self.path, self.data, admitted=True)
+            self.assertEqual(stop.call_count, 3)
 
     def test_selected_engine_must_be_local_even_without_remote_environment_flags(self):
         migration = guard.entrypoint_migration
@@ -739,7 +744,7 @@ class RuntimeSafeguardTests(unittest.TestCase):
         ):
             workspace_control.require_certain(self.path)
 
-    def start_on_slow_engine(self, costs):
+    def start_on_slow_engine(self, costs, during=lambda _name: None):
         """Guarded start against calls taking ``costs`` seconds."""
         token = workspace_control.capture(self.path)
         signature = ("project", "work", "/synthetic/mountpoint", "home")
@@ -778,6 +783,7 @@ class RuntimeSafeguardTests(unittest.TestCase):
             if name in ("inspect", "volume") and "start" in dispatched:
                 name = "verify"
             dispatched.append(name)
+            during(name)
             return costs.get(name, costs.get("default", 0))
 
         scope = guard.Admission(
@@ -826,6 +832,88 @@ class RuntimeSafeguardTests(unittest.TestCase):
                     workspace_control.ControlError, "uncertain-control"
                 ):
                     workspace_control.require_certain(self.path)
+
+    def test_ctrl_c_and_hangup_wait_until_the_guarded_start_is_verified(self):
+        for number in (signal.SIGINT, signal.SIGHUP):
+            for moment in ("start", "verify"):
+                with self.subTest(number=number, moment=moment):
+                    self.setUp()
+                    shielded, uncertain = [], []
+
+                    def interrupt(name):
+                        if name == moment and not shielded:
+                            shielded.append(box._UNINTERRUPTIBLE.get())
+                            signal.raise_signal(number)
+
+                    def delivered(*_):
+                        uncertain.append(
+                            workspace_control.disposal_observation(self.path)[1]
+                        )
+
+                    previous = signal.signal(number, delivered)
+                    try:
+                        error, _ = self.start_on_slow_engine({}, interrupt)
+                    finally:
+                        signal.signal(number, previous)
+                    self.assertIsNone(error)
+                    self.assertEqual(shielded, [True])
+                    # Delivered once, and only after the fence was cleared.
+                    self.assertEqual(uncertain, [False])
+
+    def test_ctrl_c_during_guarded_start_does_not_leave_the_workspace_fenced(self):
+        def interrupt(name):
+            if name == "start":
+                signal.raise_signal(signal.SIGINT)
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.start_on_slow_engine({}, interrupt)
+        workspace_control.require_certain(self.path)
+
+    def test_ctrl_c_does_not_clear_the_fence_of_an_unverified_guarded_start(self):
+        def interrupt(name):
+            if name == "start":
+                signal.raise_signal(signal.SIGINT)
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.start_on_slow_engine({"verify": 16}, interrupt)
+        with self.assertRaisesRegex(
+            workspace_control.ControlError, "uncertain-control"
+        ):
+            workspace_control.require_certain(self.path)
+
+    def test_guarded_stop_also_stops_a_container_whose_start_was_cut_off(self):
+        state = {
+            "Status": "initialized",
+            "Running": False,
+            "Paused": False,
+            "Restarting": False,
+            "Pid": 123,
+            "ConmonPid": 124,
+        }
+        engine = {"PATH": "/usr/bin"}
+
+        def stop(*args, **_):
+            self.assertEqual(
+                args, ("--remote=false", "stop", "--time", "10", CONTAINER)
+            )
+            state.update(Status="exited", Pid=0, ConmonPid=0)
+
+        with (
+            patch.object(box, "find_workspace", return_value=(self.path, self.data)),
+            patch.object(guard, "load", return_value=self.record),
+            patch.object(
+                guard.entrypoint_migration, "engine_environment", return_value=engine
+            ),
+            patch.object(guard.entrypoint_migration, "require_local_engine"),
+            patch.object(
+                box,
+                "inspect_owned",
+                side_effect=lambda *_, **__: {"Id": CONTAINER, "State": dict(state)},
+            ),
+            patch.object(box, "podman", side_effect=stop) as podman,
+        ):
+            box._stop_selected(self.path, self.data, admitted=True)
+        podman.assert_called_once()
 
     def test_v2_staged_stop_does_not_dispatch_without_admission(self):
         data = {**self.data, guard.entrypoint_migration.RETIRE: {}}
@@ -2808,6 +2896,7 @@ class RuntimeSafeguardTests(unittest.TestCase):
         slot_name = ws_data["slot_volume"]
         self.assertTrue((proj / box.MARKER).is_file())
         self.assertIsNone(native_runtime_guard.load(ws_path))
+        (self.root / ws_data["home_volume"]).mkdir()
 
         podman_calls = []
 
@@ -2900,6 +2989,83 @@ class RuntimeSafeguardTests(unittest.TestCase):
         ):
             box.main(["purge", "--project", str(self.project), "-y"])
         rm_mock.assert_not_called()
+
+    def test_unfinished_slot_purge_needs_a_home_without_opencode_data(self):
+        def database(home):
+            (home / ".local/share/opencode").mkdir(parents=True)
+            (home / ".local/share/opencode/opencode.db").write_bytes(b"data")
+
+        def linked(home):
+            home.mkdir()
+            (home / ".local").symlink_to("/nowhere-on-the-host")
+
+        def image_files(home):
+            (home / ".local").mkdir(parents=True)
+            (home / ".profile").write_text("")
+
+        cases = (
+            ("database", database, [], False),
+            ("database-discarded", database, ["--discard-unsynced"], True),
+            ("link", linked, [], False),
+            ("not-on-this-host", lambda home: None, [], False),
+            ("image-files", image_files, [], True),
+            ("no-volume", None, [], True),
+            ("unfinished-restore", database, [], True),
+            # A failed inspection proves nothing, whatever it printed.
+            ("inspect-failed", image_files, [], False),
+        )
+        for name, prepare, options, removed in cases:
+            with self.subTest(name):
+                project = self.root / name
+                project.mkdir()
+                with patch.object(box, "state_root", return_value=self.root):
+                    path, data = box.create_workspace(
+                        project,
+                        "tumbleweed",
+                        extra=lambda ident: {
+                            "slot_volume": guard.runtime_slot.slot_volume_name(ident),
+                            "opencode_version": OLD,
+                            "ready": False,
+                            **(
+                                {"restore_incomplete": True}
+                                if name == "unfinished-restore"
+                                else {}
+                            ),
+                        },
+                    )
+                home = self.root / (name + "-volume")
+                if prepare:
+                    prepare(home)
+
+                def engine(*args, **kwargs):
+                    stdout, code = "", 0
+                    if args[:2] == ("volume", "exists"):
+                        code = 0 if prepare and args[2] == data["home_volume"] else 1
+                    elif args[:2] == ("volume", "inspect"):
+                        stdout = json.dumps([{"Mountpoint": str(home)}])
+                        code = 1 if name == "inspect-failed" else 0
+                    return SimpleNamespace(returncode=code, stdout=stdout)
+
+                refusal = ""
+                with (
+                    patch.object(box, "check_backend"),
+                    patch.object(box, "state_root", return_value=self.root),
+                    patch.object(box, "podman", side_effect=engine),
+                    patch.object(box, "inspect_owned", return_value=None),
+                    patch.object(box, "remove_resources") as remove,
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    try:
+                        box.main(["purge", "--project", str(project), "-y", *options])
+                    except box.BoxError as exc:
+                        refusal = str(exc)
+                self.assertEqual(remove.called, removed, refusal)
+                self.assertEqual(path.exists(), not removed)
+                if not removed:
+                    self.assertIn("nothing was deleted", refusal)
+                    self.assertIn("oc-box start --workspace " + data["id"], refusal)
+                    self.assertIn("--discard-unsynced", refusal)
+                    self.assertIn("--discard-guarded", refusal)
 
     def test_retry_without_runtime_slots_validates_options_release_and_engine_before_create_container(
         self,
