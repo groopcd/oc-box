@@ -1844,6 +1844,18 @@ def _size(value):
     return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
 
 
+def left_out_text(count):
+    """The line that stands for ``count`` messages missing from what was said."""
+    many = f"{count} earlier message{'s are' if count > 1 else ' is'}"
+    return f"{many} not listed here; the agents' timelines have them."
+
+
+_LEFT_OUT = re.compile(
+    r"([0-9]+) earlier (?:message is|messages are) not listed here; "
+    r"the agents' timelines have them\."
+)
+
+
 def fit_run(run):
     """A copy of a run view that fits an ``orch_run`` reply.
 
@@ -1894,8 +1906,21 @@ def fit_run(run):
             trim(review["findings"])
     for review in result.get("reviews", []):
         trim(review["findings"])
-    # Last, so that the reply can still be sent: what was said, newest first.
-    trim(result.get("said", []))
+    # Last, so that the reply can still be sent: what was said, oldest first,
+    # added to the count of those already missing.
+    if size > limit and (said := result.get("said")):
+        gone = 0
+        for index, text in enumerate(said):
+            if found := _LEFT_OUT.fullmatch(text):
+                gone = int(found[1])
+                size -= _size(said.pop(index)) + bool(said)
+                break
+        size += _size(left_out_text(len(said) + gone)) + 1
+        while size > limit and said:
+            size -= _size(said.pop(0)) + bool(said)
+            gone += 1
+        if gone:
+            said.insert(0, left_out_text(gone))
     return run
 
 

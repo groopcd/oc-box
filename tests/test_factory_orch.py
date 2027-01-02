@@ -4304,6 +4304,46 @@ class SafetyTests(OrchestratorCase):
         self.assertLess(size, protocol.LARGE_REPLY_LIMIT)
         self.assertTrue(fitted["truncated"])  # so the screens refuse to apply
 
+    def test_what_is_dropped_so_that_a_reply_fits_is_counted_oldest_first(self):
+        run_id = self.building()
+        self.finish_builders(run_id)
+        self.in_state(run_id, "ready")
+        run = self.call("orch_run", run_id=run_id, messages=True)["run"]
+        sent = [f"Message to t1: {n:02} " + "x" * 16_000 for n in range(40)]
+        for already in (0, 8):
+            with self.subTest(already=already):
+                run["result"]["said"] = [
+                    *factory_orch._left_out(SimpleNamespace(untold=already)),
+                    *sent,
+                ]
+                note, *listed = protocol.fit_run(run)["result"]["said"]
+                self.assertLess(len(listed), len(sent))
+                self.assertEqual(listed, sent[-len(listed) :])
+                gone = already + len(sent) - len(listed)
+                self.assertTrue(
+                    note.startswith(f"{gone} earlier messages are not listed"), note
+                )
+
+    def test_show_says_when_detail_is_left_out(self):
+        run = collections.defaultdict(
+            lambda: None,
+            id="F-" + "0" * 16,
+            state="ready",
+            warnings=[],
+            agents=[],
+            requests=[],
+            notes=[],
+            stages=[],
+        )
+        for cut in (False, True):
+            with self.subTest(cut=cut):
+                run["truncated"] = cut
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    factory_cli._print_run(protocol, run)
+                said = "some detail is left out" in output.getvalue()
+                self.assertEqual(said, cut)
+
     def test_a_run_grant_allows_only_the_configuration_files_it_names(self):
         run_id = self.building()
         self.ask("per_1", [".opencode/plugins/a.js"], save=["*"], action="edit")

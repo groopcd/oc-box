@@ -5434,10 +5434,7 @@ def _told(run, text):
 
 
 def _left_out(run):
-    if not run.untold:
-        return ()
-    many = f"{run.untold} earlier message{'s are' if run.untold > 1 else ' is'}"
-    return (f"{many} not listed here; the agents' timelines have them.",)
+    return (protocol.left_out_text(run.untold),) if run.untold else ()
 
 
 def _users_words(run, messages=False):
