@@ -1240,6 +1240,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     revert is in progress, a changed path is edited, staged or obstructed, or a
     file cannot be replaced safely. Never write through links, into `.git`, or
     into submodules.
+  - Compare names as filesystems that ignore case read them
+    (`factory_result.folded_name`, `fs_path`, `fs_name`), never as spelled:
+    path refusals, repository-layout and link checks, review flags and
+    required-check globs. The derive script in the sandbox repeats the rule.
   - Lock and journal inside the Git folder, synced before the first change. Move
     originals aside by rename and add new files by hard link, so nothing is
     overwritten. Rollback is uninterruptible, works from the journal and the

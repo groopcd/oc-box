@@ -253,6 +253,12 @@ shell, because full Chromium cannot start there. Save them on the host with
 safety, and agent code drew the pictures:
 references/commands/factory-screenshot-checks.md.
 
+**Factory and a project on a filesystem that ignores case** (a case-folding
+folder, an NTFS or Windows drive, also under WSL 2, some network shares).
+Factory's refusals and flags treat names that differ in case as one. Development releases up to
+`v2.1.1098.dev0` did not and could write a disguised Git folder there: have the
+user upgrade before they apply.
+
 **A Factory apply did not finish.** `oc-box factory status` lists it with its
 `oc-box factory recover RUN_ID` command, even after the window that started
 Factory is gone. Open the workspace with `oc-box start` first:

@@ -2794,7 +2794,8 @@ whose checks failed or whose verification did not finish loses the work it keeps
 Without `--confirm` they only say
 what would go. A run that is unfinished, waits
 to be applied or still needs recovery is never removed: discard a waiting one
-first. Neither command changes your checkout. `clear-finished` also removes the
+first. A run you just stopped can be removed once it has closed. Neither command
+changes your checkout. `clear-finished` also removes the
 program folders that earlier releases left in the workspace home (and under
 `/root`, where `v2.1.338.dev0` kept them), where no process can still be using
 them. With no finished run to remove, a running coordinator does that once.
@@ -3087,9 +3088,13 @@ ignore rules, files your ignore rules hide, and content that is binary or too
 large to show. Read them; applying then needs `--ack-flags`. At most 100 flagged
 entries are listed, most pressing first, with folders of many files summed up.
 You can still apply when there are more, and the diff shows every changed file,
-binary and very large ones by size and hash. A submodule change, an unsafe path
-or a link leaving the project fails the run. So does a result over one of these
-limits, and the run says which:
+binary and very large ones by size and hash.
+
+Names are compared as a filesystem that ignores case reads them, for these flags
+and refusals alike. A submodule change, an unsafe path such as one into `.git`
+however it is spelled, a folder that Git would treat as a repository or a link
+leaving the project fails the run. So does a result over one of these limits, and
+the run says which:
 
 * more than 20,000 changed files, or 100,000 changed folders;
 * a changed path more than 256 folders deep or over 4,096 bytes long. `apply`
@@ -3180,8 +3185,8 @@ This fixes which command runs, not what the project's code does when it runs: a
 `Makefile`, `conftest.py` or a module the agents wrote, which shadows the tool,
 can make a check pass. `--protect GLOB` helps: a change to a matching path, added,
 changed, deleted or renamed, is flagged `required-check`, listed first and needs
-`--ack-flags` before apply. `*` also matches `/`, and each check takes at most
-eight globs. The reviewers and the other flags help too.
+`--ack-flags` before apply. `*` also matches `/`, case does not matter, and each
+check takes at most eight globs. The reviewers and the other flags help too.
 
 Applying reads your checks again. Every check required now, with the command and
 globs it has now, must be among those the run passed on the result being applied,
