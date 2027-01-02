@@ -4370,13 +4370,10 @@ options and from the dashboard too, refuses and deletes nothing while:
    • **Factory's coordinator is still running,** so its results could
      change.  It ends by itself soon after the workspace closes.  If it
      does not, run ‘oc-box stop’, wait a minute, then purge again.
-     Where that coordinator is the only thing in the way and a process
-     is seen to hold its lock, ‘purge’ names it, to end with ‘kill’ (or
-     ‘kill -9’) if it does not answer.  Ending it deletes nothing, and
-     ‘purge’ then checks everything again.  Beside another reason above,
-     ‘purge’ names no process, because the coordinator may be at work,
-     on an apply for instance; restarting the computer ends one that is
-     stuck.  While ‘purge’ works, no coordinator can start.
+     ‘purge’ never asks you to end a process: it may be applying, or be
+     another purge.  Restarting the computer ends one that is stuck and
+     loses no work; ‘purge’ then checks everything again.  While ‘purge’
+     works, no coordinator can start.
 
 ‘--all’ deletes the project folder, so it applies the same to every
 other workspace whose project is inside that folder, naming the
@@ -9438,20 +9435,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7295
 Node: Commands13472
-Node: Options324796
-Node: Lifecycle and persistence436113
-Node: Distribution images439794
-Node: Sessions and recovery445453
-Node: Devices and host permissions453123
-Node: Resource reports455480
-Node: Configuration and environment458460
-Node: Files479651
-Node: Exit status490649
-Node: Examples492057
-Node: Troubleshooting494225
-Node: Installation and manuals509671
-Node: Authors and license520462
-Node: See also521069
+Node: Options324549
+Node: Lifecycle and persistence435866
+Node: Distribution images439547
+Node: Sessions and recovery445206
+Node: Devices and host permissions452876
+Node: Resource reports455233
+Node: Configuration and environment458213
+Node: Files479404
+Node: Exit status490402
+Node: Examples491810
+Node: Troubleshooting493978
+Node: Installation and manuals509424
+Node: Authors and license520215
+Node: See also520822
 
 End Tag Table
 
