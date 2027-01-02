@@ -216,30 +216,6 @@ def _holders(lock):
     return found
 
 
-def _serves(process):
-    """Whether ``process`` was started as a Factory coordinator."""
-    try:
-        argv = Path(f"/proc/{process}/cmdline").read_bytes().split(b"\0")
-    except OSError:
-        return False
-    return (b"factory", b"serve") in zip(argv, argv[1:])
-
-
-def _stuck_advice(lock):
-    """How to end a coordinator that holds ``lock``, or None where none is seen
-    to. Only for where the lock alone keeps purge back: beside another reason the
-    coordinator may well be at work, on an apply for instance."""
-    if not (found := [process for process in _holders(lock) if _serves(process)]):
-        return None
-    processes = " ".join(found)
-    return (
-        f"If it does not answer, it is stuck: process {processes} holds {lock}. "
-        f"End it with 'kill {processes}', or 'kill -9 {processes}' if it stays, "
-        "then purge again. That deletes nothing: purge looks again, and still "
-        "refuses while an apply is unfinished or results are not applied."
-    )
-
-
 @contextlib.contextmanager
 def _coordinator_held_off(path, ident):
     """Take the lock a coordinator holds while it serves, until the caller is
@@ -263,29 +239,16 @@ def _coordinator_held_off(path, ident):
         except FileNotFoundError:  # no registration left, so nothing to serve
             pass
         except BlockingIOError:
-            found = _holders(lock)
-            if found and not any(map(_serves, found)):
-                # Another purge, say, halfway through deleting: never to be ended.
-                reason = (
-                    f"Nothing was deleted: Factory's lock of workspace {ident} is "
-                    "held by its coordinator or by another command, such as a purge. "
-                    "Wait for it to finish; a coordinator ends soon after the "
-                    f"workspace closes, or with 'oc-box stop --workspace {ident}'. "
-                    "Then purge again."
-                )
-            else:
-                reason = (
-                    "Nothing was deleted: Factory's coordinator of workspace "
-                    f"{ident} is still running, so its results could change. It ends "
-                    "by itself soon after the workspace closes. If it does not, run "
-                    f"'oc-box stop --workspace {ident}', wait a minute, then purge "
-                    "again."
-                )
-                advice = _stuck_advice(lock) or (
-                    "If it still runs then, restart this computer, which releases "
-                    f"{lock}."
-                )
-                reason = f"{reason}\n{advice}"
+            # Never advice to end a process: the holder may be applying, or be
+            # another purge halfway through deleting.
+            reason = (
+                f"Nothing was deleted: Factory's coordinator of workspace {ident} "
+                "is still running, or another command such as a purge is using its "
+                "lock, so its results could change. Wait for it to finish; a "
+                "coordinator ends soon after the workspace closes, or with "
+                f"'oc-box stop --workspace {ident}'. Then purge again. If nothing "
+                f"answers and {lock} stays held, restarting this computer releases it."
+            )
         except OSError as error:
             reason = (
                 f"Nothing was deleted: purge cannot take Factory's lock {lock} "
@@ -329,7 +292,7 @@ def held_for_purge(path, data, *, discard, everything=False):
                     registrations += _workspaces_inside(path, data["project"])
             for registration, row in registrations:
                 lock = registration.parent / "factory" / "lock"
-                if any(map(_serves, _holders(lock))):
+                if _holders(lock):
                     reason = (
                         f"{reason}\nIf Factory of workspace {row['id']} does not "
                         "answer, run 'oc-box stop --workspace "

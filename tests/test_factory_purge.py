@@ -250,11 +250,13 @@ class PurgeTests(CheckoutFixture):
         process.kill()
         process.wait()
 
-    def test_a_stuck_coordinator_is_named_and_purge_works_once_it_is_ended(self):
+    def test_a_stuck_coordinator_has_a_way_out_without_naming_anything_to_end(self):
         self.save(run_facts(KEPT, "building"))
         process = self.stuck_coordinator()
         message = self.refused()
-        self.assertIn(f"'kill -9 {process.pid}'", message)
+        self.assertNotIn("kill", message)
+        self.assertNotIn(str(process.pid), message)
+        self.assertIn("restarting this computer", message)
         self.end(process)
         self.gone()
 
@@ -283,8 +285,7 @@ class PurgeTests(CheckoutFixture):
         message = self.refused()
         self.assertNotIn("kill", message)
         self.assertNotIn(str(process.pid), message)
-        self.assertNotIn("restart", message)
-        self.assertIn("Wait for it to finish", message)
+        self.assertIn("another command such as a purge", message)
 
     # ---- what --all deletes besides this workspace --------------------------------
     def repository(self, folder):

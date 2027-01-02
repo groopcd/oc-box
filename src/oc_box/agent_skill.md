@@ -70,9 +70,8 @@ applied and names the runs; `oc-box factory show RUN_ID` says how to apply them.
 refuses too while an apply to the checkout has not finished, which that option
 does not override: have the user run `oc-box factory recover RUN_ID` first, and
 follow what the refusal prints if that cannot run. It also refuses while
-Factory's coordinator still runs (wait, or `oc-box stop`). Where that is the only
-reason, the refusal may name a process to end for a stuck one, which deletes
-nothing; never suggest ending one otherwise. `--all`
+Factory's coordinator still runs (wait, or `oc-box stop`; restarting the computer
+ends a stuck one). Never suggest killing a process for it. `--all`
 checks the workspaces and repositories inside the project folder in the same way.
 
 A **standalone** workspace (`oc-box create --standalone`) has no host copy of its
