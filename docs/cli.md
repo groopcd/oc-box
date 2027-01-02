@@ -806,10 +806,13 @@ Package installation inside a new or recreated container can be interrupted
 with Ctrl-C. The next start or `sync` repairs what that usually leaves in the
 package manager and finishes installing. This covers Ubuntu, Debian, openSUSE
 and Arch; interrupted installations on Fedora and Alpine have not been tested.
-On openSUSE and Arch a package's own setup script that was cut off may not run
-again: if the container then misbehaves, `reset` rebuilds it. On Arch, a kill while core libraries are being upgraded can
-leave the container unable to run any command, which only `reset` fixes. Until
-the installation has finished, plain `purge` refuses and says to run `sync`.
+Run that first; `reset` is still needed in two cases. On openSUSE and Arch a
+package's own setup script that was cut off may not run again: if the container
+misbehaves after the repair, `reset` rebuilds it. On Arch, a kill while core
+libraries are being upgraded can leave the container unable to run any command,
+which only `reset` fixes. Until the installation has finished, plain `purge` of a
+host-linked workspace refuses and says to run `sync`. A standalone workspace has
+no such check: `purge` removes it, conversations included.
 
 For V2, this command records stop intent before waiting for a private transition
 lock (up to 45 seconds). On a very slow machine, a start that `sync --persisted`,
@@ -3880,6 +3883,8 @@ and names the remedy when:
 
 * the container is missing, for example after `podman system prune`: run
   `oc-box sync`, which recreates it, then purge again;
+* the container's package installation has not finished: run `oc-box sync`,
+  which finishes it, then purge again;
 * the container is missing and `oc-box` no longer recognises the directory as
   this workspace's, because its `.oc-box-id` is gone or unreadable or its
   identity changed: run `oc-box repair`, then `oc-box sync`, then purge again;
@@ -6445,10 +6450,10 @@ and does not apply to attach-only clients or `reset`.
 Because the guard cannot be switched off, enrolling a workspace needs a computer
 where `oc-box` could later purge it: a local rootless Podman 6.2.0 or 6.2.1
 overlay/SQLite store, and host Python 3.11 or later. Elsewhere the start is
-refused, names the reason, including your Podman version, and leaves the guard
-off. A workspace enrolled by an earlier release keeps starting. Replacing a
-legacy container switches the guard on too; that still runs elsewhere, with a
-note, because the workspace could not start without it.
+refused, names the reason (with your version, if Podman is the reason) and leaves
+the guard off. A workspace enrolled by an earlier release keeps starting.
+Replacing a legacy container switches the guard on too; that still runs
+elsewhere, with a note, because the workspace could not start without it.
 
 ### --runtime-slots
 

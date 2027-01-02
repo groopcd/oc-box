@@ -56,9 +56,10 @@ Conversations from any other folder are never copied; plain `purge` lists them
 `opencode session export ID > FILE` in `oc-box terminal` while the workspace is open
 (1.x: `opencode export`, while it is closed).
 It likewise refuses when it cannot copy the history first:
-the container or project folder is missing, the folder is no longer recognised
-as the workspace's, host OpenCode is missing or a different major version, or
-the final sync fails. It also refuses for a `--runtime-slots` workspace whose
+the container or project folder is missing, the container's package
+installation has not finished, the folder is no longer recognised as the
+workspace's, host OpenCode is missing or a different major version, or the final
+sync fails. It also refuses for a `--runtime-slots` workspace whose
 setup is recorded as unfinished but that holds OpenCode data. Have the user
 follow the remedy it prints (usually `oc-box sync`, or `oc-box repair` and then
 `sync`; for the unfinished setup `oc-box start`, exit, then
@@ -175,9 +176,10 @@ and do not delete control files.
 
 **Start or sync fails while installing packages after a Ctrl+C.** Run
 `oc-box sync` (or `oc-box`) again: it usually repairs the half-done package state on
-Ubuntu, Debian, openSUSE and Arch. Do not suggest `purge`, and suggest `reset`
-only if nothing in an Arch container can run any more. Fedora and
-Alpine have not been tested for this.
+Ubuntu, Debian, openSUSE and Arch. Do not suggest `purge`. `reset` is still
+needed only if an openSUSE or Arch container misbehaves after that repair (a
+package's setup script that was cut off may not run again), or if nothing in an
+Arch container can run any more. Fedora and Alpine have not been tested for this.
 
 **Change limits without rebuilding.** Exit OpenCode, `oc-box stop`, then for
 example `oc-box reset --memory 16g`, then `oc-box`.

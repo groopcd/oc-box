@@ -1449,7 +1449,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   leaves (dpkg's half-done transaction, zypper's stale PID lock, pacman's lock
   and half-written database entries), does nothing for it on a clean system,
   and never removes a lock while that manager runs. Fedora and Alpine are
-  untested. Plain purge of a container that is not `ready` names `sync`.
+  untested. Plain purge of a host-linked container that is not `ready` names
+  `sync`; a standalone purge has no final sync and does not check.
 - **Plain purge never discards unsynced conversations on its own:** whenever no
   final sync can run or it fails, keep everything unless `--discard-unsynced`
   was given; an interrupt is never treated as a failed sync. A successful sync
