@@ -118,7 +118,8 @@ REASONS = {
     "submodule": "Apply does not change submodules or nested repositories.",
     "bare": "A change would leave a folder that Git treats as a repository.",
     "symlink": "A path or link target goes through a symbolic link or leaves the project.",
-    "filesystem": "The affected files cannot be replaced safely on this filesystem.",
+    "filesystem": "The affected files cannot be replaced safely: they have "
+    "another owner, or are on another filesystem or mount.",
     "attributes": "Access rules or attributes of the files could not be kept.",
     "limit": "The changes are too large or too deeply nested to apply safely.",
     "large": "A file to be changed is over 256 MiB in your checkout, too large to "
