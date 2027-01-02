@@ -2151,7 +2151,8 @@ class Orchestrator:
             )
             with self.lock:
                 self._close_link(run, keep=True)  # the first pass's, if still here
-                run.link = link
+                # That one ending while this one started says nothing of this one.
+                run.link, run.link_lost = link, False
                 if run.cancelled:
                     self._close_link(run, keep=True)
                     raise _Cancelled

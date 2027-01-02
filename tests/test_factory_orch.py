@@ -2463,9 +2463,9 @@ class AskFirstTests(OrchestratorCase):
         answered_over_ssh(self, run_id, first, "Use sums.")
         self.answer(run_id, second, message="Dos.")
         self.in_state(run_id, "ready")
-        log = self.call(
-            "orch_transcript", run_id=run_id, agent_id="planner", offset=0
-        )["entries"]
+        log = self.call("orch_transcript", run_id=run_id, agent_id="planner", offset=0)[
+            "entries"
+        ]
         logged = [entry["text"] for entry in log if entry["kind"] == "status"]
         self.assertIn("The SSH view answered a question. Use sums.", logged)
         self.assertIn("You answered a question. Dos.", logged)
@@ -3246,9 +3246,17 @@ class ScreenshotTests(OrchestratorCase):
         self.assertEqual(base64.b64decode(reply["data"]), self.PNG)
         self.assertIsNone(reply["next"])
         for changes in ({"number": 2}, {"check": "Over"}, {"offset": 10**6}):
-            self.refused("not-found", "orch_shot", **{
-                "run_id": run_id, "check": "Unit", "number": 0, "offset": 0, **changes
-            })
+            self.refused(
+                "not-found",
+                "orch_shot",
+                **{
+                    "run_id": run_id,
+                    "check": "Unit",
+                    "number": 0,
+                    "offset": 0,
+                    **changes,
+                },
+            )
         self.call("orch_discard", run_id=run_id)
         with self.assertRaises(factory_client.FactoryError):
             self.shot(run_id)
@@ -5305,7 +5313,10 @@ class FixRoundTests(FixRoundCase):
         # The run reads ready or failed before the thread that made it is over,
         # and that thread's last step closes an engine: never the round's.
         phases = factory_orch.Orchestrator._phases
-        for name, made in (("ready", {"findings": True}), ("check", {"check": "failed"})):
+        for name, made in (
+            ("ready", {"findings": True}),
+            ("check", {"check": "failed"}),
+        ):
             with self.subTest(name):
                 release, self.engines.hold = threading.Event(), set()
 
@@ -5331,6 +5342,33 @@ class FixRoundTests(FixRoundCase):
                 if its_engine is not None:  # and it is not left open
                     self.until(lambda: its_engine.closed)
                 self.call("orch_discard", run_id=run_id)
+
+    def test_the_earlier_engine_ending_while_a_round_starts_does_not_fail_it(self):
+        phases = factory_orch.Orchestrator._phases
+        engine = factory_orch.Orchestrator._engine
+        release, self.engines.hold = threading.Event(), set()
+
+        def held(orchestrator, run):
+            phases(orchestrator, run)
+            release.wait(10)
+
+        with patch.object(factory_orch.Orchestrator, "_phases", held):
+            run_id = self.done(findings=True)
+            run = self.orchestrator.runs[run_id]
+            first, earlier = self.orchestrator._drivers[-1], run.link
+            self.assertIsNotNone(earlier)
+
+            def started(orchestrator, *args, **kwargs):
+                made = engine(orchestrator, *args, **kwargs)
+                earlier.on_exit(earlier)  # before the round takes its place
+                return made
+
+            with patch.object(factory_orch.Orchestrator, "_engine", started):
+                self.fix(run_id)
+                self.until(lambda: not run.driving)
+            release.set()
+            first.join(10)
+        self.assertEqual(self.viewed(run_id)["round"]["outcome"], "adopted")
 
     def test_a_failing_check_becomes_appliable_after_one_fix_the_user_starts(self):
         run_id = self.done(check="failed")
@@ -7600,6 +7638,7 @@ class WindowClosedTests(StoredResultsCase):
         self.shut_down()
         self.assertIn(command, self.status())
         self.assertEqual(listed(), [(run_id, True)])
+
     def test_status_and_refusals_say_why_it_is_still_there(self):
         run_id = self.ready()
         state_root = self.root / "state"
