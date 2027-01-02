@@ -222,7 +222,7 @@ class PurgeTests(CheckoutFixture):
         self.gone(on_stop=lambda _data: self.cannot_serve(self.path))
         self.stop.assert_called_once()
 
-    def stuck_coordinator(self):
+    def stuck_coordinator(self, path=None):
         """A process of its own that holds the coordinator's lock and hangs."""
         code = (
             "import signal, sys, time\n"
@@ -236,7 +236,7 @@ class PurgeTests(CheckoutFixture):
             "    time.sleep(600)\n"
         )
         process = subprocess.Popen(
-            [sys.executable, "-B", "-c", code, str(self.path)],
+            [sys.executable, "-B", "-c", code, str(path or self.path)],
             stdout=subprocess.PIPE,
             text=True,
         )
@@ -295,6 +295,11 @@ class PurgeTests(CheckoutFixture):
         staging.mkdir(parents=True)
         (staging / "journal").write_text("{")
         return staging
+
+    def test_all_names_a_stuck_coordinator_inside_beside_another_reason(self):
+        path, _ = self.nested(run_facts(READY, "ready"))
+        process = self.stuck_coordinator(path)
+        self.assertIn(f"'kill -9 {process.pid}'", self.refused(all=True))
 
     def test_all_keeps_the_results_of_a_workspace_inside_the_project(self):
         path, data = self.nested(run_facts(READY, "ready"))
