@@ -4775,10 +4775,10 @@ accepted, by the same [rule as for history](#--live-history-sync).
 Because the guard cannot be switched off, enrolling a workspace needs a computer
 where `oc-box` could later purge it: a local rootless Podman 6.2.0
 overlay/SQLite store, and host Python 3.11 or later. Elsewhere the start is
-refused, names the reason and leaves the guard off. A workspace enrolled by an
-earlier release keeps starting. Replacing a legacy container switches the guard
-on too; that still runs elsewhere, with a note, because the workspace could not
-start without it.
+refused, names the reason, including your Podman version, and leaves the guard
+off. A workspace enrolled by an earlier release keeps starting. Replacing a
+legacy container switches the guard on too; that still runs elsewhere, with a
+note, because the workspace could not start without it.
 
 ### --runtime-slots
 
