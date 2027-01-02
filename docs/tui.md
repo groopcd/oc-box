@@ -728,11 +728,18 @@ exclusive physical usage or quota headroom.
 project identity. Type the full workspace-specific confirmation. The same pinned
 runtime then uses normal CLI purge checks and its exclusive lock. Existing owners
 and attached clients must exit first; no forced shutdown or lock bypass is added.
-Plain purge can briefly start the existing container for final history sync.
-If it cannot copy the history first, or finds conversations that sync does not
-cover, it removes nothing; run `oc-box purge` in a terminal to see why. An
-unfinished restore is removed without copying its history. The dashboard never
-passes `--discard-unsynced`; use the [CLI](cli.md#purge) for that.
+Plain purge can briefly start the existing container for final history sync, and
+removes nothing if it cannot copy the history or finds conversations that sync
+does not cover. An unfinished restore is removed without copying its history.
+The dashboard does not offer
+[`--discard-unsynced`](cli.md#purge); use the command line for that.
+
+A purge refused before anything was removed shows **Workspace purge refused** and
+says that nothing was deleted. The notice does not repeat the command's message:
+run `oc-box purge --workspace ID` in a host terminal to see the reason and the
+remedy. A failure once removal was requested, or an interrupt, shows an
+unverified outcome instead; inspect the workspace before retrying.
+
 Project files, host conversations and verified archive recovery provenance are
 retained; the UI never adds the project/history deletion flags. It does not prune
 shared images, caches, global vaults or retired provenance.
