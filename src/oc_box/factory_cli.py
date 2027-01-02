@@ -555,6 +555,12 @@ def _print_run(protocol, run):
         )
     if result := run["result"]:
         _print_result(protocol, run, result)
+    if run["truncated"]:
+        whole = f" 'oc-box factory diff {run['id']}' shows every change."
+        print(
+            "Too long to show whole: some detail is left out."
+            + (whole if result else "")
+        )
     for kind, words in (
         ("fix", "Start a fix round"),
         ("move", "Move it onto your newer commit"),
