@@ -51,6 +51,93 @@ class DependencyTests(unittest.TestCase):
                 )
                 self.assertEqual(box.DISTROS[distro][1], deps.baseline_install(distro))
 
+    def run_setup(self, distro, root, **managers):
+        """Run the real setup command with stand-in package managers and paths."""
+        command = deps.baseline_install(distro)
+        for path in ("/run/zypp.pid", "/var/lib/", "/proc/"):
+            command = command.replace(path, str(root) + path)
+        (root / "bin").mkdir(exist_ok=True)
+        for name, body in managers.items():
+            script = root / "bin" / name.replace("_", "-")
+            script.write_text("#!/bin/sh\n" + body + "\n")
+            script.chmod(0o755)
+        return subprocess.run(
+            ["/bin/sh", "-ec", command],
+            cwd=root,
+            env={"PATH": f"{root / 'bin'}:/usr/bin:/bin", "STATE": str(root)},
+            capture_output=True,
+            timeout=60,
+        ).returncode
+
+    def test_setup_repairs_a_dpkg_transaction_that_was_killed(self):
+        managers = {
+            "dpkg": 'case "$*" in\n'
+            '*"--configure -a") rm -f "$STATE/interrupted"; [ ! -e "$STATE/half" ];;\n'
+            '*" -i "*) rm "$STATE/half";;\n'
+            "esac",
+            "dpkg_query": '[ ! -e "$STATE/half" ] || echo reinstreq libnode:amd64\n'
+            "echo ok libc6:amd64",
+            "apt_get": 'echo "$*" >>"$STATE/apt"\n'
+            'case "$1" in\n'
+            "update) exit 0;;\n"
+            'download) : >"$2.deb"; exit 0;;\n'
+            "esac\n"
+            '[ ! -e "$STATE/interrupted" ] && [ ! -e "$STATE/half" ] || exit 100',
+        }
+        for distro in ("ubuntu", "debian"):
+            with self.subTest(distro=distro), tempfile.TemporaryDirectory() as name:
+                root = Path(name)
+                (root / "interrupted").touch()
+                (root / "half").touch()
+                self.assertEqual(self.run_setup(distro, root, **managers), 0)
+                calls = (root / "apt").read_text()
+                self.assertIn("download libnode:amd64", calls)
+                self.assertIn("--no-remove --fix-broken", calls)
+                (root / "apt").unlink()
+                self.assertEqual(self.run_setup(distro, root, **managers), 0)
+                self.assertNotIn("download", (root / "apt").read_text())
+
+    def test_setup_clears_a_zypper_lock_only_when_no_zypper_is_running(self):
+        managers = {"zypper": '[ ! -e "$STATE/run/zypp.pid" ] || exit 7'}
+        for distro in ("tumbleweed", "leap"):
+            with self.subTest(distro=distro), tempfile.TemporaryDirectory() as name:
+                root = Path(name)
+                (root / "run").mkdir()
+                (root / "run/zypp.pid").write_text("3\n")
+                running = root / "proc/3/comm"
+                running.parent.mkdir(parents=True)
+                running.write_text("zypper\n")
+                self.assertEqual(self.run_setup(distro, root, **managers), 7)
+                running.write_text("sh\n")
+                self.assertEqual(self.run_setup(distro, root, **managers), 0)
+
+    def test_setup_reinstalls_what_a_killed_pacman_left_half_written(self):
+        pacman = (
+            '[ ! -e "$STATE/var/lib/pacman/db.lck" ] || exit 1\n'
+            'echo "$*" >"$STATE/pacman"; [ ! -e "$STATE/offline" ]'
+        )
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            local = root / "var/lib/pacman/local"
+            (local / "bash-5.3-1").mkdir(parents=True)
+            for file in ("desc", "files"):
+                (local / "bash-5.3-1" / file).write_text("data\n")
+            self.assertEqual(self.run_setup("arch", root, pacman=pacman), 0)
+            self.assertNotIn("overwrite", (root / "pacman").read_text())
+            (local / "python-pip-3.14.1-2").mkdir()
+            (root / "var/lib/pacman/db.lck").touch()
+            (root / "offline").touch()
+            self.assertEqual(self.run_setup("arch", root, pacman=pacman), 1)
+            # A repair that fails must not forget what still needs reinstalling.
+            (root / "offline").unlink()
+            self.assertEqual(self.run_setup("arch", root, pacman=pacman), 0)
+            call = (root / "pacman").read_text().split()
+            self.assertIn("--overwrite=*", call)
+            self.assertEqual(call[-1], "python-pip")
+            self.assertFalse((local / "python-pip-3.14.1-2").exists())
+            self.assertTrue((local / "bash-5.3-1/desc").exists())
+            self.assertFalse((root / "var/lib/oc-box-reinstall").exists())
+
     def test_os_release_recognition_never_uses_workspace_default_or_shell_eval(self):
         with tempfile.TemporaryDirectory() as temporary:
             release = Path(temporary) / "os-release"

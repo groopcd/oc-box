@@ -910,6 +910,15 @@ next start stop it and carry on, keeping the container.  A removal cut
 off anyway leaves it ‘removing’; oc-box does not repeat the removal
 itself but prints the ‘podman rm --force’ command that finishes it.
 
+Package installation inside a new or recreated container can be
+interrupted with Ctrl-C. The next start or ‘sync’ repairs what that
+leaves in the package manager and finishes installing, so ‘reset’ is not
+needed.  This covers Ubuntu, Debian, openSUSE and Arch; interrupted
+installations on Fedora and Alpine have not been tested.  On Arch, a
+kill while core libraries are being upgraded can leave the container
+unable to run any command, which only ‘reset’ fixes.  Until the
+installation has finished, plain ‘purge’ refuses and says to run ‘sync’.
+
 For V2, this command records stop intent before waiting for a private
 transition lock (up to 45 seconds).  On a very slow machine, a start
 that ‘sync --persisted’, recovery or guarded startup is still making can
@@ -9345,20 +9354,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7239
 Node: Commands13416
-Node: Options319854
-Node: Lifecycle and persistence430436
-Node: Distribution images434117
-Node: Sessions and recovery439776
-Node: Devices and host permissions447446
-Node: Resource reports449803
-Node: Configuration and environment452783
-Node: Files473974
-Node: Exit status484972
-Node: Examples486380
-Node: Troubleshooting488548
-Node: Installation and manuals503994
-Node: Authors and license514785
-Node: See also515392
+Node: Options320423
+Node: Lifecycle and persistence431005
+Node: Distribution images434686
+Node: Sessions and recovery440345
+Node: Devices and host permissions448015
+Node: Resource reports450372
+Node: Configuration and environment453352
+Node: Files474543
+Node: Exit status485541
+Node: Examples486949
+Node: Troubleshooting489117
+Node: Installation and manuals504563
+Node: Authors and license515354
+Node: See also515961
 
 End Tag Table
 

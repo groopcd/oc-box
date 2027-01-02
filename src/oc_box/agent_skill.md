@@ -169,6 +169,12 @@ a half-started container (`initialized`) and keeps it. If a removal was cut off,
 oc-box prints the `podman rm --force` command to run on the host, then
 `oc-box sync`. Do not suggest `reset` or `purge` for either.
 
+**Start or sync fails while installing packages after a Ctrl+C.** Run
+`oc-box sync` (or `oc-box`) again: it repairs the half-done package state on
+Ubuntu, Debian, openSUSE and Arch. Do not suggest `purge`, and suggest `reset`
+only if nothing in an Arch container can run any more. Fedora and
+Alpine have not been tested for this.
+
 **Change limits without rebuilding.** Exit OpenCode, `oc-box stop`, then for
 example `oc-box reset --memory 16g`, then `oc-box`.
 

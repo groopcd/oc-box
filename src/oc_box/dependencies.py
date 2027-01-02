@@ -227,22 +227,59 @@ def install_commands(distro, keys):
 
 
 def baseline_install(distro):
-    """Existing automatic container setup, using the same tested providers."""
+    """Existing automatic container setup, using the same tested providers.
+
+    Ctrl+C during setup kills the package manager, and what it leaves behind
+    makes every later attempt fail. Each repair does nothing on a clean system.
+    """
     packages = package_names(distro, BASELINE)
+    suffix = ""
     if distro in ("tumbleweed", "leap"):
-        prefix = "zypper -n refresh && zypper -n install "
+        # After a restart the stale lock's PID belongs to another process.
+        prefix = (
+            "grep -qsx zypper /proc/[0-9]*/comm || rm -f /run/zypp.pid; "
+            "zypper -n refresh && zypper -n install "
+        )
     elif distro in ("ubuntu", "debian"):
-        prefix = "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "
+        # apt cannot fetch a package dpkg was unpacking while others have unmet
+        # dependencies, so its archive is handed to dpkg directly.
+        prefix = (
+            "export DEBIAN_FRONTEND=noninteractive; "
+            "dpkg --force-confdef --force-confold --configure -a || :; "
+            "apt-get update && { "
+            "broken=$(dpkg-query -W -f='${db:Status-Eflag} ${binary:Package}\\n' "
+            "| sed -n 's/^reinstreq //p'); "
+            '[ -z "$broken" ] || (d=$(mktemp -d) && cd "$d" '
+            "&& apt-get download $broken "
+            "&& dpkg --force-confdef --force-confold -i ./*.deb; "
+            'rm -rf "$d") || :; } '
+            "&& apt-get install -y --no-install-recommends --no-remove --fix-broken "
+            "&& apt-get install -y --no-install-recommends "
+        )
     elif distro == "fedora":
         prefix = "dnf install -y "
     elif distro == "arch":
-        prefix = "pacman -Syu --noconfirm --needed "
+        # pacman makes a package's database folder before extracting it, and
+        # --needed then skips the half-written package. The marker keeps their
+        # names until a reinstallation succeeds.
+        prefix = (
+            "m=/var/lib/oc-box-reinstall; "
+            "if ! grep -qsx pacman /proc/[0-9]*/comm; then "
+            "[ ! -e /var/lib/pacman/db.lck ] "
+            "|| { : >>$m && rm -f /var/lib/pacman/db.lck; }; "
+            "for e in /var/lib/pacman/local/*-*-*; do "
+            'if [ -d "$e" ] && ! { [ -s "$e/desc" ] && [ -e "$e/files" ]; }; then '
+            'n=${e##*/}; n=${n%-*}; echo "${n%-*}" >>$m && rm -rf "$e"; fi; done; fi; '
+            "o=; broken=; [ ! -e $m ] || { o='--overwrite=*'; broken=$(cat $m); }; "
+            'pacman -Syu --noconfirm --needed ${o:+"$o"} '
+        )
+        suffix = " $broken && rm -f $m"
     elif distro == "alpine":
         prefix = "apk add --no-cache "
         packages.extend(["libstdc++", "libgcc"])
     else:
         raise ValueError("Unknown container distro")
-    return prefix + shlex.join(packages)
+    return prefix + shlex.join(packages) + suffix
 
 
 def executable(key):
