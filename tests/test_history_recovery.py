@@ -6,6 +6,7 @@ import itertools
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import tempfile
 import sys
@@ -1393,6 +1394,25 @@ for line in sys.stdin.buffer:
         self.assertFalse(result)
         self.assertNotIn("start", dispatched)
         self.assert_fence(kept=False)
+
+    def test_ctrl_c_during_the_recovery_start_waits_until_it_is_verified(self):
+        for moment in ("start", "inspect-running"):
+            with self.subTest(moment):
+                self.setUp()
+                shielded = []
+
+                def interrupt(event):
+                    if event == moment and "start" in self.calls and not shielded:
+                        shielded.append(box._UNINTERRUPTIBLE.get())
+                        signal.raise_signal(signal.SIGINT)
+
+                self.inject = interrupt
+                with self.assertRaises(KeyboardInterrupt):
+                    self.recover()
+                self.assertEqual(shielded, [True])
+                self.assertNotIn("sync", self.calls)
+                self.assertFalse(self.running)
+                self.assert_fence(kept=False)
 
     def test_missing_transition_fence_prevents_start(self):
         with patch.object(

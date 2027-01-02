@@ -1174,17 +1174,18 @@ def _recover(
             # A failed/timed-out start has an indeterminate engine outcome. Fence
             # future recovery and successful explicit-stop claims before releasing
             # admission; a reaped host CLI is not proof that startup cannot finish.
-            if not workspace_control.mark_uncertain_if_current(path, source.stop_token):
-                raise RecoveryError("stop-requested")
-            transitioned = True
-            if final_stop is not None:
-                final_stop.stopped = False
-            with fresh_budget(COMMAND_LIMIT):
-                _source_command(box, source, ["start", source.container_id])
-            with fresh_budget(COMMAND_LIMIT):
-                _inspect(box, path, data, source, running=True)
-            workspace_control.finish_transition(path)
-            transition_verified = True
+            with workspace_control.finish_despite_interrupt():
+                if not workspace_control.mark_uncertain_if_current(path, source.stop_token):
+                    raise RecoveryError("stop-requested")
+                transitioned = True
+                if final_stop is not None:
+                    final_stop.stopped = False
+                with fresh_budget(COMMAND_LIMIT):
+                    _source_command(box, source, ["start", source.container_id])
+                with fresh_budget(COMMAND_LIMIT):
+                    _inspect(box, path, data, source, running=True)
+                workspace_control.finish_transition(path)
+                transition_verified = True
             _unchanged(path, source)
         snapshot_budget = (
             opencode_v2_io.HISTORY_WORKER_TIMEOUT

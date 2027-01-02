@@ -14,7 +14,8 @@ for explicit lifecycle work. Only an explicit verified transition completion may
 clear that fence; capture and stop intent never clear it.
 """
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 import fcntl
 import json
 import math
@@ -22,8 +23,10 @@ import os
 from pathlib import Path
 import re
 import secrets
+import signal
 import stat
 import sys
+import threading
 import time
 
 
@@ -572,6 +575,66 @@ def _mark_uncertain(path, *, baseline):
                     directory, previous["token"], uncertain=True, previous=previous
                 )
             return True
+
+
+UNINTERRUPTIBLE = ContextVar("oc_box_uninterruptible", default=False)
+
+
+@contextmanager
+def finish_despite_interrupt(limit=60):
+    """Let one Podman step finish before Ctrl+C or a closed terminal acts.
+
+    A start or removal that is cut off can leave a container Podman cannot use.
+    The step runs in its own session, so the terminal cannot signal it. A signal
+    that arrived meanwhile is delivered afterwards, or after ``limit`` seconds
+    if the step is still running.
+    """
+    received, previous, timers, ending = {}, {}, {}, False
+
+    def hold(number, frame):
+        since = received.setdefault(number, time.monotonic())
+        if time.monotonic() - since >= limit:
+            del received[number]
+            if callable(previous[number]):
+                previous[number](number, frame)
+            else:
+                signal.signal(number, previous[number])
+                signal.raise_signal(number)
+        elif number not in timers and not ending:
+            first = not timers
+            timers[number] = timer = threading.Timer(
+                limit, signal.pthread_kill, (threading.get_ident(), number)
+            )
+            timer.daemon = True
+            timer.start()
+            if first:
+                # Not print(): a handler must not re-enter a stream, and the
+                # terminal may be gone.
+                with suppress(OSError):
+                    os.write(
+                        2,
+                        b"\noc-box: Interrupt received; finishing this Podman step "
+                        b"first (up to a minute).\n",
+                    )
+
+    if threading.current_thread() is threading.main_thread():
+        for number in (signal.SIGINT, signal.SIGHUP):
+            handler = signal.getsignal(number)
+            if handler not in (signal.SIG_IGN, None):
+                previous[number] = handler
+                signal.signal(number, hold)
+    token = UNINTERRUPTIBLE.set(True)
+    try:
+        yield
+    finally:
+        UNINTERRUPTIBLE.reset(token)
+        ending = True  # a signal from here on is only recorded
+        for timer in timers.values():
+            timer.cancel()
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+        for number in sorted(received):  # a hangup before an interrupt
+            signal.raise_signal(number)
 
 
 def finish_transition(path):

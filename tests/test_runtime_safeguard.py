@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import shutil
 import sys
@@ -870,6 +871,10 @@ class RuntimeSafeguardTests(unittest.TestCase):
             with self.assertRaisesRegex(box.BoxError, "no substitute"):
                 box._stop_selected(self.path, self.data, admitted=True)
             self.assertEqual(stop.call_count, 2)
+            cut_off = {**idle, "State": {**idle["State"], "Status": "initialized"}}
+            inspect.side_effect = [cut_off, idle]
+            box._stop_selected(self.path, self.data, admitted=True)
+            self.assertEqual(stop.call_count, 3)
 
     def test_selected_engine_must_be_local_even_without_remote_environment_flags(self):
         migration = guard.entrypoint_migration
@@ -969,7 +974,7 @@ class RuntimeSafeguardTests(unittest.TestCase):
         ):
             workspace_control.require_certain(self.path)
 
-    def start_on_slow_engine(self, costs):
+    def start_on_slow_engine(self, costs, during=lambda _name: None):
         """Guarded start against calls taking ``costs`` seconds."""
         token = workspace_control.capture(self.path)
         signature = ("project", "work", "/synthetic/mountpoint", "home")
@@ -1008,6 +1013,7 @@ class RuntimeSafeguardTests(unittest.TestCase):
             if name in ("inspect", "volume") and "start" in dispatched:
                 name = "verify"
             dispatched.append(name)
+            during(name)
             return costs.get(name, costs.get("default", 0))
 
         scope = guard.Admission(
@@ -1056,6 +1062,88 @@ class RuntimeSafeguardTests(unittest.TestCase):
                     workspace_control.ControlError, "uncertain-control"
                 ):
                     workspace_control.require_certain(self.path)
+
+    def test_ctrl_c_and_hangup_wait_until_the_guarded_start_is_verified(self):
+        for number in (signal.SIGINT, signal.SIGHUP):
+            for moment in ("start", "verify"):
+                with self.subTest(number=number, moment=moment):
+                    self.setUp()
+                    shielded, uncertain = [], []
+
+                    def interrupt(name):
+                        if name == moment and not shielded:
+                            shielded.append(box._UNINTERRUPTIBLE.get())
+                            signal.raise_signal(number)
+
+                    def delivered(*_):
+                        uncertain.append(
+                            workspace_control.disposal_observation(self.path)[1]
+                        )
+
+                    previous = signal.signal(number, delivered)
+                    try:
+                        error, _ = self.start_on_slow_engine({}, interrupt)
+                    finally:
+                        signal.signal(number, previous)
+                    self.assertIsNone(error)
+                    self.assertEqual(shielded, [True])
+                    # Delivered once, and only after the fence was cleared.
+                    self.assertEqual(uncertain, [False])
+
+    def test_ctrl_c_during_guarded_start_does_not_leave_the_workspace_fenced(self):
+        def interrupt(name):
+            if name == "start":
+                signal.raise_signal(signal.SIGINT)
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.start_on_slow_engine({}, interrupt)
+        workspace_control.require_certain(self.path)
+
+    def test_ctrl_c_does_not_clear_the_fence_of_an_unverified_guarded_start(self):
+        def interrupt(name):
+            if name == "start":
+                signal.raise_signal(signal.SIGINT)
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.start_on_slow_engine({"verify": 16}, interrupt)
+        with self.assertRaisesRegex(
+            workspace_control.ControlError, "uncertain-control"
+        ):
+            workspace_control.require_certain(self.path)
+
+    def test_guarded_stop_also_stops_a_container_whose_start_was_cut_off(self):
+        state = {
+            "Status": "initialized",
+            "Running": False,
+            "Paused": False,
+            "Restarting": False,
+            "Pid": 123,
+            "ConmonPid": 124,
+        }
+        engine = {"PATH": "/usr/bin"}
+
+        def stop(*args, **_):
+            self.assertEqual(
+                args, ("--remote=false", "stop", "--time", "10", CONTAINER)
+            )
+            state.update(Status="exited", Pid=0, ConmonPid=0)
+
+        with (
+            patch.object(box, "find_workspace", return_value=(self.path, self.data)),
+            patch.object(guard, "load", return_value=self.record),
+            patch.object(
+                guard.entrypoint_migration, "engine_environment", return_value=engine
+            ),
+            patch.object(guard.entrypoint_migration, "require_local_engine"),
+            patch.object(
+                box,
+                "inspect_owned",
+                side_effect=lambda *_, **__: {"Id": CONTAINER, "State": dict(state)},
+            ),
+            patch.object(box, "podman", side_effect=stop) as podman,
+        ):
+            box._stop_selected(self.path, self.data, admitted=True)
+        podman.assert_called_once()
 
     def test_v2_staged_stop_does_not_dispatch_without_admission(self):
         data = {**self.data, guard.entrypoint_migration.RETIRE: {}}

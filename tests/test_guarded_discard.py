@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1310,6 +1311,30 @@ class GuardedDiscardTests(unittest.TestCase):
         self.assertTrue(uncertain)
         self.assertEqual(native_runtime_guard.load(self.path), guard)
         self.assert_original_evidence()
+
+    def test_ctrl_c_during_guarded_purge_start_leaves_no_fence(self):
+        guard, events, _ = self.plain_purge_fixture()
+        call, shielded = self.engine.call, []
+
+        def interrupted(*argv, spawn_gate=None):
+            result = call(*argv, spawn_gate=spawn_gate)
+            if argv == ("start", "--", OLD):
+                shielded.append(box._UNINTERRUPTIBLE.get())
+                signal.raise_signal(signal.SIGINT)
+            return result
+
+        with (
+            patch.object(self.engine, "call", side_effect=interrupted),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.checked_history()
+        self.assertEqual(shielded, [True])
+        # The interrupted pass stops what it started and keeps everything.
+        self.assertEqual((events[0], events[-1]), ("start", "stop"))
+        self.assertNotIn("history", events)
+        self.assertEqual(self.engine.removals, [])
+        workspace_control.require_certain(self.path)
+        self.assertEqual(native_runtime_guard.load(self.path), guard)
 
     def test_failed_or_unverified_start_never_stops_a_running_same_id(self):
         guard, events, _ = self.plain_purge_fixture()

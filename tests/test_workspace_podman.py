@@ -10,8 +10,10 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from oc_box import oc_box as box
 from oc_box import workspace_podman as podman
 from oc_box import workspace_uninstall as review
 
@@ -642,6 +644,21 @@ class NativeSeamTests(unittest.TestCase):
             ):
                 podman._no_overrides(_CONFIG, _UID)
         self.assertIn("/etc/containers/containers.rootless.conf", entered)
+
+    def test_a_command_inside_a_held_step_cannot_be_signalled_by_the_terminal(self):
+        fd = os.open("/bin/cat", os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        cat = SimpleNamespace(path="/bin/cat", fd=fd)
+
+        def session():
+            _, output = podman._capture_pinned(
+                cat, ("/proc/self/stat",), {}, time.monotonic() + 30, 4096
+            )
+            return int(output.rsplit(b")", 1)[1].split()[3])
+
+        self.assertEqual(session(), os.getsid(0))
+        with box._finish_despite_interrupt():
+            self.assertNotEqual(session(), os.getsid(0))
 
     def test_vendor_remote_and_defaults_are_checked_with_pinned_toml(self):
         try:
