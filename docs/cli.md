@@ -1972,8 +1972,8 @@ the normal `purge` validators/lock. It retains host project files, host history
 and verified recovery provenance; it never adds `--all` or `--delete-sessions`.
 Exit owning clients first. Purge can briefly start the container for final
 history synchronization; no forced stop or lock bypass is offered.
-A purge refused before anything was removed is reported as refused, with nothing
-deleted, and the command's reason is printed in the terminal before you return to
+A purge refused before anything was removed is reported as refused, with the
+workspace kept, and the command's reason is printed in the terminal before you return to
 the dashboard. A failure once removal was requested, or an interrupt, is reported
 as unverified: inspect the workspace before retrying.
 
