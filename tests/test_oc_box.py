@@ -1440,6 +1440,27 @@ class HalfStartedContainerTests(unittest.TestCase):
             with self.assertRaisesRegex(box.BoxError, "Cannot inspect container"):
                 box.inspect_owned(self.data)
 
+    def test_a_hangup_while_the_step_ends_is_held_and_delivered(self):
+        seen, fired = [], []
+        previous = signal.signal(signal.SIGHUP, lambda n, frame: seen.append(n))
+        self.addCleanup(signal.signal, signal.SIGHUP, previous)
+
+        class Timer(box.threading.Timer):
+            def cancel(self):
+                if not fired:
+                    fired.append(True)
+                    signal.raise_signal(signal.SIGHUP)
+                super().cancel()
+
+        with (
+            patch.object(box.threading, "Timer", Timer),
+            patch.object(box.os, "write"),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            with box._finish_despite_interrupt():
+                signal.raise_signal(signal.SIGINT)
+        self.assertEqual(seen, [signal.SIGHUP])
+
     def test_signals_wait_for_the_step_to_finish(self):
         for number in (signal.SIGINT, signal.SIGHUP):
             seen, done = [], []
