@@ -2922,6 +2922,7 @@ class RuntimeSafeguardTests(unittest.TestCase):
             ("not-on-this-host", lambda home: None, [], False),
             ("image-files", image_files, [], True),
             ("no-volume", None, [], True),
+            ("unfinished-restore", database, [], True),
         )
         for name, prepare, options, removed in cases:
             with self.subTest(name):
@@ -2935,6 +2936,11 @@ class RuntimeSafeguardTests(unittest.TestCase):
                             "slot_volume": guard.runtime_slot.slot_volume_name(ident),
                             "opencode_version": OLD,
                             "ready": False,
+                            **(
+                                {"restore_incomplete": True}
+                                if name == "unfinished-restore"
+                                else {}
+                            ),
                         },
                     )
                 home = self.root / (name + "-volume")
