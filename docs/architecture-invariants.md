@@ -226,6 +226,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   notices. Never show raw errors or journal them. Distinguish preflight refusal,
   unverified mutation acknowledgement, and completed mutation followed by failed
   refresh.
+- **Dashboard purge refusals:** the child reports a refusal only when the error
+  carries `nothing_removed`. Plain purge sets it for any error that leaves before
+  `args._purge_removing`; guarded purge while no removal stage was recorded. A
+  new removal step must come after that flag. Every other failure, and every
+  interrupt, stays unverified.
 
 ## Activity journal and logging
 

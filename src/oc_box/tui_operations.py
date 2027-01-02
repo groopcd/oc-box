@@ -1340,6 +1340,8 @@ def main(argv=None):
             == "This workspace already has an active oc-box process. Exit it before changing its environment."
         ):
             notice = failure_notice(state["operation"], reason="owner-active")
+        elif getattr(caught, "nothing_removed", False) is True:
+            notice = failure_notice(state["operation"], reason="purge-refused")
     if code != 0 and notice is None:
         notice = failure_notice(
             state["operation"],

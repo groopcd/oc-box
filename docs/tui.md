@@ -737,6 +737,13 @@ Plain purge can briefly start the existing container for final history sync, and
 removes nothing if it cannot copy the history or finds conversations that sync
 does not cover. The dashboard does not offer
 [`--discard-unsynced`](cli.md#purge); use the command line for that.
+
+A purge refused before anything was removed shows **Workspace purge refused** and
+says that nothing was deleted. The notice does not repeat the command's message:
+run `oc-box purge --workspace ID` in a host terminal to see the reason and the
+remedy. A failure once removal was requested, or an interrupt, shows an
+unverified outcome instead; inspect the workspace before retrying.
+
 Project files, host conversations and verified archive recovery provenance are
 retained; the UI never adds the project/history deletion flags. It does not prune
 shared images, caches, global vaults or retired provenance.
