@@ -1,5 +1,6 @@
 """Explicit action reviews and secret-free foreground handoff, without lifecycle I/O."""
 
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 import io
 import json
@@ -15,10 +16,13 @@ from unittest.mock import ANY, Mock, patch
 
 from oc_box import (
     oc_box as box,
+    private_memory,
     tui_operations as operations,
     tui_storage,
     workspace_service,
 )
+
+CLI_MAIN = box.main
 
 
 class OperationTests(unittest.TestCase):
@@ -1098,6 +1102,121 @@ class OperationTests(unittest.TestCase):
         self.forbidden["main"].assert_called_once_with(
             ["purge", "--workspace", self.ident, "--yes"]
         )
+
+    def purge_in_child(self):
+        """The dashboard child around the real CLI purge; only the engine is fake."""
+        plan = tui_storage.prepare_workspace_purge(box, self.ident)
+        request = operations.purge_request(box, plan, plan.phrase)
+        self.forbidden["main"].side_effect = CLI_MAIN
+        terminal = io.StringIO()
+        with (
+            os.fdopen(
+                private_memory.create("oc-box-dashboard-operation"), "w+b"
+            ) as source,
+            os.fdopen(
+                private_memory.create("oc-box-dashboard-result"), "w+b"
+            ) as result,
+            patch.object(operations, "_host_guard"),
+            patch.object(box, "check_backend"),
+            patch.object(box.dependencies, "require"),
+            patch.object(box, "detect_opencode_release", return_value="1.19.5"),
+            redirect_stdout(terminal),
+            redirect_stderr(terminal),
+        ):
+            source.write(json.dumps(request).encode())
+            source.seek(0)
+            code = operations.main(
+                [
+                    "--request-fd",
+                    str(source.fileno()),
+                    "--result-fd",
+                    str(result.fileno()),
+                ]
+            )
+            notice = operations._result_notice(result, code)
+        return code, notice, terminal.getvalue()
+
+    def engine(self, *, volume=1):
+        self.forbidden["podman"].side_effect = None
+        self.forbidden["podman"].return_value = subprocess.CompletedProcess(
+            [], volume, "", ""
+        )
+
+    def refused_purge(self):
+        code, notice, terminal = self.purge_in_child()
+        self.assertEqual(code, 1)
+        self.assertEqual(notice.title, "Workspace purge refused")
+        self.assertIn("Nothing was deleted", notice.message)
+        self.assertIn("oc-box purge --workspace ID", notice.message)
+        self.assertIn("--discard-unsynced", notice.message)
+        self.assertNotIn(self.ident, notice.message)
+        self.assertNotIn(str(self.project), terminal)
+        self.assertNotIn("PRIVATE", terminal)
+        self.assertTrue(self.record.exists())
+        self.assertTrue((self.project / box.MARKER).exists())
+
+    def test_purge_that_cannot_copy_history_is_a_refusal_in_the_dashboard(self):
+        box.atomic_json(self.record, {**self.data, "ready": True})
+        self.engine(volume=0)  # The container is gone, its private volume is not.
+        with patch.object(box, "inspect_owned", return_value=None):
+            self.refused_purge()
+
+    def test_purge_refusals_after_history_sync_started_are_refusals(self):
+        running = {"State": {"Running": True}}
+        for name, sync, uncopied in (
+            ("sync failed", box.BoxError("PRIVATE_SYNC_ERROR"), None),
+            ("unexpected", RuntimeError("PRIVATE_SYNC_ERROR"), None),
+            ("not covered", None, ["ses_PRIVATE"]),
+            ("unchecked", None, box.BoxError("PRIVATE_CHECK_ERROR")),
+        ):
+            options = (
+                {"side_effect": uncopied}
+                if isinstance(uncopied, Exception)
+                else {"return_value": uncopied}
+            )
+            with (
+                self.subTest(name),
+                patch.object(box, "inspect_owned", return_value=running),
+                patch.object(box, "sync_sessions", side_effect=sync),
+                patch.object(box, "_uncopied_conversations", **options),
+                patch.object(box, "stop_container"),
+                patch.object(box, "remove_resources") as remove,
+            ):
+                code, notice, _ = self.purge_in_child()
+                self.assertEqual(code, 1)
+                self.assertEqual(notice.title, "Workspace purge refused")
+                self.assertNotIn("PRIVATE", notice.message)
+                remove.assert_not_called()
+
+    def test_purge_failure_once_removal_started_stays_unverified(self):
+        self.engine()
+        with (
+            patch.object(box, "inspect_owned", return_value=None),
+            patch.object(box, "stop_container"),
+            patch.object(
+                box, "remove_resources", side_effect=box.BoxError("PRIVATE_ERROR")
+            ),
+        ):
+            code, notice, terminal = self.purge_in_child()
+        self.assertEqual(code, 1)
+        self.assertEqual(notice.title, "Workspace purge outcome unverified")
+        self.assertNotIn("Nothing was deleted", notice.message)
+        self.assertNotIn("PRIVATE", terminal + notice.message)
+
+    def test_interrupted_purge_is_never_reported_as_a_refusal(self):
+        with (
+            patch.object(
+                box, "inspect_owned", return_value={"State": {"Running": True}}
+            ),
+            patch.object(box, "sync_sessions", side_effect=KeyboardInterrupt),
+            patch.object(box, "stop_container"),
+            patch.object(box, "remove_resources") as remove,
+        ):
+            code, notice, _ = self.purge_in_child()
+        self.assertEqual(code, 130)
+        self.assertEqual(notice.title, "Workspace purge outcome unverified")
+        self.assertNotIn("Nothing was deleted", notice.message)
+        remove.assert_not_called()
 
     def test_purge_handoff_checks_child_registry_binding(self):
         plan = tui_storage.prepare_workspace_purge(box, self.ident)

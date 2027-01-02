@@ -2189,7 +2189,11 @@ storage requires a workspace-specific typed review and uses the normal
 and verified recovery provenance; it never adds ‘--all’ or
 ‘--delete-sessions’.  Exit owning clients first.  Purge can briefly
 start the container for final history synchronization; no forced stop or
-lock bypass is offered.
+lock bypass is offered.  A purge refused before anything was removed is
+reported as refused, with nothing deleted; run ‘oc-box purge --workspace
+ID’ in a host terminal to see the reason and the remedy.  A failure once
+removal was requested, or an interrupt, is reported as unverified:
+inspect the workspace before retrying.
 
 Backup creation, inspection and restore run **inside the dashboard**,
 using the same pinned runtime in a separate private child.  Enter the
@@ -7341,20 +7345,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6797
 Node: Commands12777
-Node: Options219686
-Node: Lifecycle and persistence322552
-Node: Distribution images325035
-Node: Sessions and recovery330691
-Node: Devices and host permissions338319
-Node: Resource reports340676
-Node: Configuration and environment343016
-Node: Files362123
-Node: Exit status373033
-Node: Examples374441
-Node: Troubleshooting376609
-Node: Installation and manuals390107
-Node: Authors and license400691
-Node: See also401298
+Node: Options219990
+Node: Lifecycle and persistence322856
+Node: Distribution images325339
+Node: Sessions and recovery330995
+Node: Devices and host permissions338623
+Node: Resource reports340980
+Node: Configuration and environment343320
+Node: Files362427
+Node: Exit status373337
+Node: Examples374745
+Node: Troubleshooting376913
+Node: Installation and manuals390411
+Node: Authors and license400995
+Node: See also401602
 
 End Tag Table
 

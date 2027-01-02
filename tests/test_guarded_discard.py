@@ -1298,9 +1298,10 @@ class GuardedDiscardTests(unittest.TestCase):
             patch.object(guarded_purge, "_dispose_verified") as dispose,
             self.assertRaisesRegex(
                 box.BoxError, "Stop intent changed before.*dispatch"
-            ),
+            ) as refused,
         ):
             self.run_plain_purge()
+        self.assertTrue(refused.exception.nothing_removed)
         dispose.assert_not_called()
         self.assertEqual(events, [])
         self.assertEqual(self.engine.removals, [])
@@ -2124,8 +2125,9 @@ class GuardedDiscardTests(unittest.TestCase):
                 with patch.object(self.engine, "remove", side_effect=changed):
                     with self.assertRaisesRegex(
                         box.BoxError, "No further removal was attempted"
-                    ):
+                    ) as uncertain:
                         self.run_plain_purge()
+                self.assertFalse(uncertain.exception.nothing_removed)
                 self.assertEqual(self.engine.removals, expected_commands)
                 self.assertEqual(self.path.read_bytes(), manifest)
                 self.assertEqual(native_runtime_guard.load(self.path), guard)
@@ -2163,8 +2165,9 @@ class GuardedDiscardTests(unittest.TestCase):
         with patch.object(retirement, "activate_project", side_effect=lose_first_ack):
             with self.assertRaisesRegex(
                 box.BoxError, "metadata retirement was not confirmed"
-            ):
+            ) as uncertain:
                 self.run_plain_purge()
+        self.assertFalse(uncertain.exception.nothing_removed)
         self.assertEqual(
             self.engine.removals, [("container", OLD), ("volume", self.name)]
         )
@@ -2198,9 +2201,10 @@ class GuardedDiscardTests(unittest.TestCase):
             patch.object(guarded_purge, "_project_marker", side_effect=marker),
             self.assertRaisesRegex(
                 box.BoxError, "removal of the old project marker was not confirmed"
-            ),
+            ) as uncertain,
         ):
             self.run_plain_purge()
+        self.assertFalse(uncertain.exception.nothing_removed)
         self.assertEqual(
             self.engine.removals, [("container", OLD), ("volume", self.name)]
         )
