@@ -1,6 +1,6 @@
 """Bounded private handoff results; no command output or real lifecycle actions."""
 
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 import errno
@@ -260,6 +260,32 @@ print(json.dumps({"code":code,"restored":signal.getsignal(signal.SIGINT) is prev
         self.assertEqual(notice.title, "Workspace purge refused")
         self.assertIn("active owner", notice.message)
         self.assertNotIn("Traceback", output)
+
+    def test_refusal_reason_reaches_only_the_terminal_without_control_text(self):
+        reason = (
+            "Missing tool.\nInstall it.\x1b[31m RED\x1b]0;title\x07\r\b\u202e END"
+            + "x" * 10000
+        )
+
+        def execute(runtime, request, *, progress):
+            progress(operation="workspace-purge", dispatched=True)
+            error = box.BoxError(reason)
+            error.nothing_removed = True
+            raise error
+
+        terminal = io.StringIO()
+        with redirect_stderr(terminal):
+            code, notice, output = self.invoke_child(execute)
+        shown = terminal.getvalue()
+        self.assertEqual(code, 1)
+        self.assertTrue(shown.startswith("oc-box: Missing tool.\nInstall it. RED END"))
+        self.assertEqual(
+            len(shown), len("oc-box: \n") + operations.MAX_REFUSAL
+        )
+        self.assertTrue(all(char == "\n" or char.isprintable() for char in shown))
+        self.assertNotIn("title", shown)
+        self.assertIn("reason was printed in the terminal", notice.message)
+        self.assertNotIn("Missing tool", notice.message + output)
 
     def test_post_dispatch_permission_failure_preserves_cause_and_uncertainty(self):
         def execute(runtime, request, *, progress):

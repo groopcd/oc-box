@@ -43,6 +43,10 @@ else:
 
 MAX_REQUEST = 128 * 1024
 MAX_RESULT = 8192
+MAX_REFUSAL = 4096
+_ESCAPE_SEQUENCE = re.compile(
+    r"\x1b(?:[\]P_^X][^\x07\x1b]*(?:\x07|\x1b\\)?|\[[0-?]*[ -/]*[@-~]|[ -/]*[0-~])"
+)
 ACTIONS = frozenset(
     {
         "workspace-backup",
@@ -1255,6 +1259,29 @@ def _publish_result(descriptor, code, notice):
         stream.write(content)
 
 
+def _show_refusal(error):
+    """Repeat the CLI's refusal on the user's terminal; True if it is there.
+
+    The notice, the result channel and the logs never carry this text.
+    """
+    if getattr(error, "history_outcome_reported", False):
+        return True
+    if not isinstance(error, box.BoxError):
+        return False
+    text = "".join(
+        char
+        for char in _ESCAPE_SEQUENCE.sub("", str(error))
+        if char == "\n" or char.isprintable()
+    )[:MAX_REFUSAL]
+    if not text.strip():
+        return False
+    try:
+        box.startup_output.line(f"oc-box: {text}", file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 def _host_guard():
     if (
         os.geteuid() == 0
@@ -1341,7 +1368,12 @@ def main(argv=None):
         ):
             notice = failure_notice(state["operation"], reason="owner-active")
         elif getattr(caught, "nothing_removed", False) is True:
-            notice = failure_notice(state["operation"], reason="purge-refused")
+            notice = failure_notice(
+                state["operation"],
+                reason="purge-refused-shown"
+                if _show_refusal(caught)
+                else "purge-refused",
+            )
     if code != 0 and notice is None:
         notice = failure_notice(
             state["operation"],
